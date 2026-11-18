@@ -820,7 +820,7 @@
       "cost": {
         "cache_read": 0.075,
         "input": 0.3,
-        "output": 30
+        "output": 2.5
       },
       "max_output_tokens": 32768,
       "reasoning_efforts": null,
@@ -902,7 +902,7 @@
       "context_window": 65536,
       "cost": {
         "input": 2,
-        "output": 120
+        "output": 12
       },
       "max_output_tokens": 32768,
       "reasoning_efforts": [
@@ -916,7 +916,7 @@
       "context_window": 131072,
       "cost": {
         "input": 0.5,
-        "output": 60
+        "output": 3
       },
       "max_output_tokens": 32768,
       "reasoning_efforts": [
@@ -947,7 +947,7 @@
       "context_window": 65536,
       "cost": {
         "input": 0.25,
-        "output": 30
+        "output": 1.5
       },
       "max_output_tokens": 4096,
       "reasoning_efforts": [
@@ -1089,7 +1089,7 @@
         "input": 3.5,
         "output": 21
       },
-      "max_output_tokens": 32768,
+      "max_output_tokens": 16384,
       "reasoning_efforts": null,
       "supports_image_input": false,
       "supports_pdf_input": false
@@ -1246,6 +1246,17 @@
       ],
       "supports_image_input": true,
       "supports_pdf_input": true
+    },
+    "gemini-omni-flash-preview": {
+      "context_window": 131072,
+      "cost": {
+        "input": 1.5,
+        "output": 17.5
+      },
+      "max_output_tokens": 65536,
+      "reasoning_efforts": [],
+      "supports_image_input": true,
+      "supports_pdf_input": false
     },
     "gemini-pro-latest": {
       "context_window": 1048576,
@@ -2228,6 +2239,62 @@
       "supports_image_input": true,
       "supports_pdf_input": true
     },
+    "gpt-6.2-astra": {
+      "context_window": 1050000,
+      "cost": {
+        "cache_read": 0.4,
+        "cache_write": 10,
+        "input": 8,
+        "output": 40,
+        "tiers": [
+          {
+            "cache_read": 0.8,
+            "cache_write": 20,
+            "input": 16,
+            "output": 60,
+            "size": 272000
+          }
+        ]
+      },
+      "max_output_tokens": 128000,
+      "reasoning_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "supports_image_input": true,
+      "supports_pdf_input": true
+    },
+    "gpt-6.2-sol": {
+      "context_window": 1050000,
+      "cost": {
+        "cache_read": 0.1,
+        "cache_write": 2.5,
+        "input": 2,
+        "output": 10,
+        "tiers": [
+          {
+            "cache_read": 0.2,
+            "cache_write": 5,
+            "input": 4,
+            "output": 15,
+            "size": 272000
+          }
+        ]
+      },
+      "max_output_tokens": 128000,
+      "reasoning_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "supports_image_input": true,
+      "supports_pdf_input": true
+    },
     "gpt-daybreak-blue-latest": {
       "context_window": 1050000,
       "cost": {
@@ -2298,11 +2365,6 @@
     },
     "gpt-image-2": {
       "context_window": 0,
-      "cost": {
-        "cache_read": 1.25,
-        "input": 5,
-        "output": 30
-      },
       "max_output_tokens": 0,
       "reasoning_efforts": null,
       "supports_image_input": true,
@@ -2869,7 +2931,7 @@
         "input": 0.1,
         "output": 0.1
       },
-      "max_output_tokens": 262144,
+      "max_output_tokens": 131072,
       "reasoning_efforts": null,
       "supports_image_input": true,
       "supports_pdf_input": true
