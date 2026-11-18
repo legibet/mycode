@@ -159,6 +159,7 @@ DeepSeek and Z.AI pin the legacy name via `max_tokens_field`. Generic `openai_ch
 - Default models: `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`
 - `supports_reasoning_effort`: true (sent through `reasoning.effort`)
 - Runs stateless: `store=false`, `include=["reasoning.encrypted_content"]`
+- Sends the system prompt as the first `input` item, a `developer` message, not as top-level `instructions`: GPT-6.2+ appends `instructions` after `input` and bills them at the uncached rate
 - Requests `reasoning.summary=auto` unless effort is `none`; streams `response.reasoning_summary_text.delta` as canonical thinking and does not surface raw `response.reasoning_text.delta`
 - Final reasoning items use `summary` text for the canonical thinking block and retain full native output items for replay
 - OpenAI recommends reserving at least ~25k `max_output_tokens` for reasoning + output when first tuning reasoning models to avoid incomplete responses during reasoning
@@ -236,7 +237,7 @@ DeepSeek and Z.AI pin the legacy name via `max_tokens_field`. Generic `openai_ch
 - Default models: `grok-4.7`
 - `supports_reasoning_effort`: true (sent through `reasoning.effort`)
 - `auto_discoverable`: true
-- Same stateless replay, `prompt_cache_key`, and image/PDF formats as `openai`
+- Same stateless replay, leading `developer` system message, `prompt_cache_key`, and image/PDF formats as `openai`
 - Streams `response.reasoning_text.delta` as thinking in addition to the summary deltas; final reasoning items use `summary` text, falling back to `content` when the summary carries no text
 - Tool schemas are sent exactly as defined, without `strict: true` or the strict-mode rewriting; xAI validates arguments against the supplied schema, so optional parameters keep their defaults
 
@@ -272,7 +273,7 @@ Upstream behavior references:
 
 - Anthropic [thinking](https://platform.claude.com/docs/en/build-with-claude/thinking): replay native blocks unchanged and strip them when switching models.
 - Gemini [thought signatures](https://ai.google.dev/gemini-api/docs/generate-content/thought-signatures): replay signatures in their original parts; use the documented dummy signature for transferred tool traces.
-- OpenAI [reasoning](https://developers.openai.com/api/docs/guides/reasoning#preserve-reasoning-without-stored-responses): stateless Responses requests replay the complete native output items.
+- OpenAI [reasoning](https://developers.openai.com/api/docs/guides/reasoning#preserve-reasoning-without-stored-responses): stateless Responses requests replay the complete native output items. [Prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching): reusable instructions go in the first `developer` message of `input`.
 - OpenAI Chat/SDK: additive response fields are allowed by the [API compatibility policy](https://developers.openai.com/api/reference/overview#backwards-compatibility), and the official Python SDK exposes undocumented response properties through [`model_extra`](https://github.com/openai/openai-python#undocumented-request-params).
 - xAI: [stateless Responses and encrypted reasoning](https://docs.x.ai/developers/model-capabilities/text/generate-text), [cache routing](https://docs.x.ai/developers/advanced-api-usage/prompt-caching/maximizing-cache-hits), [tool schemas](https://docs.x.ai/developers/model-capabilities/text/structured-outputs), and [request cost tracking](https://docs.x.ai/developers/cost-tracking).
 - OpenRouter: [reasoning tokens](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens#preserving-reasoning) can be returned and replayed as `reasoning`, `reasoning_content`, or structured `reasoning_details`; streamed `reasoning_details` chunks must be concatenated in order and replayed unmodified.

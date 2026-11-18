@@ -146,7 +146,14 @@ class OpenAIResponsesAdapter(ProviderAdapter):
             raise normalize_provider_error(exc, self.provider_id) from exc
 
     def _build_request_payload(self, request: ProviderRequest) -> dict[str, Any]:
+        # The system prompt leads `input` as a developer message so it stays in the
+        # cacheable prefix; GPT-6.2+ appends top-level `instructions` after `input`
+        # and bills them uncached on every request.
         input_items: list[dict[str, Any]] = []
+        if request.system:
+            input_items.append(
+                {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": request.system}]}
+            )
         for message in self.prepare_messages(request):
             if message["role"] == "user":
                 input_items.extend(self._serialize_user_message(message))
@@ -158,7 +165,6 @@ class OpenAIResponsesAdapter(ProviderAdapter):
         payload: dict[str, Any] = {
             "model": request.model,
             "input": input_items,
-            "instructions": request.system or None,
             "store": False,
             "include": ["reasoning.encrypted_content"],
             "prompt_cache_key": request.session_id or None,

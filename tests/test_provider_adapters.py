@@ -601,6 +601,13 @@ def test_responses_build_stateless_request_payload() -> None:
 
     payload = adapter._build_request_payload(request)
 
+    assert "instructions" not in payload
+    assert payload["input"][0] == {
+        "type": "message",
+        "role": "developer",
+        "content": [{"type": "input_text", "text": "You are helpful."}],
+    }
+    assert payload["input"][1]["role"] == "user"
     assert payload["prompt_cache_key"] == "session_123"
     assert payload["store"] is False
     assert payload["include"] == ["reasoning.encrypted_content"]
