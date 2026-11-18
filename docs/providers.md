@@ -156,7 +156,7 @@ DeepSeek and Z.AI pin the legacy name via `max_tokens_field`. Generic `openai_ch
 - API: OpenAI Responses API
 - Base URL: `https://api.openai.com/v1`
 - API key env: `OPENAI_API_KEY`
-- Default models: `gpt-6-astra`, `gpt-6.1-sol`, `gpt-6.1-terra`
+- Default models: `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`
 - `supports_reasoning_effort`: true (sent through `reasoning.effort`)
 - Runs stateless: `store=false`, `include=["reasoning.encrypted_content"]`
 - Requests `reasoning.summary=auto` unless effort is `none`; streams `response.reasoning_summary_text.delta` as canonical thinking and does not surface raw `response.reasoning_text.delta`
