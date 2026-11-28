@@ -33,6 +33,10 @@ OFFICIAL_PROVIDERS = (
     "zai",
 )
 
+# Platforms that also resell other vendors' models: keep only the platform
+# vendor's own models, identified by canonical_model_id prefix.
+OWN_MODEL_PREFIXES = {"tencent-tokenhub": "tencent/"}
+
 
 PRICE_KEYS = ("input", "output", "cache_read", "cache_write", "reasoning")
 
@@ -123,7 +127,10 @@ def main() -> None:
 
     models: dict[str, dict[str, Any]] = {}
     for provider_id in OFFICIAL_PROVIDERS:
+        own_prefix = OWN_MODEL_PREFIXES.get(provider_id, "")
         for model_name, raw_model in source[provider_id]["models"].items():
+            if not raw_model.get("canonical_model_id", "").startswith(own_prefix):
+                continue
             if model_name in models:
                 raise ValueError(f"duplicate official model name: {model_name}")
             models[model_name] = extract_model(raw_model)
