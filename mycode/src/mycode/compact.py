@@ -221,7 +221,8 @@ def project(messages: list[ConversationMessage], transcript_path: str | None) ->
 
     The latest marker's summary becomes one user message, followed by the tail
     the marker kept (``meta.keep_from`` up to the marker) and the messages
-    after the marker. Returns ``messages`` unchanged when there is no marker.
+    after the marker. The summary message carries the marker's
+    ``meta.created_at``. Returns ``messages`` unchanged when there is no marker.
     """
 
     marker = _latest_marker(messages)
@@ -240,7 +241,9 @@ def project(messages: list[ConversationMessage], transcript_path: str | None) ->
     if continue_now:
         parts.append(CONTINUATION_FOOTER)
 
-    projected = [build_message("user", [text_block("\n\n".join(parts))])]
+    stamp = messages[marker]["meta"].get("created_at")
+    summary = build_message("user", [text_block("\n\n".join(parts))], meta={"created_at": stamp} if stamp else None)
+    projected = [summary]
     if not continue_now:
         projected.append(build_message("assistant", [text_block(COMPACT_ACK)]))
     projected.extend(following)

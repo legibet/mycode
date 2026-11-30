@@ -327,7 +327,7 @@ def test_agent_forwards_runtime_configuration_to_provider(tmp_path: Path) -> Non
 
 
 @pytest.mark.asyncio
-async def test_current_date_notices_mark_each_change_of_the_local_date() -> None:
+async def test_current_date_notice_leads_each_user_message_on_a_later_local_date() -> None:
     def stamp(day: int, hour: int, minute: int = 0) -> MessageMeta:
         """A commit stamp for a local time on a day of March 2026, in UTC as the agent writes it."""
 
@@ -349,15 +349,15 @@ async def test_current_date_notices_mark_each_change_of_the_local_date() -> None
             build_message("assistant", [text_block("hi")]),
             build_message("user", [text_block("run it")], meta=stamp(2, 23, 55)),
             build_message("assistant", [call]),
-            # Midnight passed while the tool ran.
+            # Midnight passes while the tool runs. Tool results carry no notice.
             build_message("user", [result], meta=stamp(3, 0, 5)),
             build_message("assistant", [text_block("ran")]),
         ],
     )
     adapter = _FakeProviderAdapter([_text_turn("one"), _text_turn("two")])
     with patch("mycode.agent.get_provider_adapter", return_value=adapter):
-        await _collect_events(agent.achat(build_message("user", [text_block("next")], meta=stamp(4, 9))))
-        await _collect_events(agent.achat(build_message("user", [text_block("more")], meta=stamp(4, 10))))
+        await _collect_events(agent.achat(build_message("user", [text_block("next")], meta=stamp(3, 0, 30))))
+        await _collect_events(agent.achat(build_message("user", [text_block("more")], meta=stamp(3, 9))))
 
     first, second = adapter.message_snapshots
     assert [message["content"] for message in first] == [
@@ -368,9 +368,8 @@ async def test_current_date_notices_mark_each_change_of_the_local_date() -> None
         [text_block("run it")],
         [call],
         [result],
-        [notice(3)],
         [text_block("ran")],
-        [notice(4), text_block("next")],
+        [notice(3), text_block("next")],
     ]
     # The next request repeats the notices in place and adds none for the same date.
     assert second[: len(first)] == first

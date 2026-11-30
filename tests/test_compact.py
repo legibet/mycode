@@ -8,7 +8,7 @@ import json
 from collections.abc import AsyncIterator
 from contextlib import suppress
 from dataclasses import replace
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Unpack
 from unittest.mock import patch
@@ -546,7 +546,7 @@ async def test_compaction_summarizes_the_messages_before_the_tail_and_keeps_the_
 
 
 @pytest.mark.asyncio
-async def test_current_date_follows_the_tail_once_its_message_is_summarized() -> None:
+async def test_current_date_moves_to_the_summary_once_its_message_is_summarized() -> None:
     agent = Agent(model="m", provider="anthropic", context_window=100_000, tools=[dump], include_current_date=True)
     adapter = _Adapter(_call("c1", 1, usage={"total_tokens": 80_000}), _reply("SUMMARY"), _reply("done"))
 
@@ -559,9 +559,43 @@ async def test_current_date_follows_the_tail_once_its_message_is_summarized() ->
     assert hello == text_block("hello")
     # The summary request repeats the dated prefix, so the provider can reuse its cache.
     assert summary.messages[:-1] == first.messages
-    # The summary replaced the dated message: the tool results that follow carry the date.
-    assert after.messages[1:3] == agent.messages[1:3]
-    assert [message["content"] for message in after.messages[3:]] == [[notice]]
+    # The summary replaced the dated message and carries the date in its place.
+    assert after.messages[0]["content"][0] == notice
+    assert after.messages[1:] == agent.messages[1:3]
+
+
+@pytest.mark.asyncio
+async def test_current_date_of_a_summary_is_not_replaced_by_its_older_tail() -> None:
+    def stamp(day: int, hour: int) -> MessageMeta:
+        return {"created_at": datetime(2026, 3, day, hour).astimezone(UTC).isoformat()}
+
+    marker = _marker(keep_from=2)
+    marker["meta"] |= stamp(3, 1)
+    agent = Agent(
+        model="m",
+        provider="anthropic",
+        include_current_date=True,
+        messages=[
+            {**_user("old"), "meta": stamp(2, 9)},
+            _reply("answer"),
+            {**_user("late"), "meta": stamp(2, 23)},
+            _reply("reply"),
+            marker,
+        ],
+    )
+    adapter = _Adapter(_reply("done"))
+
+    with patch("mycode.agent.get_provider_adapter", return_value=adapter):
+        async for _ in agent.achat({**_user("next"), "meta": stamp(3, 9)}):
+            pass
+
+    summary, _ack, *later = adapter.requests[0].messages
+    assert summary["content"][0] == text_block("<current_date>2026-03-03</current_date>")
+    assert [message["content"] for message in later] == [
+        [text_block("late")],
+        [text_block("reply")],
+        [text_block("next")],
+    ]
 
 
 @pytest.mark.asyncio

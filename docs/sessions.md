@@ -199,7 +199,7 @@ When the summary request fails or returns an empty or incomplete summary, nothin
 
 Visible state preserves pre-compact history and `compact` markers. When the agent builds a provider request, `compact.project()` rebuilds a provider-facing view from the latest `compact` marker:
 
-- one synthetic `user` message that frames the continuation, embeds the summary text, and points at the original JSONL transcript
+- one synthetic `user` message that frames the continuation, embeds the summary text, and points at the original JSONL transcript; it carries the marker's `meta.created_at`
 - the marker's tail, `messages[keep_from:marker]`
 - the messages after the marker
 
@@ -212,12 +212,13 @@ Provider adapters receive this view as `ProviderRequest.messages`. The visible l
 
 ### Current date notices
 
-With `Agent(include_current_date=True)`, the agent adds the local date to the projected view. It walks the view's `user` messages that carry `meta.created_at` and converts each stamp to a local date. The first such message gets a notice, and so does each later one whose date differs from the one before it. The notice is the text `<current_date>YYYY-MM-DD</current_date>`:
+With `Agent(include_current_date=True)`, the agent adds the local date to the projected view. It walks the view's `user` messages that have no tool results and carry `meta.created_at`, and converts each stamp to a local date. The first such message gets the text block `<current_date>YYYY-MM-DD</current_date>` ahead of its content, and so does each later one whose date is later than the last notice.
 
-- a `user` message without tool results gets it as its first text block
-- a `user` message with tool results is followed by a separate `user` message that holds only the notice, because the OpenAI adapters send a message's text ahead of its tool results
+Tool results carry no notice. Text in their message would reach the OpenAI adapters ahead of the results, and a separate message after them would start a new user turn inside the tool loop. A turn that runs past midnight therefore learns the new date from its next user input, steer, background job result or compaction.
 
-The notices are a function of the committed stamps, so a later request repeats the earlier ones in the same place and the provider's cached prefix stays valid. After a compaction the summary has no stamp, and the first stamped `user` message of the tail or after it carries the date. A summary request gets the notices of its own cut history, which match the normal request up to the cut. The date the model sees is the date of its newest stamped `user` message. A request sent after midnight whose newest `user` message was committed before it still shows the previous date, and the next tool results or user input bring the new one.
+The summary message of a compaction carries its marker's `meta.created_at`, so it starts with the date of the compaction. The tail that follows it was committed earlier, which is why only a later date adds a notice.
+
+The notices are a function of the committed stamps, so a later request repeats the earlier ones in the same place and the provider's cached prefix stays valid. A summary request gets the notices of its own cut history, which match the normal request up to the cut.
 
 ## Rewind
 

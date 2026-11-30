@@ -1353,30 +1353,26 @@ def _created_at(message: ConversationMessage) -> datetime | None:
 
 
 def _with_date_notices(messages: list[ConversationMessage]) -> list[ConversationMessage]:
-    """Add a ``<current_date>`` notice to each user message committed on a new local date.
+    """Put a ``<current_date>`` notice at the head of each user message dated later than the last notice.
 
-    The first stamped user message carries a notice, and so does each later
-    one whose date differs from the user message before it. The notices are
-    derived from the committed stamps, so every request repeats the earlier
-    ones in the same place.
+    A message's date is the local date of its commit stamp. Tool results carry
+    no notice: one next to them would start a new user turn inside the tool
+    loop. The notices are derived from the stamps, so every request repeats the
+    earlier ones in the same place.
     """
 
     dated: list[ConversationMessage] = []
-    current: str | None = None
+    latest = ""
     for message in messages:
-        created = _created_at(message) if message["role"] == "user" else None
-        day = created.astimezone().date().isoformat() if created else None
-        if day is None or day == current:
-            dated.append(message)
-            continue
-        current = day
-        notice = text_block(f"<current_date>{day}</current_date>")
-        if any(block["type"] == "tool_result" for block in message["content"]):
-            # Tool results must directly follow their calls, and the OpenAI
-            # adapters send a message's text ahead of its results.
-            dated += [message, build_message("user", [notice])]
-        else:
-            dated.append(message | {"content": [notice, *message["content"]]})
+        if message["role"] == "user" and all(block["type"] != "tool_result" for block in message["content"]):
+            created = _created_at(message)
+            day = created.astimezone().date().isoformat() if created else ""
+            # Only a later date: a compact summary is stamped after the tail that follows it.
+            if day > latest:
+                latest = day
+                notice = text_block(f"<current_date>{day}</current_date>")
+                message = message | {"content": [notice, *message["content"]]}
+        dated.append(message)
     return dated
 
 

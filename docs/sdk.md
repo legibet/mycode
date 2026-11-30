@@ -46,7 +46,7 @@ async for event in agent.achat("Hello"):
 
 `Agent(include_current_date=True)` tells the model the machine's local date. It is off by default; the CLI and web server turn it on.
 
-The first user message of a request that has `meta.created_at` carries a `<current_date>YYYY-MM-DD</current_date>` notice, and so does each later one committed on a different local date than the one before it. Tool results count as user messages, so a turn that runs past midnight reports the new date with its next tool results. The agent derives the notices from `meta.created_at` each time it builds a request and stores nothing: `agent.messages`, `on_persist` and the session log never contain them. docs/sessions.md, Current date notices, gives their placement.
+A user message starts with a `<current_date>YYYY-MM-DD</current_date>` notice when it is the first in a request, or when it was committed on a later local date than the last notice. Tool results and messages without `meta.created_at` carry no notice, so a turn that runs past midnight learns the new date from the next user input, steer or compaction. The agent derives the notices from `meta.created_at` each time it builds a request and stores nothing: `agent.messages`, `on_persist` and the session log never contain them. docs/sessions.md, Current date notices, gives the rules.
 
 ### Attachments
 
