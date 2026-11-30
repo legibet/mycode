@@ -16,7 +16,7 @@ import time
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, Literal, cast
 from uuid import uuid4
@@ -58,6 +58,7 @@ from mycode.messages import (
     StopReason,
     ToolUseBlock,
     build_message,
+    current_date_notice,
     merge_user_messages,
     text_block,
     thinking_block,
@@ -131,6 +132,7 @@ class Agent:
         supports_image_input: bool | None = None,
         supports_pdf_input: bool | None = None,
         system: str = "",
+        include_current_date: bool = False,
         tools: Sequence[ToolSpec] = (),
         hooks: Hooks | None = None,
         deps: object | None = None,
@@ -174,6 +176,7 @@ class Agent:
         self.compact_threshold = compact_threshold if compact_threshold is not None else DEFAULT_COMPACT_THRESHOLD
 
         self.system = system
+        self.include_current_date = include_current_date
         self.hooks = hooks or Hooks()
 
         # History resolution:
@@ -515,6 +518,17 @@ class Agent:
         ``stop_reason`` keeps it out of provider replay.
         """
 
+        if self.include_current_date:
+            today = date.today().isoformat()
+            history = project(self.messages, self.transcript_path)
+            previous = next(
+                (value for message in reversed(history) if (value := current_date_notice(message))),
+                None,
+            )
+            if previous != today:
+                # Keep the notice separate from tool results and persist it before sending,
+                # so subsequent requests replay it in exactly the same position.
+                await self._commit(build_message("user", [], meta={"current_date": today}), on_persist)
         request = self._build_request(self.messages)
         stream = self._stream_provider_turn(run, adapter, request)
         try:
@@ -1014,7 +1028,14 @@ class Agent:
         provider decides whether the request fits.
         """
 
-        messages = [*project(history, self.transcript_path), *extra]
+        messages = []
+        for message in project(history, self.transcript_path):
+            if current_date := current_date_notice(message):
+                message = message | {
+                    "content": [text_block(f"<current_date>{current_date}</current_date>")],
+                }
+            messages.append(message)
+        messages.extend(extra)
         tools = self.tools.definitions
         context = context_size(history)
         if context is None:

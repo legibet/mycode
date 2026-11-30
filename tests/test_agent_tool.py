@@ -385,11 +385,10 @@ class TestBlocking:
         )
         assert _children(parent) == ["child_a", "child_b"]
         children = _host(parent).children
-        assert [flatten_message_text(message) for message in children.load_messages_sync("child_a")] == ["first", "one"]
-        assert [flatten_message_text(message) for message in children.load_messages_sync("child_b")] == [
-            "second",
-            "two",
-        ]
+        for child_id, expected in (("child_a", ["first", "one"]), ("child_b", ["second", "two"])):
+            assert [
+                flatten_message_text(message) for message in children.load_messages_sync(child_id) if message["content"]
+            ] == expected
 
 
 class TestBackground:
@@ -461,8 +460,12 @@ class TestBackground:
         await _finish_jobs(jobs)
 
         assert reviewed == []
-        result = _host(parent).children.load_messages_sync("child_a")[2]["content"][0]
-        assert result["type"] == "tool_result"
+        [result] = [
+            block
+            for message in _host(parent).children.load_messages_sync("child_a")
+            for block in message["content"]
+            if block["type"] == "tool_result"
+        ]
         assert result["output"] == (
             f"{PERMISSION_DENIED_OUTPUT}: bash call needs level standard, this agent allows safe"
         )
@@ -534,7 +537,11 @@ class TestResume:
         assert result.metadata["session_id"] == "child_a"
         assert result.metadata["usage"] == _USAGE
         second = provider.requests_for("child_a")[1]
-        assert [flatten_message_text(message) for message in second.messages] == [
+        assert [
+            flatten_message_text(message)
+            for message in second.messages
+            if not message.get("meta", {}).get("current_date")
+        ] == [
             "first prompt",
             "one",
             "second prompt",
@@ -563,7 +570,11 @@ class TestResume:
         async with asyncio.timeout(5):
             await asyncio.gather(first, resume)
         second = provider.requests_for("child_a")[1]
-        assert [flatten_message_text(message) for message in second.messages] == [
+        assert [
+            flatten_message_text(message)
+            for message in second.messages
+            if not message.get("meta", {}).get("current_date")
+        ] == [
             "first prompt",
             "one",
             "second prompt",
@@ -836,8 +847,12 @@ class TestChildSetup:
         assert result.output.startswith("nothing changed")
         request = provider.requests_for("child_a")[0]
         assert [tool["name"] for tool in request.tools] == ["read", "bash"]
-        results = _host(parent).children.load_messages_sync("child_a")[2]["content"]
-        outputs = [block["output"] for block in results if block["type"] == "tool_result"]
+        outputs = [
+            block["output"]
+            for message in _host(parent).children.load_messages_sync("child_a")
+            for block in message["content"]
+            if block["type"] == "tool_result"
+        ]
         assert outputs[0] == "error: unknown tool: write"
         assert outputs[1] == f"{PERMISSION_DENIED_OUTPUT}: bash call needs level standard, this agent allows readonly"
         assert not outputs[2].startswith(PERMISSION_DENIED_OUTPUT)

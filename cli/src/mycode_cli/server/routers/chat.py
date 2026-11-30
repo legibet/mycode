@@ -20,7 +20,7 @@ from fastapi.responses import StreamingResponse
 from mycode import has_compactable_history
 from mycode.agent import Agent
 from mycode.attachments import Attachment, build_attachment_blocks
-from mycode.messages import ContentBlock, ConversationMessage, build_message, text_block
+from mycode.messages import ContentBlock, ConversationMessage, build_message, current_date_notice, text_block
 from mycode.models import ModelMetadata
 from mycode_cli.attachments import file_block, media_block
 from mycode_cli.background import BackgroundJobs
@@ -156,18 +156,22 @@ async def _build_user_message(
     return build_message("user", blocks), uploads
 
 
-def _validate_rewind_request(data: SessionData | None, rewind_to: int) -> None:
+def _rewind_timeline_index(data: SessionData | None, rewind_to: int) -> int:
+    """Resolve an API history index to an index in the persisted timeline."""
+
     if data is None:
         raise HTTPException(status_code=400, detail="rewind_to requires an existing session")
 
     messages = data["messages"]
-    if not (0 <= rewind_to < len(messages)):
+    public_indices = [index for index, message in enumerate(messages) if not current_date_notice(message)]
+    if not (0 <= rewind_to < len(public_indices)):
         raise HTTPException(
             status_code=400,
-            detail=f"rewind_to must reference a visible message index between 0 and {len(messages) - 1}",
+            detail=f"rewind_to must reference a visible message index between 0 and {len(public_indices) - 1}",
         )
 
-    target = messages[rewind_to]
+    timeline_index = public_indices[rewind_to]
+    target = messages[timeline_index]
     has_user_content = any(
         (block["type"] == "text" and block["text"] and "job" not in block.get("meta", {}))
         or block["type"] in ("image", "document")
@@ -175,6 +179,7 @@ def _validate_rewind_request(data: SessionData | None, rewind_to: int) -> None:
     )
     if target["role"] != "user" or not has_user_content:
         raise HTTPException(status_code=400, detail="rewind_to must reference a real user message")
+    return timeline_index
 
 
 @asynccontextmanager
@@ -283,17 +288,18 @@ async def chat(chat: ChatRequest, store: StoreDep, runs: RunManagerDep) -> ChatR
         await _ensure_idle(runs, session_id)
 
         async with _claim_for_run(store, session_id) as lock:
+            timeline_index = None
             if chat.rewind_to is not None:
-                _validate_rewind_request(await store.load_session(session_id), chat.rewind_to)
+                timeline_index = _rewind_timeline_index(await store.load_session(session_id), chat.rewind_to)
 
             # All validation passed. Save uploads, land the rewind marker (if any)
             # and register the user turn in the catalog: first turn creates the
             # entry and sets the title, later turns bump updated_at.
             await asyncio.to_thread(_write_uploads, uploads)
-            if chat.rewind_to is not None:
+            if timeline_index is not None:
                 # A result for a tool call that is no longer in the history would confuse the model.
                 await jobs.close()
-                await store.append_rewind(session_id, chat.rewind_to)
+                await store.append_rewind(session_id, timeline_index)
             session = await store.record_user_turn(
                 session_id,
                 cwd=cwd,

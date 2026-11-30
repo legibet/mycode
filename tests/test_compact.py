@@ -8,7 +8,7 @@ import json
 from collections.abc import AsyncIterator
 from contextlib import suppress
 from dataclasses import replace
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Unpack
 from unittest.mock import patch
@@ -19,7 +19,9 @@ from mycode import CompactEvent, UsageEvent, tool
 from mycode.agent import Agent
 from mycode.compact import NothingToCompactError, build_marker, find_keep_from, project
 from mycode.messages import ConversationMessage, MessageMeta, flatten_message_text, text_block
+from mycode.providers.anthropic_like import AnthropicAdapter
 from mycode.providers.base import MessageDone, ProviderRequest, ProviderStreamEvent
+from mycode.providers.openai_chat import OpenAIChatAdapter
 from mycode.session import SessionStore
 
 
@@ -87,6 +89,86 @@ def store(tmp_path: Path) -> SessionStore:
 
 def make_agent(tmp_path: Path) -> Agent:
     return Agent(model="m", provider="anthropic", session_dir=tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_current_date_replays_across_tool_steps_resume_and_rewind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    day = date(2026, 11, 30)
+
+    class Clock:
+        @staticmethod
+        def today() -> date:
+            return day
+
+    def resume() -> Agent:
+        return Agent(
+            model="m",
+            provider="anthropic",
+            session_dir=tmp_path,
+            session_id="dated",
+            tools=[dump],
+            include_current_date=True,
+        )
+
+    class OvernightAdapter(_Adapter):
+        async def stream_turn(self, request: ProviderRequest) -> AsyncIterator[ProviderStreamEvent]:
+            nonlocal day
+            async for event in super().stream_turn(request):
+                yield event
+            day = date(2026, 12, 1)
+
+    monkeypatch.setattr("mycode.agent.date", Clock)
+    adapter = OvernightAdapter(_call("call_1", 1), _reply("done"), _reply("resumed"), _reply("rewound"))
+    with patch("mycode.agent.get_provider_adapter", return_value=adapter):
+        for text in ("first", "second"):
+            async for _ in resume().achat(text):
+                pass
+        await SessionStore(data_dir=tmp_path).append_rewind("dated", 2)
+        async for _ in resume().achat("after rewind"):
+            pass
+
+    first, after_tool, *_ = adapter.requests
+    november = "<current_date>2026-11-30</current_date>"
+    december = "<current_date>2026-12-01</current_date>"
+    chat_adapter = OpenAIChatAdapter()
+    chat = [chat_adapter._build_request_payload(request)["messages"] for request in adapter.requests]
+    assert chat[0] == [{"role": "user", "content": "first"}, {"role": "user", "content": november}]
+    assert chat[1][:2] == chat[0]
+    assert chat[1][-2:] == [
+        {"role": "tool", "tool_call_id": "call_1", "content": "x"},
+        {"role": "user", "content": december},
+    ]
+    assert chat[2][:-2] == chat[1]
+    assert chat[2][-1] == {"role": "user", "content": "second"}
+    assert chat[3][:-2] == chat[0]
+    assert chat[3][-1] == {"role": "user", "content": december}
+
+    anthropic = AnthropicAdapter()
+    original = anthropic._build_request_payload(first)["messages"]
+    continued = anthropic._build_request_payload(after_tool)["messages"]
+    assert original[-1]["content"][0].pop("cache_control") == {"type": "ephemeral"}
+    assert continued[: len(original)] == original
+    assert continued[-2]["content"][0]["type"] == "tool_result"
+    assert continued[-1]["content"][0]["text"] == december
+
+
+@pytest.mark.asyncio
+async def test_auto_compact_restores_date_when_the_tail_has_no_notice() -> None:
+    agent = Agent(model="m", provider="anthropic", context_window=100_000, tools=[dump], include_current_date=True)
+    adapter = _Adapter(_call("call_1", 1, usage={"total_tokens": 80_000}), _reply("summary"), _reply("done"))
+    with patch("mycode.agent.get_provider_adapter", return_value=adapter):
+        async for _ in agent.achat("first"):
+            pass
+
+    first, summary, compacted = adapter.requests
+    notice = first.messages[-1]
+    assert notice.get("meta", {}).get("current_date")
+    assert summary.messages[:-1] == first.messages
+    assert [message["role"] for message in compacted.messages] == ["user", "assistant", "user", "user"]
+    assert compacted.messages[-2]["content"][0]["type"] == "tool_result"
+    assert compacted.messages[-1]["content"] == notice["content"]
 
 
 @pytest.mark.asyncio

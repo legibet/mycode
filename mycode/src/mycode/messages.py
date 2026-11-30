@@ -67,6 +67,8 @@ class MessageMeta(TypedDict, total=False, extra_items=Any):
     input_id: str
     input_ids: list[str]
     steer: bool
+    # Provider-only date notice, stored on an empty user record.
+    current_date: str
     # Compact markers. ``keep_from`` is the index of the first message kept verbatim.
     trigger: CompactTrigger
     keep_from: int
@@ -142,6 +144,14 @@ class RewindMarker(TypedDict):
 
     role: Literal["rewind"]
     meta: RewindMeta
+
+
+def current_date_notice(message: ConversationMessage) -> str | None:
+    """Return the date carried by an empty runtime notice record."""
+
+    if message["role"] == "user" and not message["content"]:
+        return message.get("meta", {}).get("current_date")
+    return None
 
 
 def _with_meta[B: ContentBlock](block: B, meta: BlockMeta | None) -> B:

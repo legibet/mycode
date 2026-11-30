@@ -9,6 +9,7 @@ from mycode.messages import (
     ConversationMessage,
     MessageMeta,
     build_message,
+    current_date_notice,
     flatten_message_text,
     text_block,
 )
@@ -52,6 +53,7 @@ Other facts the next model needs, such as error messages, command output and exa
 Rules:
 - Use terse bullets. Keep file paths, identifiers, commands and error strings exact.
 - Summarize what the user and the assistant said and did. The system prompt is sent again with every request, so leave it out.
+- Leave out runtime <current_date> notices.
 - Leave out what the next model can look up again, such as file contents.
 - If the conversation begins with an earlier summary, merge it: keep what is still true, drop what is stale.
 - Reply with the summary only, as plain text. Do not continue the work or call tools.\
@@ -129,6 +131,8 @@ def should_compact(messages: list[ConversationMessage], context_window: int, thr
 def _starts_step(message: ConversationMessage) -> bool:
     """A step starts at an assistant message or a user message without tool results, so tool results stay with their call."""
 
+    if current_date_notice(message):
+        return False
     return message["role"] == "assistant" or all(block["type"] != "tool_result" for block in message["content"])
 
 

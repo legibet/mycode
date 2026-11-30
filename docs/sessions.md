@@ -197,6 +197,8 @@ When the summary request fails or returns an empty or incomplete summary, nothin
 
 ### Provider projection
 
+A user record with empty `content` and `meta.current_date` stores a runtime date notice. It has no visible bubble and does not start a compaction step. Requests project it into a separate user message containing `<current_date>YYYY-MM-DD</current_date>`, after any tool results already committed at that point. The session API omits these records and translates its public rewind indices back to timeline indices.
+
 Visible state preserves pre-compact history and `compact` markers. When the agent builds a provider request, `compact.project()` rebuilds a provider-facing view from the latest `compact` marker:
 
 - one synthetic `user` message that frames the continuation, embeds the summary text, and points at the original JSONL transcript

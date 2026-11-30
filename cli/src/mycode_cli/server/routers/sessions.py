@@ -10,7 +10,7 @@ from uuid import uuid4
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
-from mycode.messages import ContentBlock, ConversationMessage
+from mycode.messages import ContentBlock, ConversationMessage, current_date_notice
 from mycode.session import apply_rewind
 from mycode_cli.agent_tool import AGENT_INFO_FILE, read_agent_info
 from mycode_cli.server.deps import LOCK_HOLDER, PathId, RunManagerDep, StoreDep, resolve_workspace_cwd
@@ -24,9 +24,13 @@ LOG_CHUNK_BYTES = 64 * 1024
 LOG_POLL_SECONDS = 0.2
 
 
-def _redact_document_data(messages: list[ConversationMessage]) -> list[ConversationMessage]:
+def _public_messages(messages: list[ConversationMessage]) -> list[ConversationMessage]:
+    """Hide runtime notices and strip document data from API messages."""
+
     redacted: list[ConversationMessage] = []
     for message in messages:
+        if current_date_notice(message):
+            continue
         content: list[ContentBlock] = []
         for block in message["content"]:
             if block["type"] == "document" and block["data"]:
@@ -78,11 +82,11 @@ async def load_session(session_id: PathId, store: StoreDep, runs: RunManagerDep)
         if active := await runs.snapshot_session(session_id):
             return {
                 "session": await store.load_metadata(session_id),
-                "messages": _redact_document_data(active["messages"]),
+                "messages": _public_messages(active["messages"]),
                 **active["totals"].payload(),
                 "active_run": active["run"],
                 "pending_events": active["pending_events"],
-                "pending": {kind: _redact_document_data(messages) for kind, messages in active["pending"].items()},
+                "pending": {kind: _public_messages(messages) for kind, messages in active["pending"].items()},
                 "jobs": jobs,
             }
         data = await store.load_session(session_id)
@@ -92,7 +96,7 @@ async def load_session(session_id: PathId, store: StoreDep, runs: RunManagerDep)
     )
     return {
         "session": session,
-        "messages": _redact_document_data(messages),
+        "messages": _public_messages(messages),
         **totals.payload(),
         "active_run": None,
         "pending_events": [],
@@ -119,18 +123,18 @@ async def load_agent_session(
         if active := await runs.snapshot_session(f"{session_id}/{child_id}"):
             return {
                 "session": session,
-                "messages": _redact_document_data(active["messages"]),
+                "messages": _public_messages(active["messages"]),
                 **active["totals"].payload(),
                 "active_run": active["run"],
                 "pending_events": active["pending_events"],
-                "pending": {kind: _redact_document_data(messages) for kind, messages in active["pending"].items()},
+                "pending": {kind: _public_messages(messages) for kind, messages in active["pending"].items()},
                 "jobs": [],
             }
         raw = await asyncio.to_thread(children.load_raw_messages_sync, child_id)
 
     return {
         "session": session,
-        "messages": _redact_document_data(apply_rewind(raw)),
+        "messages": _public_messages(apply_rewind(raw)),
         **sum_session_totals(raw).payload(),
         "active_run": None,
         "pending_events": [],

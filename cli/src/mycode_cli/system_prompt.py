@@ -14,7 +14,6 @@ import logging
 import re
 from collections import deque
 from dataclasses import dataclass
-from datetime import date
 from pathlib import Path
 
 import yaml
@@ -53,6 +52,7 @@ You are mycode, a coding agent working in the user's workspace.
 - Read a file before editing it.
 - Use edit for targeted changes and write only for new files or complete rewrites.
 - Issue independent tool calls together in one response.
+- Use the latest <current_date> notice as the current local date.
 - Respond in the user's language, and be concise and relevant.\
 """
 
@@ -75,7 +75,7 @@ def build_system_prompt(cwd: str, skills: list[Skill]) -> str:
     if skills_prompt:
         parts.append(skills_prompt)
 
-    parts.append(f"Current working directory: {cwd}\nCurrent date: {date.today().strftime('%Y-%m-%d')}")
+    parts.append(f"Current working directory: {cwd}")
     return "\n\n".join(parts)
 
 

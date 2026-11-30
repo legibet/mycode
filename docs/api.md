@@ -35,7 +35,7 @@ Exactly one of `message` or `input` is required.
 
 - `provider` — provider id or configured alias name
 - `reasoning_effort` — request-level effort; omit the field, or send `null`/`"auto"`, to leave effort unspecified
-- `rewind_to` — visible message index to rewind to before sending the new message; target must be a real user message (a wake message made of background job notifications is not one). The rewind kills the session's background jobs and drops their undelivered results before the marker lands
+- `rewind_to` — index in the session API's `messages` array to rewind to before sending the new message. The target must be a real user message (a wake message made of background job notifications is not one). The rewind kills the session's background jobs and drops their undelivered results before the marker lands
 - A standalone `/<skill-name>` token adds the matching skill for `cwd`. The message prepends a hidden snapshot containing the frontmatter-free skill body, source path, and base directory, then keeps the original user text. Other slash tokens are sent as text.
 
 Structured `input` uses `ChatInputBlock`:
@@ -397,7 +397,7 @@ Load session with full message history. If the session has an active run, overla
 }
 ```
 
-For an active chat run, `messages` ends with the run's last committed user message: the input, a `tool_result` message, or a delivered steer or queued message once its `user_message` event is buffered. `pending_events` holds the buffered SSE events after that point, which rebuild the rest of the turn exactly as the live stream did. The web UI reapplies them, then reconnects with `after=<last seq>`, or `after=<active_run.last_seq>` when nothing is pending.
+The `messages` array omits internal runtime date notices. For an active chat run, `messages` includes history through the run's last committed user message, including delivered steers and queued messages once their `user_message` event is buffered. `pending_events` holds the buffered SSE events after that point, which rebuild the rest of the turn exactly as the live stream did. The web UI reapplies them, then reconnects with `after=<last seq>`, or `after=<active_run.last_seq>` when nothing is pending.
 
 `pending` lists the active run's undelivered steers and queued messages, each a user message carrying `meta.input_id`, with document data redacted as in `messages`. Queued messages whose turn has started but is not yet announced by `user_message` are still listed, so a reconnect during that turn's first request shows them; the event then removes them. Background job notifications waiting as steers or queue items are not listed: they are not user input and the client never restores them. Idle sessions return empty lists.
 

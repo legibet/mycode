@@ -264,6 +264,10 @@ Construct an `Agent` with the same `(session_dir, session_id)` to resume across 
 
 Once a commit starts, the callback and SDK append finish before cancellation is reported, and the record still joins `agent.messages`. A committed record is never rolled back; a failed one propagates the error and stays out of `agent.messages`, so memory never runs ahead of the log.
 
+### Current date
+
+`Agent(include_current_date=True)` adds the machine's local date to the first chat request and again when the date changes or the replayed context no longer contains it. The CLI and web server enable this. The date is saved with the conversation and replays in its original position. Summary requests use the dates already in their slice of history.
+
 ### Compaction
 
 Before every provider request the agent estimates the context that request will send, from the last reported `meta.usage.total_tokens` and the messages added since. When the estimate reaches `context_window * compact_threshold` (default `0.8`; pass `0` to disable), the agent compacts first. It keeps a short recent tail verbatim and sends the normal request, cut where that tail starts, plus one user message that asks for a summary, so providers can reuse the cached prefix. It then commits a `compact` marker carrying `meta.trigger="auto"` and emits a `compact` event with the same trigger and a `usage` event. The pre-compact messages stay in place; provider requests see the summary followed by the tail. The rules are in `docs/sessions.md`, Context Compaction.

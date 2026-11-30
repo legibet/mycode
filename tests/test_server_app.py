@@ -11,7 +11,7 @@ from base64 import b64encode
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from threading import Event as ThreadEvent
 from types import SimpleNamespace
@@ -26,7 +26,7 @@ from starlette.types import Message
 
 from mycode import Event, TextEvent, UsageEvent
 from mycode.agent import PersistCallback
-from mycode.messages import ConversationMessage, RewindMarker, build_message, text_block
+from mycode.messages import ConversationMessage, RewindMarker, build_message, flatten_message_text, text_block
 from mycode.providers.base import MessageDone, ProviderRequest, ProviderStreamEvent, TextDelta
 from mycode.session import SessionStore as TimelineStore
 from mycode_cli.attachments import MAX_PDF_PAGES
@@ -229,7 +229,8 @@ def test_chat_reads_only_required_history_and_preserves_replay_and_cost(
         for block in message["content"]:
             assert block["type"] == "text"
             texts.append(block["text"])
-    assert texts == (["kept", "answer"] if has_timeline and history != "rewind" else []) + ["follow-up"]
+    assert texts[:-1] == (["kept", "answer"] if has_timeline and history != "rewind" else []) + ["follow-up"]
+    assert texts[-1].startswith("<current_date>")
     usage = [event for event in events if event["type"] == "usage"]
     assert usage
     assert usage[-1].get("session_cost") == ({"total": 0.75} if has_timeline else None)
@@ -760,7 +761,11 @@ async def test_steers_and_queue_are_delivered_and_persisted(tmp_path: Path, monk
         ("q2", True, ["s1", "q2"]),
         ("q1", None, ["q1"]),
     ]
-    persisted = [message for message in run.store.load_raw_messages_sync("s1") if message["role"] == "user"]
+    persisted = [
+        message
+        for message in run.store.load_raw_messages_sync("s1")
+        if message["role"] == "user" and message["content"]
+    ]
     assert [message["meta"].get("input_ids") for message in persisted] == [None, ["s1", "q2"], ["q1"]]
     assert persisted[1]["meta"]["steer"] is True
     assert state.status == "completed"
@@ -1241,6 +1246,41 @@ async def _job_app(
         httpx2.AsyncClient(transport=httpx2.ASGITransport(app), base_url="http://test") as client,
     ):
         yield _JobApp(client, cast(RunManager, app.state.runs), cast(SessionStore, app.state.store), tmp_path)
+
+
+async def test_web_rewind_uses_public_indices_after_a_date_notice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("mycode.agent.date", SimpleNamespace(today=lambda: date(2026, 11, 30)))
+    adapter = _ScriptedAdapter(_reply("one"), _reply("two"), _reply("updated"), hold=0)
+    async with _job_app(tmp_path, monkeypatch, adapter) as app:
+        first = await app.chat("first")
+        await asyncio.wait_for(adapter.held.wait(), 5)
+        active = (await app.client.get("/api/sessions/s1")).json()
+        assert [message["content"][0]["text"] for message in active["messages"]] == ["first"]
+        adapter.release.set()
+        await app.wait(first)
+        await app.wait(await app.chat("second"))
+
+        saved = (await app.client.get("/api/sessions/s1")).json()
+        assert [message["content"][0]["text"] for message in saved["messages"]] == ["first", "one", "second", "two"]
+
+        # The live client saw the first input and reply before "second".
+        await app.wait(await app.chat("replacement", rewind_to=2))
+        rewound = (await app.client.get("/api/sessions/s1")).json()
+
+    assert [message["content"][0]["text"] for message in rewound["messages"]] == [
+        "first",
+        "one",
+        "replacement",
+        "updated",
+    ]
+    assert [flatten_message_text(message) for message in adapter.requests[-1]] == [
+        "first",
+        "<current_date>2026-11-30</current_date>",
+        "one",
+        "replacement",
+    ]
 
 
 async def test_result_after_the_turn_wakes_the_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
