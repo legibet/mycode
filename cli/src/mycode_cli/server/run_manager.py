@@ -24,7 +24,7 @@ from mycode.events import (
     UsageEvent,
     UserMessageEvent,
 )
-from mycode.messages import ConversationMessage, merge_user_messages, user_text_message
+from mycode.messages import ConversationMessage, current_date_notice, merge_user_messages, user_text_message
 from mycode_cli.background import BackgroundJobs, is_job_message
 from mycode_cli.permissions import ToolReviewDecision
 from mycode_cli.runtime import LocalAgentHost
@@ -663,8 +663,12 @@ class RunManager:
         async with state.condition:
             state.committed.append(message)
             # A steer or queued message enters history with its user_message
-            # event, which clients apply as the start of its segment.
-            if message["role"] == "user" and "input_ids" not in message.get("meta", {}):
+            # event. A hidden date notice must not advance history past it.
+            if (
+                message["role"] == "user"
+                and "input_ids" not in message.get("meta", {})
+                and not current_date_notice(message)
+            ):
                 state.history_len = len(state.committed)
                 state.history_seq = state.next_seq - 1
 

@@ -1248,6 +1248,48 @@ async def _job_app(
         yield _JobApp(client, cast(RunManager, app.state.runs), cast(SessionStore, app.state.store), tmp_path)
 
 
+async def test_reconnect_before_queued_turn_is_announced_after_midnight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    today = date(2026, 11, 30)
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    monkeypatch.setattr("mycode.agent.date", SimpleNamespace(today=lambda: today))
+
+    class OvernightAdapter(_ScriptedAdapter):
+        @override
+        async def stream_turn(self, request: ProviderRequest) -> AsyncIterator[ProviderStreamEvent]:
+            if not self.requests:
+                first_started.set()
+                await release_first.wait()
+            async for event in super().stream_turn(request):
+                yield event
+
+    adapter = OvernightAdapter(_reply("one"), _reply("two"), hold=1)
+    async with _job_app(tmp_path, monkeypatch, adapter) as app:
+        run = await app.chat("first")
+        await asyncio.wait_for(first_started.wait(), 5)
+        queued = await app.client.post("/api/sessions/s1/queue", json={"message": "next", "input_id": "q1"})
+        assert queued.status_code == 200
+        today = date(2026, 12, 1)
+        release_first.set()
+        await asyncio.wait_for(adapter.held.wait(), 5)
+        assert flatten_message_text(adapter.requests[-1][-1]) == "<current_date>2026-12-01</current_date>"
+
+        # The continuation is committed, but its first provider event has not arrived.
+        snapshot = (await app.client.get("/api/sessions/s1")).json()
+        assert [flatten_message_text(message) for message in snapshot["messages"]] == ["first"]
+        assert [message["meta"]["input_id"] for message in snapshot["pending"]["queue"]] == ["q1"]
+        assert [event["type"] for event in snapshot["pending_events"]] == ["usage"]
+        after = snapshot["pending_events"][-1]["seq"]
+
+        adapter.release.set()
+        await app.wait(run)
+        events = [event async for event in app.runs.stream_events(run.id, after)]
+        [delivered] = [event["message"] for event in events if event["type"] == "user_message"]
+        assert flatten_message_text(delivered) == "next"
+
+
 async def test_web_rewind_uses_public_indices_after_a_date_notice(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
