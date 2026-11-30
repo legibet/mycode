@@ -182,6 +182,7 @@ def _new_agent(
         compact_threshold=settings.compact_threshold,
         max_turns=max_turns,
         system=system,
+        include_current_date=True,
         tools=tools,
         hooks=build_permission_hooks(settings, skills=skills, review=review),
         deps=deps,

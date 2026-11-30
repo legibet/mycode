@@ -6,7 +6,7 @@ import threading
 from collections.abc import AsyncIterator
 from copy import deepcopy
 from dataclasses import asdict
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -38,7 +38,7 @@ from mycode import (
     text_block,
     tool,
 )
-from mycode.messages import BlockMeta, MessageMeta, flatten_message_text
+from mycode.messages import BlockMeta, MessageMeta, flatten_message_text, tool_result_block, tool_use_block
 from mycode.models import resolve_model_metadata
 from mycode.providers.base import MessageDone, ProviderStreamEvent, TextDelta, ThinkingDelta
 
@@ -324,6 +324,59 @@ def test_agent_forwards_runtime_configuration_to_provider(tmp_path: Path) -> Non
         "note",
         "ping",
     }
+
+
+@pytest.mark.asyncio
+async def test_current_date_notices_mark_each_change_of_the_local_date() -> None:
+    def stamp(day: int, hour: int, minute: int = 0) -> MessageMeta:
+        """A commit stamp for a local time on a day of March 2026, in UTC as the agent writes it."""
+
+        return {"created_at": datetime(2026, 3, day, hour, minute).astimezone(UTC).isoformat()}
+
+    def notice(day: int) -> ContentBlock:
+        return text_block(f"<current_date>2026-03-0{day}</current_date>")
+
+    call = tool_use_block(tool_id="call_1", name="ping", input={"text": "x"})
+    result = tool_result_block(tool_use_id="call_1", output="pong: x")
+    agent = Agent(
+        model="gpt-5.5",
+        include_current_date=True,
+        messages=[
+            # A message without a stamp has no date to report.
+            build_message("user", [text_block("unstamped")]),
+            build_message("assistant", [text_block("ok")]),
+            build_message("user", [text_block("start")], meta=stamp(2, 9)),
+            build_message("assistant", [text_block("hi")]),
+            build_message("user", [text_block("run it")], meta=stamp(2, 23, 55)),
+            build_message("assistant", [call]),
+            # Midnight passed while the tool ran.
+            build_message("user", [result], meta=stamp(3, 0, 5)),
+            build_message("assistant", [text_block("ran")]),
+        ],
+    )
+    adapter = _FakeProviderAdapter([_text_turn("one"), _text_turn("two")])
+    with patch("mycode.agent.get_provider_adapter", return_value=adapter):
+        await _collect_events(agent.achat(build_message("user", [text_block("next")], meta=stamp(4, 9))))
+        await _collect_events(agent.achat(build_message("user", [text_block("more")], meta=stamp(4, 10))))
+
+    first, second = adapter.message_snapshots
+    assert [message["content"] for message in first] == [
+        [text_block("unstamped")],
+        [text_block("ok")],
+        [notice(2), text_block("start")],
+        [text_block("hi")],
+        [text_block("run it")],
+        [call],
+        [result],
+        [notice(3)],
+        [text_block("ran")],
+        [notice(4), text_block("next")],
+    ]
+    # The next request repeats the notices in place and adds none for the same date.
+    assert second[: len(first)] == first
+    assert [message["content"] for message in second[len(first) :]] == [[text_block("one")], [text_block("more")]]
+    # The notices exist only in requests.
+    assert agent.messages[8]["content"] == [text_block("next")]
 
 
 def test_agent_requires_explicit_provider_for_unknown_models(tmp_path: Path) -> None:

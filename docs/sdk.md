@@ -42,6 +42,12 @@ async for event in agent.achat("Hello"):
 
 `flatten_message_text(message)` joins a message's non-empty text blocks as paragraphs.
 
+### Current date
+
+`Agent(include_current_date=True)` tells the model the machine's local date. It is off by default; the CLI and web server turn it on.
+
+The first user message of a request that has `meta.created_at` carries a `<current_date>YYYY-MM-DD</current_date>` notice, and so does each later one committed on a different local date than the one before it. Tool results count as user messages, so a turn that runs past midnight reports the new date with its next tool results. The agent derives the notices from `meta.created_at` each time it builds a request and stores nothing: `agent.messages`, `on_persist` and the session log never contain them. docs/sessions.md, Current date notices, gives their placement.
+
 ### Attachments
 
 ```python
@@ -132,7 +138,7 @@ At the boundary all pending steers merge into one `user` message: each item's co
 
 ### Switching models
 
-`agent.set_model(model, ...)` switches the model between operations and raises `RuntimeError` during one. It takes the constructor's model and endpoint arguments (`provider`, `api_key`, `api_base`, `reasoning_effort`, `legacy_max_tokens`, `max_tokens`, `context_window`, `supports_image_input`, `supports_pdf_input`) and replaces all of them: an omitted argument takes its constructor default, not the previous value, so a custom endpoint must pass `api_key` / `api_base` again. Capability fields and pricing are re-resolved as at construction. History, session, tools, hooks, `deps`, `system`, and the timeout, retry, and compact settings are kept; the next request replays the history to the new provider. Assign these fields only through `set_model()`; direct assignment leaves the derived capability fields stale. `reasoning_effort` alone may also be assigned directly.
+`agent.set_model(model, ...)` switches the model between operations and raises `RuntimeError` during one. It takes the constructor's model and endpoint arguments (`provider`, `api_key`, `api_base`, `reasoning_effort`, `legacy_max_tokens`, `max_tokens`, `context_window`, `supports_image_input`, `supports_pdf_input`) and replaces all of them: an omitted argument takes its constructor default, not the previous value, so a custom endpoint must pass `api_key` / `api_base` again. Capability fields and pricing are re-resolved as at construction. History, session, tools, hooks, `deps`, `system`, `include_current_date`, and the timeout, retry, and compact settings are kept; the next request replays the history to the new provider. Assign these fields only through `set_model()`; direct assignment leaves the derived capability fields stale. `reasoning_effort` alone may also be assigned directly.
 
 ### Cancellation
 

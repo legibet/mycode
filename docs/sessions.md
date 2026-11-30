@@ -210,6 +210,15 @@ Everything else before the marker, including earlier markers and their tails, is
 
 Provider adapters receive this view as `ProviderRequest.messages`. The visible list seen by UIs and used by rewind never contains these synthetic substitutes.
 
+### Current date notices
+
+With `Agent(include_current_date=True)`, the agent adds the local date to the projected view. It walks the view's `user` messages that carry `meta.created_at` and converts each stamp to a local date. The first such message gets a notice, and so does each later one whose date differs from the one before it. The notice is the text `<current_date>YYYY-MM-DD</current_date>`:
+
+- a `user` message without tool results gets it as its first text block
+- a `user` message with tool results is followed by a separate `user` message that holds only the notice, because the OpenAI adapters send a message's text ahead of its tool results
+
+The notices are a function of the committed stamps, so a later request repeats the earlier ones in the same place and the provider's cached prefix stays valid. After a compaction the summary has no stamp, and the first stamped `user` message of the tail or after it carries the date. A summary request gets the notices of its own cut history, which match the normal request up to the cut. The date the model sees is the date of its newest stamped `user` message. A request sent after midnight whose newest `user` message was committed before it still shows the previous date, and the next tool results or user input bring the new one.
+
 ## Rewind
 
 Triggered by `POST /api/chat` with `rewind_to`:

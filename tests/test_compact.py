@@ -546,6 +546,25 @@ async def test_compaction_summarizes_the_messages_before_the_tail_and_keeps_the_
 
 
 @pytest.mark.asyncio
+async def test_current_date_follows_the_tail_once_its_message_is_summarized() -> None:
+    agent = Agent(model="m", provider="anthropic", context_window=100_000, tools=[dump], include_current_date=True)
+    adapter = _Adapter(_call("c1", 1, usage={"total_tokens": 80_000}), _reply("SUMMARY"), _reply("done"))
+
+    with patch("mycode.agent.get_provider_adapter", return_value=adapter):
+        async for _ in agent.achat("hello"):
+            pass
+
+    first, summary, after = adapter.requests
+    notice, hello = first.messages[0]["content"]
+    assert hello == text_block("hello")
+    # The summary request repeats the dated prefix, so the provider can reuse its cache.
+    assert summary.messages[:-1] == first.messages
+    # The summary replaced the dated message: the tool results that follow carry the date.
+    assert after.messages[1:3] == agent.messages[1:3]
+    assert [message["content"] for message in after.messages[3:]] == [[notice]]
+
+
+@pytest.mark.asyncio
 async def test_failed_auto_compact_is_not_retried_in_the_same_turn() -> None:
     usage: MessageMeta = {"usage": {"total_tokens": 90_000, "input_tokens": 89_000, "output_tokens": 1_000}}
     agent = Agent(model="m", provider="anthropic", context_window=100_000, tools=[dump])

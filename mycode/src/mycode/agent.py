@@ -131,6 +131,7 @@ class Agent:
         supports_image_input: bool | None = None,
         supports_pdf_input: bool | None = None,
         system: str = "",
+        include_current_date: bool = False,
         tools: Sequence[ToolSpec] = (),
         hooks: Hooks | None = None,
         deps: object | None = None,
@@ -174,6 +175,7 @@ class Agent:
         self.compact_threshold = compact_threshold if compact_threshold is not None else DEFAULT_COMPACT_THRESHOLD
 
         self.system = system
+        self.include_current_date = include_current_date
         self.hooks = hooks or Hooks()
 
         # History resolution:
@@ -1009,12 +1011,18 @@ class Agent:
     def _build_request(self, history: list[ConversationMessage], *extra: ConversationMessage) -> ProviderRequest:
         """Build the request that sends the projection of ``history``, then ``extra``, with the agent's current settings.
 
+        With ``include_current_date`` the projection also carries the date
+        notices.
+
         The output limit is the model's maximum, lowered to the room the
         context leaves in the window. With no room left it is not lowered: the
         provider decides whether the request fits.
         """
 
-        messages = [*project(history, self.transcript_path), *extra]
+        messages = project(history, self.transcript_path)
+        if self.include_current_date:
+            messages = _with_date_notices(messages)
+        messages = [*messages, *extra]
         tools = self.tools.definitions
         context = context_size(history)
         if context is None:
@@ -1342,6 +1350,34 @@ def _created_at(message: ConversationMessage) -> datetime | None:
     except ValueError:
         return None
     return stamp if stamp.tzinfo is not None else None
+
+
+def _with_date_notices(messages: list[ConversationMessage]) -> list[ConversationMessage]:
+    """Add a ``<current_date>`` notice to each user message committed on a new local date.
+
+    The first stamped user message carries a notice, and so does each later
+    one whose date differs from the user message before it. The notices are
+    derived from the committed stamps, so every request repeats the earlier
+    ones in the same place.
+    """
+
+    dated: list[ConversationMessage] = []
+    current: str | None = None
+    for message in messages:
+        created = _created_at(message) if message["role"] == "user" else None
+        day = created.astimezone().date().isoformat() if created else None
+        if day is None or day == current:
+            dated.append(message)
+            continue
+        current = day
+        notice = text_block(f"<current_date>{day}</current_date>")
+        if any(block["type"] == "tool_result" for block in message["content"]):
+            # Tool results must directly follow their calls, and the OpenAI
+            # adapters send a message's text ahead of its results.
+            dated += [message, build_message("user", [notice])]
+        else:
+            dated.append(message | {"content": [notice, *message["content"]]})
+    return dated
 
 
 def _turn_elapsed_ms(turn_start: ConversationMessage, record: ConversationMessage) -> int | None:

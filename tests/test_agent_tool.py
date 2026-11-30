@@ -18,7 +18,7 @@ from typing import Any, cast
 import pytest
 
 from mycode import Agent, ToolDoneEvent, ToolOutputEvent
-from mycode.messages import ContentBlock, MessageMeta, build_message, flatten_message_text
+from mycode.messages import ContentBlock, MessageMeta, build_message, flatten_message_text, text_block
 from mycode.models import resolve_model_metadata
 from mycode.providers.base import MessageDone, ProviderRequest, ProviderStreamEvent, TextDelta
 from mycode.tools import ToolContext, ToolExecutionResult, ToolOutputCallback
@@ -256,7 +256,8 @@ class TestBlocking:
         assert "".join(event.output for event in summary) == "Read notes.txt\nFound it.\n"
 
         [first, _] = provider.requests_for("child_a")
-        assert flatten_message_text(first.messages[0]) == "summarize notes.txt"
+        _date_notice, prompt = first.messages[0]["content"]
+        assert prompt == text_block("summarize notes.txt")
         assert "You were started by another agent" in first.system
         assert "agent" not in {tool["name"] for tool in first.tools}
         parent_tools = {tool["name"]: tool for tool in provider.requests_for("parent")[0].tools}
@@ -534,11 +535,9 @@ class TestResume:
         assert result.metadata["session_id"] == "child_a"
         assert result.metadata["usage"] == _USAGE
         second = provider.requests_for("child_a")[1]
-        assert [flatten_message_text(message) for message in second.messages] == [
-            "first prompt",
-            "one",
-            "second prompt",
-        ]
+        [_date_notice, first_prompt], *later = [message["content"] for message in second.messages]
+        assert first_prompt == text_block("first prompt")
+        assert later == [[text_block("one")], [text_block("second prompt")]]
         info = _info(parent, "child_a")
         assert (info["description"], info["created_at"]) == ("First", created_at)
         assert _children(parent) == ["child_a"]
@@ -563,11 +562,9 @@ class TestResume:
         async with asyncio.timeout(5):
             await asyncio.gather(first, resume)
         second = provider.requests_for("child_a")[1]
-        assert [flatten_message_text(message) for message in second.messages] == [
-            "first prompt",
-            "one",
-            "second prompt",
-        ]
+        [_date_notice, first_prompt], *later = [message["content"] for message in second.messages]
+        assert first_prompt == text_block("first prompt")
+        assert later == [[text_block("one")], [text_block("second prompt")]]
 
     async def test_resumed_child_keeps_its_stored_provider(
         self, tmp_path: Path, provider: _Provider, monkeypatch: pytest.MonkeyPatch

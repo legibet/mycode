@@ -224,12 +224,14 @@ def test_chat_reads_only_required_history_and_preserves_replay_and_cost(
             events = [json.loads(line[6:]) for line in stream.iter_lines() if line.startswith("data: {")]
 
     assert adapter.messages is not None
-    texts: list[str] = []
-    for message in adapter.messages:
-        for block in message["content"]:
-            assert block["type"] == "text"
-            texts.append(block["text"])
-    assert texts == (["kept", "answer"] if has_timeline and history != "rewind" else []) + ["follow-up"]
+    *replayed, sent = adapter.messages
+    assert [message["content"] for message in replayed] == (
+        [[text_block("kept")], [text_block("answer")]] if has_timeline and history != "rewind" else []
+    )
+    notice, follow_up = sent["content"]
+    assert notice["type"] == "text"
+    assert notice["text"].startswith("<current_date>")
+    assert follow_up == text_block("follow-up")
     usage = [event for event in events if event["type"] == "usage"]
     assert usage
     assert usage[-1].get("session_cost") == ({"total": 0.75} if has_timeline else None)
@@ -317,7 +319,7 @@ def test_chat_skill_reference_reaches_provider_and_keeps_visible_title(
 
     assert adapter.messages is not None
     user_blocks = adapter.messages[0]["content"]
-    skill_block, prompt_block = user_blocks[0], user_blocks[-1]
+    _date_notice, skill_block, prompt_block = user_blocks
     assert skill_block["type"] == "text"
     assert prompt_block["type"] == "text"
     assert "Review the interface carefully." in skill_block["text"]
@@ -362,7 +364,7 @@ def test_chat_bounds_text_attachments_and_saves_large_uploads(tmp_path: Path, mo
 
     assert adapter.messages is not None
     attachment_texts: list[str] = []
-    for block in adapter.messages[0]["content"][1:]:
+    for block in adapter.messages[0]["content"][2:]:
         assert block["type"] == "text"
         attachment_texts.append(block["text"])
     workspace_file, uploaded, small = attachment_texts
@@ -407,7 +409,7 @@ def test_chat_includes_media_within_the_limits_and_saves_the_rest(
             list(stream.iter_lines())
 
     assert adapter.messages is not None
-    included, uploaded, workspace_file = adapter.messages[0]["content"][1:]
+    included, uploaded, workspace_file = adapter.messages[0]["content"][2:]
     assert included == {
         "type": "image",
         "data": b64encode(image).decode(),

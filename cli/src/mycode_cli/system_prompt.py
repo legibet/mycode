@@ -14,7 +14,6 @@ import logging
 import re
 from collections import deque
 from dataclasses import dataclass
-from datetime import date
 from pathlib import Path
 
 import yaml
@@ -75,7 +74,7 @@ def build_system_prompt(cwd: str, skills: list[Skill]) -> str:
     if skills_prompt:
         parts.append(skills_prompt)
 
-    parts.append(f"Current working directory: {cwd}\nCurrent date: {date.today().strftime('%Y-%m-%d')}")
+    parts.append(f"Current working directory: {cwd}")
     return "\n\n".join(parts)
 
 
