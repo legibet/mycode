@@ -33,9 +33,18 @@ export interface ToolRuntime {
   finalOutput: string | null;
   metadata: Record<string, unknown> | null;
   isError: boolean;
+  /** Live state only: the calls the code of a `python` call made, in the
+   * order they started. Their runtimes are keyed by their own ids. */
+  calls?: ToolCall[];
 }
 
 export type ToolInput = Record<string, unknown>;
+
+export interface ToolCall {
+  id: string;
+  name: string;
+  input: ToolInput;
+}
 
 export interface TextBlock {
   type: "text";
@@ -57,6 +66,10 @@ export interface ToolUseBlock {
   name: string;
   input: ToolInput;
   runtime?: ToolRuntime;
+  /** Render-only, `python` calls: the calls its code made, as tool rows. */
+  children?: ToolUseBlock[];
+  /** Render-only, `python` calls: calls made that `children` does not list. */
+  omittedChildren?: number;
   renderKey?: string;
   meta?: Record<string, unknown>;
 }
@@ -306,6 +319,8 @@ export interface PermissionRequest {
   preview: string;
   /** The description of the subagent whose tool call this is. */
   agent?: string;
+  /** The description of the `python` call whose code made this call. */
+  script?: string;
 }
 
 export interface ThemeContextValue {

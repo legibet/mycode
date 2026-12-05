@@ -355,6 +355,60 @@ function buildToolRuntime(
   };
 }
 
+/**
+ * A `python` call with the calls its code made as child tool rows: the calls
+ * this view saw start, with their live runtimes, else those its result
+ * metadata lists, which is all a reloaded session has.
+ */
+function withChildren(
+  block: ToolUseBlock,
+  toolRuntimeById: Record<string, ToolRuntime>,
+): ToolUseBlock {
+  if (block.name !== "python") return block;
+  const live = toolRuntimeById[block.id]?.calls;
+  if (live?.length) {
+    return {
+      ...block,
+      children: live.map((call) => ({
+        type: "tool_use",
+        id: call.id,
+        name: call.name,
+        input: isObject(call.input) ? call.input : EMPTY_TOOL_INPUT,
+        runtime: buildToolRuntime(toolRuntimeById[call.id], null),
+        renderKey: call.id,
+      })),
+    };
+  }
+  const metadata = block.runtime?.metadata;
+  const calls = metadata?.["calls"];
+  if (!Array.isArray(calls)) return block;
+  const omitted = metadata?.["omitted"];
+  return {
+    ...block,
+    children: calls.filter(isObject).map((call, index) => {
+      // The SDK numbers nested calls under their parent in the order they
+      // were made, the order of the records, so a reload keeps the live keys.
+      const id = `${block.id}/${index + 1}`;
+      const output = call["output"];
+      const result = createToolResultBlock(
+        id,
+        typeof output === "string" ? output : null,
+        isObject(call["metadata"]) ? call["metadata"] : null,
+        call["is_error"] === true,
+      );
+      return {
+        type: "tool_use",
+        id,
+        name: typeof call["name"] === "string" ? call["name"] : "tool",
+        input: isObject(call["input"]) ? call["input"] : EMPTY_TOOL_INPUT,
+        runtime: buildToolRuntime(undefined, result),
+        renderKey: id,
+      };
+    }),
+    omittedChildren: typeof omitted === "number" ? omitted : 0,
+  };
+}
+
 function createCompactMarker(sourceIndex: number): CompactMarkerMessage {
   return {
     kind: "compact-marker",
@@ -689,12 +743,7 @@ export function buildRenderMessages(
     turnAgentResults = [];
   };
 
-  const projectedInput = (toolUseId: string) => {
-    const entry = toolIndex.get(toolUseId);
-    const message = entry && result[entry.messageIndex];
-    const block = message && isChatMessage(message) ? message.content[entry.blockIndex] : undefined;
-    return block?.type === "tool_use" ? block.input : undefined;
-  };
+  const projectedInput = (toolUseId: string) => findToolUse(result, toolUseId)?.input;
 
   const ensureAssistantRenderMessage = (sourceIndex: number) => {
     if (currentAssistant) return currentAssistant;
@@ -824,10 +873,10 @@ export function buildRenderMessages(
               if (targetBlock.name === "agent" && isObject(block.metadata)) {
                 turnAgentResults.push(block.metadata);
               }
-              targetContent[entry.blockIndex] = {
-                ...targetBlock,
-                runtime: buildToolRuntime(runtime, block),
-              };
+              targetContent[entry.blockIndex] = withChildren(
+                { ...targetBlock, runtime: buildToolRuntime(runtime, block) },
+                toolRuntimeById,
+              );
               const updatedMessage = { ...target, content: targetContent };
               result[entry.messageIndex] = updatedMessage;
               if (entry.messageIndex === result.length - 1) {
@@ -896,7 +945,7 @@ export function buildRenderMessages(
         renderBlock.meta = { ...block.meta };
       }
       const blockIndex = assistantContent.length;
-      assistantContent.push(renderBlock);
+      assistantContent.push(withChildren(renderBlock, toolRuntimeById));
 
       if (block.id) {
         toolIndex.set(block.id, { messageIndex, blockIndex });
@@ -930,6 +979,20 @@ export function buildRenderMessages(
     result[messageIndex] = merged;
   }
 
+  // Mark the call that started a job with the job's state. A call made by a
+  // `python` call's code is one of that call's children.
+  const markJob = (block: ToolUseBlock): ToolUseBlock => {
+    const finished = finishedJobs.get(block.id);
+    if (finished) return withJobFields(block, finished.notice, jobFields(finished.job));
+    if (runningJobs.has(block.id)) return withJobFields(block, RUNNING, RUNNING);
+    const current = block.children;
+    if (!current) return block;
+    const children = current.map(markJob);
+    return children.some((child, index) => child !== current[index])
+      ? { ...block, children }
+      : block;
+  };
+
   commitTurn();
   return result
     .filter((message, index) => {
@@ -944,28 +1007,27 @@ export function buildRenderMessages(
     .map((message) => {
       if (!isChatMessage(message)) return message;
       if (finishedJobs.size === 0 && runningJobs.size === 0) return message;
-      let marked = false;
-      const content = message.content.map((block) => {
-        if (block.type !== "tool_use") return block;
-        const finished = finishedJobs.get(block.id);
-        if (finished) {
-          marked = true;
-          return withJobFields(block, finished.notice, jobFields(finished.job));
-        }
-        if (!runningJobs.has(block.id)) return block;
-        marked = true;
-        return withJobFields(block, RUNNING, RUNNING);
-      });
-      return marked ? { ...message, content } : message;
+      const content = message.content.map((block) =>
+        block.type === "tool_use" ? markJob(block) : block,
+      );
+      return content.some((block, index) => block !== message.content[index])
+        ? { ...message, content }
+        : message;
     });
 }
 
-/** The `tool_use` block with this id in rendered messages, with its runtime. */
+/**
+ * The `tool_use` block with this id in rendered messages, with its runtime,
+ * a call made by a `python` call's code included.
+ */
 export function findToolUse(messages: RenderMessage[], id: string): ToolUseBlock | null {
   for (const message of messages) {
     if (!isChatMessage(message)) continue;
     for (const block of message.content) {
-      if (block.type === "tool_use" && block.id === id) return block;
+      if (block.type !== "tool_use") continue;
+      if (block.id === id) return block;
+      const child = block.children?.find((call) => call.id === id);
+      if (child) return child;
     }
   }
   return null;

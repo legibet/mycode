@@ -1152,3 +1152,166 @@ describe("splitTurn", () => {
     });
   });
 });
+
+describe("a python call's children", () => {
+  const call = {
+    type: "tool_use" as const,
+    id: "py",
+    name: "python",
+    input: { description: "Fix the typo", code: "await edit(path='a.py', edits=[])" },
+  };
+  const patch = { patch: "@@ -1 +1 @@\n-x\n+y\n", added_lines: 1, removed_lines: 1 };
+  const history = (metadata: Record<string, unknown> | null): ChatMessage[] => [
+    { role: "user", content: [{ type: "text", text: "go" }] },
+    { role: "assistant", content: [call] },
+    {
+      role: "user",
+      content: [
+        { type: "tool_result", tool_use_id: "py", output: "done", metadata, is_error: false },
+      ],
+    },
+  ];
+  const pythonBlock = (messages: RenderMessage[]) => {
+    const block = findToolUse(messages, "py");
+    if (!block) throw new Error("expected the python call");
+    return block;
+  };
+
+  it("renders live children with their own runtimes", () => {
+    const messages = buildRenderMessages(
+      [
+        { role: "user", content: [{ type: "text", text: "go" }] },
+        { role: "assistant", content: [call] },
+      ],
+      {
+        py: {
+          pending: true,
+          output: "",
+          finalOutput: null,
+          metadata: null,
+          isError: false,
+          calls: [{ id: "py/1", name: "edit", input: { path: "a.py" } }],
+        },
+        "py/1": { pending: true, output: "", finalOutput: null, metadata: null, isError: false },
+      },
+    );
+
+    expect(pythonBlock(messages).children).toEqual([
+      expect.objectContaining({
+        id: "py/1",
+        name: "edit",
+        input: { path: "a.py" },
+        renderKey: "py/1",
+        runtime: expect.objectContaining({ pending: true }),
+      }),
+    ]);
+  });
+
+  it("rebuilds the children of a reloaded call from its result metadata", () => {
+    const messages = buildRenderMessages(
+      history({
+        calls: [
+          { name: "edit", input: { path: "a.py" }, output: "ok", is_error: false, metadata: patch },
+          {
+            name: "bash",
+            input: { command: "make" },
+            output: "error: 2",
+            is_error: true,
+            metadata: null,
+          },
+        ],
+        omitted: 3,
+      }),
+    );
+
+    const block = pythonBlock(messages);
+    expect(block.omittedChildren).toBe(3);
+    expect(block.children).toEqual([
+      expect.objectContaining({
+        id: "py/1",
+        name: "edit",
+        input: { path: "a.py" },
+        runtime: { pending: false, output: "", finalOutput: "ok", metadata: patch, isError: false },
+      }),
+      expect.objectContaining({
+        id: "py/2",
+        name: "bash",
+        runtime: expect.objectContaining({ finalOutput: "error: 2", isError: true }),
+      }),
+    ]);
+  });
+
+  it("marks a background command the code started with its job's state", () => {
+    const command = `pytest ${"tests/test_a_rather_long_module_name.py ".repeat(3)}`.trim();
+    const started = { background: true, pid: 42, log: "/tmp/job.log", job_id: "job-1" };
+    const reloaded = history({
+      calls: [
+        {
+          name: "bash",
+          input: { command, background: true },
+          output: "Started in background (pid 42)",
+          is_error: false,
+          metadata: started,
+        },
+      ],
+      omitted: 0,
+    });
+    const notice: ChatMessage = {
+      role: "user",
+      content: [
+        {
+          type: "text",
+          text: "Background bash finished (pid 42, exit code 1): pytest…\nLog: /tmp/job.log\n\nFAILED",
+          meta: {
+            job: { id: "job-1", tool_use_id: "py/1", name: "bash", label: "pytest…", exit_code: 1 },
+          },
+        },
+      ],
+    };
+
+    const running = buildRenderMessages(reloaded, {}, new Set(["py/1"]));
+    expect(findToolUse(running, "py/1")?.runtime?.metadata).toEqual({ ...started, running: true });
+
+    const finished = buildRenderMessages([...reloaded, notice]);
+    expect(findToolUse(finished, "py/1")?.runtime?.metadata).toEqual({
+      ...started,
+      exit_code: 1,
+      job_output: "FAILED",
+    });
+    expect(finished.at(-1)).toMatchObject({ kind: "job-marker", jobs: [{ command }] });
+  });
+
+  it("has no children when the code made no call", () => {
+    const block = pythonBlock(buildRenderMessages(history(null)));
+
+    expect(block.children).toBeUndefined();
+    expect(block.omittedChildren).toBeUndefined();
+  });
+
+  it("prefers the live children over the result metadata once the call returns", () => {
+    const messages = buildRenderMessages(
+      history({ calls: [{ name: "edit", input: {}, output: "ok", is_error: false }], omitted: 0 }),
+      {
+        py: {
+          pending: false,
+          output: "",
+          finalOutput: "done",
+          metadata: null,
+          isError: false,
+          calls: [{ id: "py/1", name: "edit", input: { path: "a.py" } }],
+        },
+        "py/1": {
+          pending: false,
+          output: "",
+          finalOutput: "full",
+          metadata: patch,
+          isError: false,
+        },
+      },
+    );
+
+    const block = pythonBlock(messages);
+    expect(block.omittedChildren).toBeUndefined();
+    expect(block.children?.[0]?.runtime?.finalOutput).toBe("full");
+  });
+});

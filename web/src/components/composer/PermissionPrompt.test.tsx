@@ -26,6 +26,19 @@ describe("PermissionPrompt", () => {
     expect(onDecide).not.toHaveBeenCalled();
   });
 
+  it("names a tool without a title of its own, such as an MCP tool", () => {
+    const { rerender } = render(<PermissionPrompt request={REQUEST} onDecide={vi.fn()} />);
+    expect(screen.getByText("Run this command?")).toBeInTheDocument();
+
+    rerender(
+      <PermissionPrompt
+        request={{ ...REQUEST, tool_name: "mcp__github__get_issue", preview: "" }}
+        onDecide={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("Run github: get_issue?")).toBeInTheDocument();
+  });
+
   it("names the subagent whose call asks", () => {
     const { rerender } = render(<PermissionPrompt request={REQUEST} onDecide={vi.fn()} />);
     expect(screen.queryByText(/^agent:/)).toBeNull();
@@ -34,5 +47,17 @@ describe("PermissionPrompt", () => {
       <PermissionPrompt request={{ ...REQUEST, agent: "Map the config" }} onDecide={vi.fn()} />,
     );
     expect(screen.getByText("agent: Map the config")).toBeInTheDocument();
+  });
+
+  it("names the script whose code made the call", () => {
+    render(
+      <PermissionPrompt
+        request={{ ...REQUEST, agent: "Map the config", script: "Clean the build" }}
+        onDecide={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("agent: Map the config")).toBeInTheDocument();
+    expect(screen.getByText("Clean the build")).toBeInTheDocument();
   });
 });

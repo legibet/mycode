@@ -261,14 +261,20 @@ class OpenAIResponsesAdapter(ProviderAdapter):
 
     def _serialize_tool(self, tool: ToolDefinition) -> dict[str, Any]:
         parameters = deepcopy(tool["input_schema"])
-        _normalize_strict_schema(parameters)
+        strict = True
+        try:
+            _normalize_strict_schema(parameters)
+        except ValueError:
+            # A schema strict mode cannot express, as tools from elsewhere (MCP) may have, is sent as written.
+            parameters = tool["input_schema"]
+            strict = False
 
         return {
             "type": "function",
             "name": tool["name"],
             "description": tool["description"],
             "parameters": parameters,
-            "strict": True,
+            "strict": strict,
         }
 
     def _convert_final_response(
@@ -423,11 +429,16 @@ def _normalize_strict_schema(schema: Any) -> None:
         return
 
     schema.pop("default", None)
-    additional_properties = schema.get("additionalProperties")
-    if additional_properties not in (None, False):
+    properties = schema.get("properties")
+    kind = schema.get("type")
+    if (
+        schema.get("additionalProperties") not in (None, False)
+        or "patternProperties" in schema
+        # An object that names no properties takes any.
+        or (not isinstance(properties, dict) and (kind == "object" or (isinstance(kind, list) and "object" in kind)))
+    ):
         raise ValueError("OpenAI strict tool schemas do not support object schemas with dynamic keys")
 
-    properties = schema.get("properties")
     if isinstance(properties, dict):
         required_names = {name for name in schema.get("required", []) if isinstance(name, str)}
         for name, property_schema in properties.items():

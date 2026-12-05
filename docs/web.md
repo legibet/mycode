@@ -41,7 +41,7 @@ Components are grouped by the area of the screen they belong to. Pure logic sits
 `useChat` keeps the shown session in a reducer (`chatState.ts`), through `useSessionStream`:
 
 - `rawMessages` — canonical block messages, mirroring the JSONL timeline including `compact` markers
-- `toolRuntimeById` — live tool state: streaming output, pending flags, the final result
+- `toolRuntimeById` — live tool state: streaming output, pending flags, the final result. A nested call (a tool event with `parent_tool_use_id`) is added to its parent's `calls` and has its own runtime here; it is not in `rawMessages`
 - `sessionUsage` — session token and cost totals, `null` when unknown
 - `pending` — steers and queued messages handed to the server and not yet delivered
 - `jobs` — background jobs (commands and agents) running in the session
@@ -55,8 +55,11 @@ The rendered list is derived, never stored: `buildRenderMessages()` in `utils/me
 
 - A turn runs from one real user message to the next and renders as one assistant bubble. The assistant messages of a tool loop merge, and tool results fold into their `tool_use` card.
 - Manual compaction renders as a standalone divider. Automatic compaction (`meta.trigger: "auto"`) belongs to its turn and renders inside its bubble.
-- Background job notifications (text blocks with `meta.job`, `docs/sessions.md`) render as a job marker in the user bubble's place, so the reply is a bubble of its own. A bash marker reads `Background finished` with the exit code and opens to the command and its output; an agent marker reads `Agent finished` with the outcome and opens to the reply. The projection also writes each job's state into the metadata of the call that started it: `running`, then the exit code or outcome, with the output as `job_output`.
+- Background job notifications (text blocks with `meta.job`, `docs/sessions.md`) render as a job marker in the user bubble's place, so the reply is a bubble of its own. A bash marker reads `Background finished` with the exit code and opens to the command and its output; an agent marker reads `Agent finished` with the outcome and opens to the reply. The projection also writes each job's state into the metadata of the call that started it, which can be a child row of a `python` call: `running`, then the exit code or outcome, with the output as `job_output`.
 - A background bash card opens to the command and its output: the job's output once it has finished, before that its live log (`GET /api/sessions/{id}/logs/{job_id}`, with the job id from the start result's `metadata.job_id`), streamed only while the card is open. Its pill reads `background · running` or `background · exit N`.
+- A `python` call renders as `PythonCard`, titled by its `description`. It opens to the code, its `inputs`, the calls the code made, and the output. Each nested call is a row rendered by the same card as a top-level call. While the call runs, it opens to its latest three calls and the live output.
+- The rows come from the live `calls`, and in a reloaded session from the result's `metadata.calls`; `metadata.omitted` renders as `N more calls not listed`.
+- An MCP tool `mcp__<server>__<tool>` is labeled `<server>: <tool>` and has no card of its own.
 - An `agent` call renders as `AgentCard`: `agent  <description>` with a status pill (`running`, `12 tools · 45s · $0.03`, `failed`, `stopped`, `background`, `steered`). It opens to the latest steps while a blocking call runs, then to the reply; a background card opens once its job has replied. `Open transcript` appears once the call has named its child in `metadata.session_id`, and opens the child in the transcript dialog.
 - A finished turn whose work includes a tool call or automatic compaction folds into one summary row (`Worked for 23s · 2 edits · …`). A stopped or failed turn leads that row with `Stopped` or `Failed`. The running turn shows its work open; it never remounts when it folds.
 - A turn ends interrupted when its last record is a `cancelled` or `error` response, or a tool result or automatic compact marker with nothing after it (the SDK persists nothing for a stop between rounds), unless a steer continued the turn. An `error` event adds no content: it marks the tail assistant with the error, which renders as one plain line at the end of the bubble.
@@ -122,7 +125,7 @@ When a chat stream ends, the pending lists empty in one step:
 - Esc stops the active run; ⌘K / Ctrl+K opens `SessionSearch`. Both handlers live in `App` and yield to an event already handled, an active IME composition, or an open dialog. An open popover, such as the jobs panel, takes Esc first.
 - Running background jobs and queued messages share a card above the composer. Queued messages have actions to steer, edit, or remove.
 - While jobs run, the card shows a bar with an icon and count per kind and the longest elapsed time. It opens a panel listing each job with its label, elapsed time, and Stop. A command's row shows that command's live log in the panel; an agent's row opens its transcript.
-- `PermissionPrompt` shows `agent: <description>` when a subagent asks.
+- `PermissionPrompt` titles a tool that has no title of its own by its label, such as `Run github: get_issue?`. It shows `agent: <description>` when a subagent asks, and the `python` call's description (`script`) for a nested call.
 
 ## Transcript Dialog
 
@@ -140,7 +143,7 @@ The Web UI persists to `localStorage`: the selected provider, model and workspac
 
 The desktop sidebar owns its width: it is saved when a drag, arrow key or reset changes it, and the shown width is clamped to 40% of the window without overwriting the saved value. The mobile drawer has the fixed default width.
 
-The effort selector reads `providers[name].reasoning_efforts[model]` and renders only when the model has values. `SettingsPanel` keeps its form draft inside the dialog content, so each opening starts from the loaded settings and a background refetch does not overwrite unsaved edits. A save updates the SWR cache and revalidates `GET /api/config`.
+The effort selector reads `providers[name].reasoning_efforts[model]` and renders only when the model has values. `SettingsPanel` keeps its form draft inside the dialog content, so each opening starts from the loaded settings and a background refetch does not overwrite unsaved edits. The draft keeps the keys the panel does not edit, so a save does not drop them. `codemode` is a checkbox; `mcp` is not editable here (`docs/api.md`). A save updates the SWR cache and revalidates `GET /api/config`.
 
 ## Development
 

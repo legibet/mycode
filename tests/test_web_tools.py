@@ -11,7 +11,7 @@ from typing import override
 import httpx2
 import pytest
 
-from mycode.tools import ToolContext, ToolExecutionResult, ToolExecutor
+from mycode.tools import ToolContext, ToolExecutionResult
 from mycode_cli.config import WebConfig, WebProviderConfig
 from mycode_cli.web_tools import build_web_tools
 from mycode_cli.workspace import CliDeps
@@ -41,13 +41,12 @@ async def _call(
     name: str,
     args: dict[str, object],
 ) -> ToolExecutionResult:
-    executor = ToolExecutor(build_web_tools(web))
+    spec = next(spec for spec in build_web_tools(web) if spec.name == name)
     ctx = ToolContext(
-        executor=executor,
         deps=CliDeps(cwd=tmp_path, tool_output_dir=tmp_path / "tool-output", web=web),
         tool_call_id="call-1",
     )
-    return await executor.aexecute(name, args, ctx)
+    return await spec.execute(ctx, args)
 
 
 @pytest.mark.asyncio

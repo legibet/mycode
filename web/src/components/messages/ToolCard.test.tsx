@@ -255,3 +255,117 @@ describe("ToolCard agent", () => {
     expect(links.openAgent).toHaveBeenLastCalledWith("child-a");
   });
 });
+
+describe("ToolCard python", () => {
+  const args = {
+    description: "Fix the typo",
+    code: "await edit(path='a.py', edits=edits)\nprint('done')",
+    inputs: [
+      { name: "note", value: "short" },
+      { name: "content", value: "line one\nline two\nline three" },
+    ],
+  };
+  const child = (id: string, name: string, input: Record<string, unknown>, pending = false) => ({
+    type: "tool_use" as const,
+    id,
+    name,
+    input,
+    renderKey: id,
+    runtime: {
+      pending,
+      output: "",
+      finalOutput: pending ? null : "ok",
+      metadata: null,
+      isError: false,
+    },
+  });
+  const calls = [
+    child("py/1", "read", { path: "a.py" }),
+    child("py/2", "read", { path: "b.py" }),
+    child("py/3", "read", { path: "c.py" }),
+    child("py/4", "bash", { command: "make" }, true),
+  ];
+
+  it("titles the row with its description and opens to code, inputs, calls and output", async () => {
+    const user = userEvent.setup();
+    render(
+      <ToolCard
+        id="py"
+        name="python"
+        args={args}
+        finalOutput="done"
+        calls={calls.slice(0, 3)}
+        omittedCalls={2}
+      />,
+    );
+
+    const row = screen.getByRole("button", { name: /Fix the typo/ });
+    expect(screen.queryByText("python")).not.toBeInTheDocument();
+    expect(screen.getByText("5 calls")).toBeInTheDocument();
+
+    await user.click(row);
+
+    // Highlighting splits the code into tokens.
+    expect(document.body).toHaveTextContent("print('done')");
+    expect(screen.getByText("short")).toBeInTheDocument();
+    // A long input shows its first line until opened.
+    expect(screen.getByText("line one")).toBeInTheDocument();
+    expect(screen.getByText("3 lines")).toBeInTheDocument();
+    expect(screen.queryByText(/line three/)).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /content/ }));
+    expect(screen.getByText(/line three/)).toBeInTheDocument();
+
+    for (const path of ["a.py", "b.py", "c.py"]) {
+      expect(screen.getByRole("button", { name: `read${path}` })).toBeInTheDocument();
+    }
+    expect(screen.getByText("2 more calls not listed")).toBeInTheDocument();
+    expect(screen.getByText("done")).toBeInTheDocument();
+  });
+
+  it("opens to its latest calls and live output while it runs", async () => {
+    const user = userEvent.setup();
+    render(<ToolCard id="py" name="python" args={args} output="halfway" pending calls={calls} />);
+
+    await user.click(screen.getByRole("button", { name: /Fix the typo/ }));
+
+    expect(screen.queryByRole("button", { name: "reada.py" })).not.toBeInTheDocument();
+    for (const name of ["readb.py", "readc.py", "bashmake"]) {
+      expect(screen.getByRole("button", { name })).toBeInTheDocument();
+    }
+    expect(screen.getByText("halfway")).toBeInTheDocument();
+    expect(document.body).not.toHaveTextContent("print('done')");
+  });
+
+  it("shows an edit call's diff", async () => {
+    const user = userEvent.setup();
+    const edit = {
+      ...child("py/1", "edit", { path: "a.py" }),
+      runtime: {
+        pending: false,
+        output: "",
+        finalOutput: "ok",
+        metadata: {
+          patch: "@@ -1 +1 @@\n-old_line\n+new_line\n",
+          added_lines: 1,
+          removed_lines: 1,
+        },
+        isError: false,
+      },
+    };
+    render(<ToolCard id="py" name="python" args={args} finalOutput="done" calls={[edit]} />);
+
+    await user.click(screen.getByRole("button", { name: /Fix the typo/ }));
+    await user.click(screen.getByRole("button", { name: /a\.py/ }));
+
+    expect(screen.getByText("+1")).toBeInTheDocument();
+    expect(await screen.findByText(/new_line/)).toBeInTheDocument();
+  });
+});
+
+describe("ToolCard MCP tools", () => {
+  it("names the server and the tool", () => {
+    render(<ToolCard id="call-1" name="mcp__github__list_issues" args={{ repo: "a/b" }} />);
+
+    expect(screen.getByRole("button", { name: "github: list_issuesa/b" })).toBeInTheDocument();
+  });
+});

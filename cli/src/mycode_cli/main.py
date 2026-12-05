@@ -7,9 +7,10 @@ import json
 import os
 import sys
 import time
-from contextlib import ExitStack, aclosing
+from collections.abc import AsyncIterator, Sequence
+from contextlib import ExitStack, aclosing, asynccontextmanager
 from dataclasses import dataclass, replace
-from typing import Annotated, Any, Literal, get_args
+from typing import TYPE_CHECKING, Annotated, Any, Literal, NoReturn, get_args
 from uuid import uuid4
 
 import typer
@@ -34,6 +35,9 @@ from mycode_cli.sessions import SessionLockedError, SessionStore
 from mycode_cli.state import load_state, resolve_remembered_provider
 
 from .runtime import LocalAgentHost, build_agent
+
+if TYPE_CHECKING:
+    from .mcp import McpServer
 
 app = typer.Typer(
     add_completion=False,
@@ -230,6 +234,26 @@ class _BootstrapContext:
     session_id: str
 
 
+@asynccontextmanager
+async def _mcp_servers(settings: Settings) -> AsyncIterator[Sequence[McpServer]]:
+    """Connect the MCP servers of ``settings`` until the command ends.
+
+    A server that does not connect is left out; the reason is logged.
+    """
+
+    if not settings.mcp.servers:
+        yield ()
+        return
+    # Loads the MCP SDK, which takes a while to import.
+    from .mcp import McpHub
+
+    hub = McpHub()
+    try:
+        yield await hub.servers(settings)
+    finally:
+        await hub.aclose()
+
+
 def _bootstrap(
     *,
     provider: str | None,
@@ -307,6 +331,10 @@ def chat(
     from .tui.chat import TerminalChat
     from .tui.render import console, error_line
 
+    def fail(exc: Exception) -> NoReturn:
+        console.print(error_line(str(exc)))
+        raise SystemExit(1) from exc
+
     try:
         setup = _bootstrap(
             provider=provider,
@@ -316,18 +344,25 @@ def chat(
             permission=permission,
             reasoning_effort=reasoning_effort,
         )
-        terminal_chat = TerminalChat(
-            settings=setup.settings,
-            store=setup.store,
-            resolved_provider=setup.resolved_provider,
-            session_id=setup.session_id,
-            max_turns=max_turns,
-        )
-    except (ValueError, SessionLockedError) as exc:
-        console.print(error_line(str(exc)))
-        raise SystemExit(1) from exc
+    except ValueError as exc:
+        fail(exc)
 
-    asyncio.run(terminal_chat.run())
+    async def chat() -> None:
+        async with _mcp_servers(setup.settings) as mcp:
+            try:
+                terminal_chat = TerminalChat(
+                    settings=setup.settings,
+                    store=setup.store,
+                    resolved_provider=setup.resolved_provider,
+                    session_id=setup.session_id,
+                    max_turns=max_turns,
+                    mcp=mcp,
+                )
+            except (ValueError, SessionLockedError) as exc:
+                fail(exc)
+            await terminal_chat.run()
+
+    asyncio.run(chat())
 
 
 @app.command()
@@ -359,6 +394,43 @@ def run(
     if not message:
         raise typer.BadParameter("provide a prompt as an argument or on stdin", param_hint="PROMPT")
 
+    def fail(exc: Exception) -> NoReturn:
+        if output_format == "text":
+            print(exc, file=sys.stderr)
+        else:
+            _write_json(_result_record(error=str(exc)))
+        raise SystemExit(1) from exc
+
+    async def run_once(setup: _BootstrapContext) -> int:
+        async with _mcp_servers(setup.settings) as mcp:
+            try:
+                agent = build_agent(
+                    store=setup.store,
+                    settings=setup.settings,
+                    resolved_provider=setup.resolved_provider,
+                    session_id=setup.session_id,
+                    max_turns=max_turns,
+                    # Blocking subagents only: without a job registry background ones are refused.
+                    agents=LocalAgentHost(
+                        store=setup.store,
+                        settings=setup.settings,
+                        resolved_provider=setup.resolved_provider,
+                        session_id=setup.session_id,
+                        mcp=mcp,
+                    ),
+                    mcp=mcp,
+                )
+            except (OSError, ValueError) as exc:
+                fail(exc)
+            return await run_noninteractive(
+                agent,
+                message,
+                store=setup.store,
+                settings=setup.settings,
+                provider_name=setup.resolved_provider.provider_name,
+                output_format=output_format,
+            )
+
     with ExitStack() as stack:
         try:
             setup = _bootstrap(
@@ -371,37 +443,9 @@ def run(
             )
             # Held until exit, before the history loads: no other process writes the session meanwhile.
             stack.enter_context(setup.store.lock(setup.session_id, "mycode run"))
-            agent = build_agent(
-                store=setup.store,
-                settings=setup.settings,
-                resolved_provider=setup.resolved_provider,
-                session_id=setup.session_id,
-                max_turns=max_turns,
-                # Blocking subagents only: without a job registry background ones are refused.
-                agents=LocalAgentHost(
-                    store=setup.store,
-                    settings=setup.settings,
-                    resolved_provider=setup.resolved_provider,
-                    session_id=setup.session_id,
-                ),
-            )
         except (OSError, ValueError, SessionLockedError) as exc:
-            if output_format == "text":
-                print(exc, file=sys.stderr)
-            else:
-                _write_json(_result_record(error=str(exc)))
-            raise SystemExit(1) from exc
-
-        code = asyncio.run(
-            run_noninteractive(
-                agent,
-                message,
-                store=setup.store,
-                settings=setup.settings,
-                provider_name=setup.resolved_provider.provider_name,
-                output_format=output_format,
-            )
-        )
+            fail(exc)
+        code = asyncio.run(run_once(setup))
     raise SystemExit(code)
 
 

@@ -26,6 +26,7 @@ from mycode.events import (
 )
 from mycode.messages import ConversationMessage, merge_user_messages, user_text_message
 from mycode_cli.background import BackgroundJobs, is_job_message
+from mycode_cli.mcp import McpHub
 from mycode_cli.permissions import ToolReviewDecision
 from mycode_cli.runtime import LocalAgentHost
 from mycode_cli.server.schemas import RunKind, RunStatus, StreamEvent
@@ -150,6 +151,8 @@ class RunManager:
         self._session_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._jobs: dict[str, BackgroundJobs] = {}
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
+        # The MCP connections of the server, shared by the agents of every session.
+        self.mcp = McpHub()
 
     def jobs_for(self, session_id: str) -> BackgroundJobs:
         """Return the session's background job registry, creating it on first use."""
@@ -468,14 +471,17 @@ class RunManager:
         # No wake may start while the runs wind down.
         for jobs in self._jobs.values():
             jobs.suspended = True
-        async with self._lock:
-            tasks = []
-            for state in self._runs_by_id.values():
-                if state.task is not None and not state.task.done():
-                    self.request_cancel(state)
-                    tasks.append(state.task)
-        await asyncio.gather(*tasks)
-        await asyncio.gather(*(jobs.close() for jobs in self._jobs.values()))
+        try:
+            async with self._lock:
+                tasks = []
+                for state in self._runs_by_id.values():
+                    if state.task is not None and not state.task.done():
+                        self.request_cancel(state)
+                        tasks.append(state.task)
+            await asyncio.gather(*tasks)
+            await asyncio.gather(*(jobs.close() for jobs in self._jobs.values()))
+        finally:
+            await self.mcp.aclose()
         self._jobs.clear()
         self._runs_by_id.clear()
         self._active_by_session.clear()
@@ -493,11 +499,13 @@ class RunManager:
         tool_name: str,
         preview: str,
         agent: str | None = None,
+        script: str | None = None,
     ) -> ToolReviewDecision:
         """Emit permission_request, await the user's decision, then emit permission_resolved.
 
         ``agent`` names the blocking subagent whose call this is; its request
-        waits on the parent session's run.
+        waits on the parent session's run. ``script`` is the description of the
+        python call whose code made the call.
         """
 
         async with self._lock:
@@ -519,6 +527,7 @@ class RunManager:
                 "tool_name": tool_name,
                 "preview": preview,
                 "agent": agent,
+                "script": script,
             },
         )
 

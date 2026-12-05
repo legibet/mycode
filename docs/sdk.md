@@ -193,6 +193,7 @@ async for event in agent.achat("Hello"):
 | `ToolStartEvent`     | `tool_start`     | `tool_call`: a copy of the `tool_use` block                                                |
 | `ToolOutputEvent`    | `tool_output`    | `tool_use_id`, `output`, `metadata` (optional); from `streams_output=True` tools           |
 | `ToolDoneEvent`      | `tool_done`      | `tool_use_id`, `output`, `is_error`, `metadata` (optional), `content` (optional)           |
+|                      |                  | all three: `parent_tool_use_id` (optional), set on the events of a nested call (Nested calls) |
 | `CompactEvent`       | `compact`        | `trigger` (`"auto"`); emitted after an automatic compact marker is committed               |
 | `UserMessageEvent`   | `user_message`   | `message`; a merged steer message, emitted after it is committed                           |
 | `RetryEvent`         | `retry`          | fields under Timeouts and retries; emitted before each new attempt                         |
@@ -294,7 +295,7 @@ See `docs/sessions.md` for the on-disk record format, the projection rule that b
 
 Tools are opted in via `tools=[...]`; nothing is registered by default. A `streams_output=True` tool streams display text through `tool_output` events; other tools return a single `tool_done` result.
 
-`agent.tools` is the session's `ToolExecutor`. Its read-only `specs` tuple exposes the registered `ToolSpec` values in definition order, which is useful when constructing another agent with the same tool set. `definitions` remains the provider-facing JSON representation.
+`agent.tools` is a read-only mapping from each tool's name to its `ToolSpec`, in definition order. These are the tools declared to the model, and `spec.definition` is a tool's declaration. Two tools with the same name raise `ValueError`. A model call that names any other tool returns `error: unknown tool: <name>`.
 
 `tool_output` is ordered, append-only display text. Consumers do not insert separators. When a slow consumer exceeds the per-call pending limit, the stream drops one continuous middle segment and inserts `[live output omitted]` on its own line. `tool_done.output` remains the authoritative result.
 
@@ -382,9 +383,9 @@ async def fetch_url(url: str) -> str:
         return response.text
 ```
 
-The Agent awaits async tools on its event loop and runs sync tools in a worker thread, so a sync tool never blocks the stream. Sync tools cannot be interrupted once running — use them for quick operations and implement long-running or cancellable work as `async def` (see Cancellation). Use `ToolExecutor.aexecute()` from async code and `ToolExecutor.execute()` from sync code.
+The Agent awaits async tools on its event loop and runs sync tools in a worker thread, so a sync tool never blocks the stream. Sync tools cannot be interrupted once running — use them for quick operations and implement long-running or cancellable work as `async def` (see Cancellation). `await spec.execute(ctx, args)` runs a tool the same way outside the agent loop, without hooks or events.
 
-A bare `str` return becomes the tool output replayed to the provider. Other JSON-serializable returns are dumped to JSON. Return `ToolExecutionResult` when you need `content`, `metadata`, or `is_error`.
+A bare `str` return becomes the tool output replayed to the provider. Other JSON-serializable returns are dumped to JSON. Return `ToolExecutionResult` when you need `content`, `metadata`, `is_error`, or `value` (Nested calls).
 
 ### Application dependencies and `ToolContext`
 
@@ -415,12 +416,38 @@ agent = Agent(model="...", api_key="...", deps=AppDeps(Path("/workspace")), tool
 ```
 
 - `ctx.tool_call_id` carries the provider tool-call id on agent-loop calls.
-- `ctx.call(name, args)` and `await ctx.acall(name, args)` dispatch any registered tool by name. A nested call shares the outer call's context, including `emit` and `tool_call_id`.
+- `await ctx.acall(tool, args)` calls another tool (Nested calls).
 - `ctx.emit(delta)` appends display text for a `streams_output=True` tool. It is thread-safe and works from sync and async tools. Event boundaries do not imply line boundaries; the runtime may replace a continuous middle segment with `[live output omitted]` under buffer pressure. `ctx.emit(metadata=...)` reports the call's metadata so far (Tools).
+
+### Nested calls
+
+A tool calls another tool with `await ctx.acall(tool, args)`, passing the tool's `ToolSpec`, and gets its `ToolExecutionResult`. The called tool does not have to be one of the agent's tools.
+
+```python
+@tool
+async def greet_all(ctx: ToolContext, names: list[str]) -> str:
+    """Greet several people."""
+
+    results = await asyncio.gather(*(ctx.acall(greet, {"name": name}) for name in names))
+    return "\n".join(result.output for result in results)
+```
+
+Inside an agent run, the agent runs the call like one the model made:
+
+- The call has its own id, `<parent id>/<n>`, and its own `tool_start`, `tool_output` and `tool_done` events, which carry `parent_tool_use_id`.
+- It passes the `before_tool` and `after_tool` hooks. `ToolHookContext.parent` is the hook context of the calling tool.
+- Calls made by one tool can run concurrently. Parallel-safe tools overlap, and any other tool runs alone among them.
+- Its result goes to the calling tool only. The conversation holds the model's own call and its result.
+- It ends with the calling tool at the latest: a call still running when the calling tool returns is cancelled. A user stop cancels it with the run.
+- A cancelled call ends with `error: cancelled`, unless its tool had already returned. Cancelling an `acall` cancels the call it waits for.
+
+`ctx.start_call(tool, args)` starts the same call and returns it as a task, for a tool that manages its running calls itself. On a `ToolContext` built by hand, `acall` and `start_call` run the tool directly, without hooks or events.
+
+`ToolExecutionResult.value` holds the result as JSON-like data for a calling tool; the model gets only `output`. `ToolSpec.output_schema` is the JSON schema of `value`.
 
 ### Tool hooks
 
-`Hooks` lets SDK callers observe or replace model-requested tool executions without changing the provider protocol or message format:
+`Hooks` lets SDK callers observe or replace tool executions without changing the provider protocol or message format:
 
 ```python
 import os
@@ -457,7 +484,7 @@ async def audit(_ctx, _result):
 agent = Agent(model="...", api_key="...", tools=[delete_file], hooks=hooks)
 ```
 
-`ToolHookContext[Deps]` carries the same `deps` object as `ToolContext[Deps]`, plus `session_id`, `provider`, `model`, `tool_call_id`, `tool_name`, `tool_input`, and `tool` (the `ToolSpec`). `tool_input` is recursively frozen: nested dicts become `MappingProxyType` and lists become tuples. Hooks cannot mutate what the UI shows or the tool receives.
+`ToolHookContext[Deps]` carries the same `deps` object as `ToolContext[Deps]`, plus `session_id`, `provider`, `model`, `tool_call_id`, `tool_name`, `tool_input`, `tool` (the `ToolSpec`), and `parent` (the hook context of the calling tool for a nested call, else `None`). `tool_input` is recursively frozen: nested dicts become `MappingProxyType` and lists become tuples. Hooks cannot mutate what the UI shows or the tool receives.
 
 - `before_tool(ctx)` hooks run in registration order. Returning `None` continues; returning a `ToolExecutionResult` skips the real tool and uses that result.
 - `after_tool(ctx, result)` hooks run in registration order for both real and skipped results. Returning `None` keeps the current result; returning a `ToolExecutionResult` replaces it for later hooks and the final `tool_done` event.

@@ -31,7 +31,9 @@ function blocksEqual(prev: MessageBlock, next: MessageBlock): boolean {
       prev.runtime?.output === next.runtime?.output &&
       prev.runtime?.finalOutput === next.runtime?.finalOutput &&
       prev.runtime?.metadata === next.runtime?.metadata &&
-      prev.runtime?.isError === next.runtime?.isError
+      prev.runtime?.isError === next.runtime?.isError &&
+      prev.omittedChildren === next.omittedChildren &&
+      blockListsEqual(prev.children ?? [], next.children ?? [])
     );
   }
 

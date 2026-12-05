@@ -16,6 +16,7 @@ from mycode import (
     ErrorEvent,
     RetryEvent,
     TextEvent,
+    ToolContext,
     ToolDoneEvent,
     ToolOutputEvent,
     ToolStartEvent,
@@ -25,13 +26,14 @@ from mycode import (
     text_block,
     tool,
 )
-from mycode.messages import ConversationMessage, TextBlock, user_text_message
+from mycode.messages import ConversationMessage, TextBlock, tool_use_block, user_text_message
 from mycode.models import resolve_model_metadata
 from mycode.providers.base import MessageDone
 from mycode.usage import Usage
 from mycode_cli.background import BackgroundJob, BackgroundJobs
 from mycode_cli.config import PermissionConfig, ResolvedProvider, Settings
 from mycode_cli.permissions import PERMISSION_DENIED_BY_USER_OUTPUT, ToolReviewRequest, build_permission_hooks
+from mycode_cli.server.routers.chat import _session_review
 from mycode_cli.server.run_manager import ActiveRunError, RunManager, RunState, ServerAgentHost
 from mycode_cli.server.schemas import RunStatus
 from mycode_cli.sessions import SessionStore, SessionTotals
@@ -300,6 +302,66 @@ async def test_completed_tool_keeps_final_result_without_live_history() -> None:
         (1, "tool_start"),
         (4, "tool_done"),
     ]
+
+
+class NestedOutputAgent(ChatOnlyAgent):
+    """A python call whose code runs a streaming nested call, then waits."""
+
+    def __init__(self) -> None:
+        self.sent = asyncio.Event()
+        self.release = asyncio.Event()
+
+    def cancel(self) -> None:
+        self.release.set()
+
+    async def achat(self, user_input, on_persist=None):
+        del user_input
+        yield ToolStartEvent(tool_call={"type": "tool_use", "id": "p1", "name": "python", "input": {}})
+        yield ToolOutputEvent(tool_use_id="p1", output="printed\n")
+        yield ToolStartEvent(
+            tool_call={"type": "tool_use", "id": "p1/1", "name": "bash", "input": {}}, parent_tool_use_id="p1"
+        )
+        yield ToolOutputEvent(tool_use_id="p1/1", output="nested\n", parent_tool_use_id="p1")
+        yield ToolDoneEvent(tool_use_id="p1/1", output="nested", is_error=False, parent_tool_use_id="p1")
+        self.sent.set()
+        await self.release.wait()
+
+
+async def test_nested_tool_done_drops_only_its_own_live_output() -> None:
+    manager = RunManager()
+    agent = NestedOutputAgent()
+    run = await manager.start_run(
+        cwd="/work",
+        session_id="session-1",
+        user_message=user_text_message("run"),
+        base_messages=[],
+        agent=agent,
+    )
+    await agent.sent.wait()
+
+    snapshot = await manager.snapshot_session("session-1")
+    assert snapshot is not None
+    assert snapshot["pending_events"] == [
+        {"seq": 1, "type": "tool_start", "tool_call": {"id": "p1", "name": "python", "input": {}}},
+        {"seq": 2, "type": "tool_output", "tool_use_id": "p1", "output": "printed\n"},
+        {
+            "seq": 3,
+            "type": "tool_start",
+            "tool_call": {"id": "p1/1", "name": "bash", "input": {}},
+            "parent_tool_use_id": "p1",
+        },
+        {
+            "seq": 5,
+            "type": "tool_done",
+            "tool_use_id": "p1/1",
+            "output": "nested",
+            "is_error": False,
+            "parent_tool_use_id": "p1",
+        },
+    ]
+
+    agent.release.set()
+    await _wait_for_run_task(manager, run["id"])
 
 
 async def test_reconnect_buffer_reports_eviction_as_a_seq_gap(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -760,6 +822,70 @@ async def test_request_decision_deny_returns_deny(tmp_path: Path, monkeypatch: p
     assert state.status == "cancelled"
     assert state.error is None
     assert not await manager.has_active_run("session-1")
+
+
+async def test_nested_call_events_and_review_name_their_parent_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = RunManager()
+
+    @tool
+    def probe() -> str:
+        """Needs approval."""
+        return "probed"
+
+    @tool(name="python")
+    async def python(ctx: ToolContext, description: str, code: str) -> str:
+        """Calls probe from its code."""
+        return (await ctx.acall(probe, {})).output
+
+    settings = Settings(
+        providers={},
+        cwd=str(tmp_path),
+        project=str(tmp_path),
+        config_paths=[],
+        permission=PermissionConfig(level="readonly", mode="ask"),
+    )
+    agent = Agent(
+        model="test",
+        provider="openai",
+        tools=[python, probe],
+        max_turns=1,
+        hooks=build_permission_hooks(settings, skills=[], review=_session_review(manager, "session-1")),
+    )
+    call = tool_use_block(tool_id="call-1", name="python", input={"description": "Probe it", "code": "x"})
+
+    class Adapter:
+        async def stream_turn(self, _request):
+            yield MessageDone(build_message("assistant", [call], meta={"stop_reason": "tool_use"}))
+
+    monkeypatch.setattr("mycode.agent.get_provider_adapter", lambda _: Adapter())
+
+    run = await manager.start_run(
+        cwd="/work",
+        session_id="session-1",
+        user_message=user_text_message("hi"),
+        base_messages=[],
+        agent=agent,
+    )
+    request = await _wait_for_event(manager, run["id"], "permission_request")
+    await manager.resolve_decision(run["id"], str(request["request_id"]), "allow")
+    state = await _wait_for_run_task(manager, run["id"])
+
+    assert (request["tool_use_id"], request["tool_name"], request["script"]) == ("call-1/1", "probe", "Probe it")
+    assert "agent" not in request
+    tool_events = [
+        (event["type"], event.get("tool_use_id") or event["tool_call"]["id"], event.get("parent_tool_use_id"))
+        for event in state.events
+        if event["type"].startswith("tool_")
+    ]
+    assert tool_events == [
+        ("tool_start", "call-1", None),
+        ("tool_start", "call-1/1", "call-1"),
+        ("tool_done", "call-1/1", "call-1"),
+        ("tool_done", "call-1", None),
+    ]
+    assert next(event for event in state.events if event["type"] == "tool_done")["output"] == "probed"
 
 
 async def test_cancel_run_unblocks_pending_decision_as_deny() -> None:

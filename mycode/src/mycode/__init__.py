@@ -40,7 +40,6 @@ from mycode.session import SessionStore
 from mycode.tools import (
     ToolContext,
     ToolExecutionResult,
-    ToolExecutor,
     ToolSpec,
     tool,
 )
@@ -80,7 +79,6 @@ __all__ = [
     "StreamStartTimeoutError",
     "ToolContext",
     "ToolExecutionResult",
-    "ToolExecutor",
     "ToolHookContext",
     "ToolSpec",
     "Usage",

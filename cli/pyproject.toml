@@ -40,6 +40,8 @@ dependencies = [
     "markdownify>=1.2.3",
     "pillow>=13.0.0",
     "pypdf>=7.0.0",
+    "pydantic-monty>=1.7.0,<2",
+    "mcp>=2.3.0,<3",
 ]
 
 [project.scripts]

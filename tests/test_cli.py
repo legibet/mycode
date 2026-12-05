@@ -10,6 +10,7 @@ from typing import Any, cast
 import pytest
 
 from mycode import ErrorEvent, ReasoningEvent, TextEvent, ToolDoneEvent, ToolStartEvent, UsageEvent
+from mycode_cli.config import Settings
 from mycode_cli.main import app, resolve_session_id, run_noninteractive
 from mycode_cli.permissions import PERMISSION_DENIED_BY_USER_OUTPUT, PERMISSION_DENIED_OUTPUT
 from mycode_cli.sessions import SessionStore
@@ -90,6 +91,19 @@ class _SubagentAgent(_BaseAgent):
         )
 
 
+class _NestedDenialAgent(_BaseAgent):
+    """A python call whose code makes a call that is denied."""
+
+    async def achat(self, message: str, *, on_persist=None):
+        python = {"type": "tool_use", "id": "p1", "name": "python", "input": {"description": "Clean", "code": "x"}}
+        yield ToolStartEvent(tool_call=cast(Any, python))
+        yield ToolStartEvent(tool_call=cast(Any, {**_TOOL_CALL, "id": "p1/1"}), parent_tool_use_id="p1")
+        yield ToolDoneEvent(
+            tool_use_id="p1/1", output=PERMISSION_DENIED_BY_USER_OUTPUT, is_error=True, parent_tool_use_id="p1"
+        )
+        yield ToolDoneEvent(tool_use_id="p1", output="RuntimeError: denied", is_error=True)
+
+
 def _settings(tmp_path: Path) -> Any:
     return SimpleNamespace(cwd=str(tmp_path), permission=SimpleNamespace(level="safe"))
 
@@ -167,6 +181,20 @@ class TestRunNoninteractive:
         assert result["result"] == "Persisted final answer"
         assert result["usage"] == {"input_tokens": 8, "output_tokens": 2}
         assert result["cost"] == {"total": 0.01}
+
+    @pytest.mark.asyncio
+    async def test_jsonl_keeps_the_parent_of_nested_calls_and_reports_their_denials(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        code = await _run(_NestedDenialAgent(), tmp_path, "jsonl")
+
+        records = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+        assert code == 1
+        tool_records = [record for record in records if record["type"].startswith("tool_")]
+        assert [record.get("parent_tool_use_id") for record in tool_records] == [None, "p1", "p1", None]
+        assert records[-1]["permission_denials"] == [
+            {"tool_use_id": "p1/1", "name": "bash", "input": {"command": "rm -rf build"}}
+        ]
 
     @pytest.mark.asyncio
     async def test_json_usage_and_cost_include_subagents(
@@ -325,7 +353,7 @@ def test_run_reads_prompt_from_args_and_stdin(
         "_bootstrap",
         lambda **kwargs: SimpleNamespace(
             store=SessionStore(tmp_path),
-            settings=None,
+            settings=Settings(providers={}, cwd=str(tmp_path), project=str(tmp_path)),
             resolved_provider=SimpleNamespace(provider_name="test"),
             session_id="s",
         ),

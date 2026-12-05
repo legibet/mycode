@@ -69,6 +69,17 @@ describe("SettingsPanel", () => {
     });
   });
 
+  it("turns code mode on and saves it", async () => {
+    const user = userEvent.setup();
+    const { fetchMock } = renderSettings();
+
+    await user.click(screen.getByRole("checkbox", { name: /^Code mode/ }));
+    await saveSettings(user);
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+    expect(savedConfig(fetchMock).codemode).toBe(true);
+  });
+
   it("names each control by its row label", async () => {
     const user = userEvent.setup();
     renderSettings();

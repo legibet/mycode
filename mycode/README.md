@@ -154,20 +154,18 @@ agent = Agent(
 )
 ```
 
-To call another registered tool from inside a tool, type the first parameter as `ToolContext` and dispatch by name:
+To call another tool from inside a tool, type the first parameter as `ToolContext` and pass the tool to `ctx.acall`. Inside an agent run the call goes through the agent's hooks and streams its own events:
 
 ```python
 from mycode import ToolContext, tool
 
 
 @tool
-def greet_team(ctx: ToolContext, names: list[str]) -> str:
+async def greet_team(ctx: ToolContext, names: list[str]) -> str:
     """Greet several people at once."""
 
-    return "\n".join(ctx.call("greet", {"name": name}).output for name in names)
+    return "\n".join([(await ctx.acall(greet, {"name": name})).output for name in names])
 ```
-
-Async tools use `await ctx.acall(name, args)` instead.
 
 ## Tool hooks
 

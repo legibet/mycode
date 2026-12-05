@@ -294,6 +294,7 @@ Returns the global config plus options for the editor UI.
 - `provider_type_env_vars` — provider type → API key env var names
 - `provider_type_default_models` — provider type → default model ids
 - `models` is normalised to a list of model ids; per-model metadata overrides come back under `model_overrides` if present
+- `config.mcp` is never returned: its `env` and `headers` can hold secrets, and the editor does not change it
 
 ### `PUT /api/settings`
 
@@ -325,6 +326,8 @@ Provider API keys and `web.tavily` / `web.exa` keys have three states:
 - `null` (or omitted) — keep the existing value on disk; required when the UI never sees the literal secret
 - `""` — clear the field; runtime falls back to the provider type's env discovery
 - non-empty string — write verbatim. `${VAR}` syntax is preserved; anything else is stored as a literal secret
+
+`mcp` in the request is ignored; the saved file keeps the `mcp` it had.
 
 Returns the same shape as `GET /api/settings` reflecting the freshly-saved file. Returns `400` with `{"detail": "..."}` for unsupported provider types, out-of-range compact threshold, etc.
 
@@ -508,18 +511,20 @@ Response:
 | `reasoning`           | `delta: str`                                                                                                                        |
 | `reasoning_done`      | `duration_ms: int`                                                                                                                  |
 | `text`                | `delta: str`                                                                                                                        |
-| `tool_start`          | `tool_call: {id, name, input}`                                                                                                      |
-| `tool_output`         | `tool_use_id: str`, `output: str`, `metadata?: dict`                                                                                |
-| `tool_done`           | `tool_use_id: str`, `output: str`, `is_error: bool`, `metadata?`                                                                    |
+| `tool_start`          | `tool_call: {id, name, input}`, `parent_tool_use_id?: str`                                                                          |
+| `tool_output`         | `tool_use_id: str`, `output: str`, `metadata?: dict`, `parent_tool_use_id?: str`                                                    |
+| `tool_done`           | `tool_use_id: str`, `output: str`, `is_error: bool`, `metadata?`, `parent_tool_use_id?: str`                                        |
 | `compact`             | `trigger: "auto" \| "manual"`                                                                                                       |
 | `user_message`        | `message: {role, content, meta}`                                                                                                    |
 | `error`               | `message: str`                                                                                                                      |
 | `cancelled`           | _empty payload_                                                                                                                     |
-| `permission_request`  | `request_id: str`, `tool_use_id: str`, `tool_name: str`, `preview: str`, `agent?: str`                                              |
+| `permission_request`  | `request_id: str`, `tool_use_id: str`, `tool_name: str`, `preview: str`, `agent?: str`, `script?: str`                              |
 | `permission_resolved` | `request_id: str`, `decision: "allow" \| "deny"`                                                                                    |
 | `usage`               | `context_tokens?`, `context_window?`, `model?`, `turn_usage?`, `turn_cost?`, `turn_duration_ms?`, `session_usage?`, `session_cost?` |
 
 Parallel-safe tool calls run concurrently (`docs/sdk.md`, Parallel calls). Their `tool_start` events come in call order and their later events interleave, so clients match `tool_output` and `tool_done` by `tool_use_id`. Each agent's permission requests come one at a time; parallel blocking subagents can each have one pending, so clients keep a list.
+
+A tool event with `parent_tool_use_id` belongs to a nested call: a call made by the tool call with that id, which in code mode is a `python` call (`docs/sdk.md`, Nested calls). Its id is `<parent id>/<n>`. Nested calls of one parent can run concurrently, so their events interleave. They are not part of the session history: a client showing a loaded session reads them from the `python` result's `metadata` (`docs/tools.md`, Code mode).
 
 `tool_output` is ordered, append-only display text. Clients do not insert separators between events. Under buffer pressure, `[live output omitted]` replaces one continuous middle segment. `tool_done.output` is the authoritative final result. Once a tool's `tool_done` is buffered, the server may drop that tool's earlier `tool_output` events — a consumer that has not read them yet skips straight to the `tool_done`. A `tool_output` with `metadata` replaces the call's metadata so far (`docs/sdk.md`, Tools); its `output` may be empty. An `agent` call sends one as soon as its child exists, naming it in `metadata.session_id`.
 
@@ -531,7 +536,7 @@ Parallel-safe tool calls run concurrently (`docs/sdk.md`, Parallel calls). Their
 
 `cancelled` ends a user-stopped chat or compact run after cleanup. A cancelled in-flight tool emits `tool_done` with `is_error: true` and its cleanup output before `cancelled`.
 
-`permission_request` and `permission_resolved` bracket a wait inside the agent's `before_tool` hook. Clients respond via `POST /api/runs/{run_id}/decide`; `permission_resolved` lets reconnecting or second-tab clients dismiss the prompt. A blocking subagent's request arrives on the parent's run with `agent` set to the subagent's description and `tool_use_id` naming the child's call.
+`permission_request` and `permission_resolved` bracket a wait inside the agent's `before_tool` hook. Clients respond via `POST /api/runs/{run_id}/decide`; `permission_resolved` lets reconnecting or second-tab clients dismiss the prompt. A blocking subagent's request arrives on the parent's run with `agent` set to the subagent's description and `tool_use_id` naming the child's call. A nested call's request has `script` set to the description of the `python` call whose code made it, and `tool_use_id` naming the nested call.
 
 An agent run's stream carries the child turn's events with the same contract; its `usage.session_*` values are the child session's totals.
 
@@ -548,13 +553,13 @@ Every event also carries `seq: int` for reconnect support. The web UI uses `afte
 - Three run kinds share the lifecycle: `start_run(kind="chat" | "agent")` iterates `agent.achat(user_message)`; `start_compact()` awaits `agent.acompact()` and emits one `compact` event with `trigger: "manual"` after the marker is persisted
 - Compact runs carry no `user_message`; snapshots return `base_messages` unchanged
 - Agent runs are subagent turns started by `ServerAgentHost`, the server's subagent host, built with the parent agent for each chat, wake and compact run. An agent run is keyed `<parent id>/<child id>`, holds no session lock (the `agent` tool holds the child's), and has no queue or job registry; its `session_base` is the child's totals
-- The `agent` tool follows its run through `RunState.tap`, which receives every event the run buffers. The run writes the turn's outcome to `agent.json` before `run_finished`. A run that cannot start ends the turn as `failed` with the error
+- The `agent` tool follows its run through `RunState.tap`, which receives every event the run buffers, nested tool events included. The run writes the turn's outcome to `agent.json` before `run_finished`. A run that cannot start ends the turn as `failed` with the error
 - A blocking `agent` call's `tool_done` adds the child's `usage` and `cost` to the run's totals
 - `RunState` tracks a bounded reconnect event buffer and condition variable for streaming
 - Explicit permission `deny` marks the run as cancelled and calls `agent.cancel()`
 - A user stop ends the run with a `cancelled` event and `status: "cancelled"`; `error` stays unset. Persist or cleanup exceptions still fail the run even if cancel was already requested
 - `cancel_run()` requests cancellation once and waits for completion; repeated requests and HTTP disconnection do not interrupt cleanup
-- `aclose()` cancels unfinished runs, awaits their cleanup, and releases cached state
+- `aclose()` cancels unfinished runs, awaits their cleanup, and releases cached state, then closes the MCP connections
 - Finished runs pruned after 300 seconds (`FINISHED_RUN_TTL_SECONDS`)
 - `snapshot_session()` returns reconnect data for active runs: the history through the run's last committed user message, the buffered events after it, pending steers and queue, and current cost. The run records its commits through `achat(on_persist=...)`; a steer or queued message joins the history at its `user_message` event, the point clients start its segment from
 - A chat run keeps a queue of messages. When `achat()` completes normally, the run takes the queue; if it is not empty and no stop was requested, it merges the items, records the merged turn in the catalog, and calls `achat()` again on the same agent, until the queue is empty

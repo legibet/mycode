@@ -396,7 +396,7 @@ def _convert_response(response: httpx2.Response, body: bytes) -> str:
 def _format_fetch_result(
     ctx: ToolContext[CliDeps], requested_url: str, final_url: str, content: str
 ) -> ToolExecutionResult:
-    visible, truncated_by = _truncate_head(content)
+    visible, truncated_by = truncate_head(content)
     notes: list[str] = []
     if final_url != requested_url:
         notes.append(f"[Redirected to {final_url}]")
@@ -412,7 +412,9 @@ def _format_fetch_result(
     return ToolExecutionResult(output=output)
 
 
-def _truncate_head(text: str) -> tuple[str, str | None]:
+def truncate_head(text: str) -> tuple[str, str | None]:
+    """Keep the start of ``text`` within the tool output limits; also return which limit cut it, if one did."""
+
     raw_lines = text.splitlines(keepends=True)
     if len(raw_lines) <= DEFAULT_MAX_LINES and len(text.encode("utf-8")) <= DEFAULT_MAX_BYTES:
         return text, None

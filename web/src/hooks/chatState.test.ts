@@ -224,3 +224,117 @@ describe("chatReducer", () => {
     });
   });
 });
+
+describe("a python call's nested calls", () => {
+  const start: RunEvent[] = [
+    {
+      type: "tool_start",
+      tool_call: { id: "py", name: "python", input: { description: "Fix", code: "…" } },
+    },
+    {
+      type: "tool_start",
+      tool_call: { id: "py/1", name: "read", input: { path: "a.py" } },
+      parent_tool_use_id: "py",
+    },
+    {
+      type: "tool_start",
+      tool_call: { id: "py/2", name: "bash", input: { command: "make" } },
+      parent_tool_use_id: "py",
+    },
+    { type: "tool_output", tool_use_id: "py/2", output: "building\n", parent_tool_use_id: "py" },
+    { type: "tool_output", tool_use_id: "py", output: "read a.py\n" },
+    {
+      type: "tool_done",
+      tool_use_id: "py/1",
+      output: "1\tx = 1",
+      is_error: false,
+      parent_tool_use_id: "py",
+    },
+  ];
+  const apply = (events: RunEvent[]) =>
+    events.reduce(
+      (state, event) => chatReducer(state, { type: "apply_event", event }),
+      chatReducer(INITIAL_CHAT_STATE, {
+        type: "set_messages",
+        messages: [{ role: "user", content: [{ type: "text", text: "go" }] }],
+        sessionId: "s1",
+      }),
+    );
+
+  it("keeps them as children of their call, out of the history", () => {
+    const state = apply(start);
+
+    const blocks = state.rawMessages.flatMap((message) => message.content);
+    expect(blocks.filter((block) => block.type === "tool_use").map((block) => block.id)).toEqual([
+      "py",
+    ]);
+    expect(blocks.some((block) => block.type === "tool_result")).toBe(false);
+    expect(state.toolRuntimeById["py"]).toMatchObject({
+      pending: true,
+      output: "read a.py\n",
+      calls: [
+        { id: "py/1", name: "read", input: { path: "a.py" } },
+        { id: "py/2", name: "bash", input: { command: "make" } },
+      ],
+    });
+    expect(state.toolRuntimeById["py/1"]).toMatchObject({
+      pending: false,
+      finalOutput: "1\tx = 1",
+    });
+    expect(state.toolRuntimeById["py/2"]).toMatchObject({ pending: true, output: "building\n" });
+  });
+
+  it("keeps the children when the call returns, and its result joins the history", () => {
+    const state = apply([
+      ...start,
+      { type: "tool_done", tool_use_id: "py", output: "read a.py", is_error: false },
+    ]);
+
+    expect(state.toolRuntimeById["py"]?.calls).toHaveLength(2);
+    expect(state.rawMessages.at(-1)?.content).toEqual([
+      expect.objectContaining({ type: "tool_result", tool_use_id: "py" }),
+    ]);
+  });
+
+  it("comes back the same from a snapshot's pending events", () => {
+    const live = apply(start);
+    const replayed = chatReducer(INITIAL_CHAT_STATE, {
+      type: "set_messages",
+      messages: [{ role: "user", content: [{ type: "text", text: "go" }] }],
+      sessionId: "s1",
+      replayEvents: start,
+    });
+
+    expect(replayed.rawMessages).toEqual(live.rawMessages);
+    expect(replayed.toolRuntimeById).toEqual(live.toolRuntimeById);
+  });
+
+  it("ends a running child with the run when it is stopped", () => {
+    const state = apply([...start, { type: "cancelled" }]);
+
+    expect(state.toolRuntimeById["py/2"]).toMatchObject({ pending: false, isError: true });
+  });
+
+  it("names the script whose call asks for permission", () => {
+    const state = apply([
+      {
+        type: "permission_request",
+        request_id: "req-1",
+        tool_use_id: "py/2",
+        tool_name: "bash",
+        preview: "make",
+        script: "Fix",
+      },
+    ]);
+
+    expect(state.permissions).toEqual([
+      {
+        request_id: "req-1",
+        tool_use_id: "py/2",
+        tool_name: "bash",
+        preview: "make",
+        script: "Fix",
+      },
+    ]);
+  });
+});

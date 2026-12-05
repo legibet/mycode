@@ -166,7 +166,7 @@ DeepSeek and Z.AI pin the legacy name via `max_tokens_field`. Generic `openai_ch
 - Replays complete native output items for the same model with the fields the endpoint returned (assistant messages keep `phase`); a `function_call` item marked `invalid_input` replays with `arguments: "{}"`
 - Tool results replay as `function_call_output`
 - Passes `prompt_cache_key` using current session id
-- Tool schemas use `strict: true` with nullable optional parameters
+- Tool schemas use `strict: true` with nullable optional parameters. A schema with dynamic object keys (`additionalProperties`, `patternProperties`), which strict mode cannot express, is sent as written with `strict: false`
 - Images serialize as `input_image`
 - PDFs serialize as `input_file`
 

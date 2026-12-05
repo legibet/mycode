@@ -148,7 +148,135 @@ def _agent_metadata(
     }
 
 
+def _python_start(description: str = "Count the TODOs") -> ToolStartEvent:
+    return ToolStartEvent(
+        tool_call={
+            "type": "tool_use",
+            "id": "p1",
+            "name": "python",
+            "input": {"description": description, "code": "print(await read(path='a.py'))"},
+        }
+    )
+
+
+def _nested_start(number: int, name: str, args: dict[str, Any]) -> ToolStartEvent:
+    return ToolStartEvent(
+        tool_call={"type": "tool_use", "id": f"p1/{number}", "name": name, "input": args}, parent_tool_use_id="p1"
+    )
+
+
+def _nested_done(number: int, *, is_error: bool = False, metadata: dict[str, Any] | None = None) -> ToolDoneEvent:
+    return ToolDoneEvent(
+        tool_use_id=f"p1/{number}",
+        output="error: failed" if is_error else "ok",
+        is_error=is_error,
+        metadata=metadata,
+        parent_tool_use_id="p1",
+    )
+
+
 class TestTurnRenderer:
+    async def test_python_call_shows_its_description_nested_calls_and_printed_output(
+        self, harness: TerminalHarness
+    ) -> None:
+        _, rendered = await _render_turn(
+            harness,
+            [
+                _python_start(),
+                ToolOutputEvent(tool_use_id="p1", output="found 3\n"),
+                _nested_start(1, "read", {"path": "a.py", "offset": 10, "limit": 5}),
+                ToolOutputEvent(tool_use_id="p1/1", output="nested live output", parent_tool_use_id="p1"),
+                _nested_done(1),
+                ToolDoneEvent(
+                    tool_use_id="p1", output="found 3\n3", is_error=False, metadata={"printed": 9, "error": None}
+                ),
+            ],
+        )
+
+        # The final output shows, so the value of the code's last expression too.
+        assert f"{TOOL_MARKER} Python  Count the TODOs\n  └ Read  a.py  :10-15\n  found 3\n  3\n" in rendered
+        # Nested calls are never top-level rows; the code and nested output are not shown.
+        assert f"\n{TOOL_MARKER} Read" not in rendered
+        assert "await read" not in rendered
+        assert "nested live output" not in rendered
+
+    async def test_interleaved_nested_calls_update_their_own_lines(self, harness: TerminalHarness) -> None:
+        output = (
+            'Traceback (most recent call last):\n  File "<code>", line 3\nRuntimeError: error: failed'
+            '\n\nCalls made before the failure (not undone):\n  1. edit(path="b.py")\n'
+            '  2. read(path="c.py") -> failed: error: failed'
+        )
+        _, rendered = await _render_turn(
+            harness,
+            [
+                _python_start("Fix and check"),
+                _nested_start(1, "edit", {"path": "b.py"}),
+                _nested_start(2, "read", {"path": "c.py", "offset": 1, "limit": 5}),
+                _nested_done(2, is_error=True),
+                _nested_done(1, metadata={"added_lines": 3, "removed_lines": 1}),
+                ToolDoneEvent(
+                    tool_use_id="p1",
+                    output=output,
+                    is_error=True,
+                    metadata={"printed": 0, "error": "RuntimeError: error: failed"},
+                ),
+            ],
+        )
+
+        # The edit succeeded (its stats show) and the read failed (no range suffix), in call order;
+        # the error's last line shows, the list of calls for the model does not.
+        assert (
+            f"{TOOL_MARKER} Python  Fix and check\n"
+            "  ├ Edit  b.py  +3 −1\n"
+            "  └ Read  c.py\n"
+            "  RuntimeError: error: failed\n"
+        ) in rendered
+        assert "Calls made" not in rendered
+
+    async def test_running_python_call_shows_its_nested_calls_in_the_tail(self, harness: TerminalHarness) -> None:
+        renderer = TurnRenderer(harness.terminal, model="m", context_window=None)
+        agent = _EventAgent(
+            [
+                _python_start(),
+                _nested_start(1, "bash", {"command": "rg TODO"}),
+                _nested_start(2, "read", {"path": "a.py"}),
+                _nested_done(2),
+                ToolDoneEvent(
+                    tool_use_id="p1", output="(no output)", is_error=False, metadata={"printed": 0, "error": None}
+                ),
+            ],
+            delay=0.1,
+        )
+
+        async def main() -> None:
+            await renderer.render(cast(Any, agent), "hi")
+
+        await harness.terminal.run(main)
+
+        rendered = harness.text()
+        # The first call is the last branch until the second starts.
+        assert "  └ Bash  rg TODO" in rendered
+        assert f"{TOOL_MARKER} Python  Count the TODOs\n  ├ Bash  rg TODO\n  └ Read  a.py\n" in rendered
+        assert "(no output)" not in rendered
+
+    async def test_mcp_tool_row_names_the_server_and_tool(self, harness: TerminalHarness) -> None:
+        _, rendered = await _render_turn(
+            harness,
+            [
+                ToolStartEvent(
+                    tool_call={
+                        "type": "tool_use",
+                        "id": "1",
+                        "name": "mcp__github__create_issue",
+                        "input": {"title": "Bug", "labels": ["x"]},
+                    }
+                ),
+                ToolDoneEvent(tool_use_id="1", output="created", is_error=False),
+            ],
+        )
+
+        assert f'{TOOL_MARKER} github: create_issue  title=Bug, labels=["x"]\n' in rendered
+
     async def test_streamed_markdown_is_printed_once_in_order(self, harness: TerminalHarness) -> None:
         paragraphs = [f"Paragraph {index} has a few words in it." for index in range(30)]
         document = (
@@ -657,6 +785,71 @@ def test_agent_transcript_shows_a_call_without_a_result_as_pending() -> None:
     assert f"{TOOL_MARKER} Read  a.py\n{PENDING_MARKER} Bash  rg foo\n" in rendered
     pending = next(line for line in lines if isinstance(line, Text) and line.plain.startswith(PENDING_MARKER))
     assert pending.spans[0].style == MUTED
+
+
+def test_history_shows_a_python_call_with_its_recorded_calls() -> None:
+    records = [
+        {"name": "read", "input": {"path": f"a{index}.py"}, "output": "x", "is_error": False, "metadata": None}
+        for index in range(6)
+    ]
+    records.append(
+        {
+            "name": "mcp__github__create_issue",
+            "input": {"title": "Bug"},
+            "output": "error: nope",
+            "is_error": True,
+            "metadata": None,
+        }
+    )
+    messages: list[ConversationMessage] = [
+        {"role": "user", "content": [{"type": "text", "text": "count them"}]},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "tool_use", "id": "p1", "name": "python", "input": {"description": "Count", "code": "..."}}
+            ],
+        },
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "p1",
+                    "output": "7",
+                    "is_error": False,
+                    "metadata": {"calls": records, "omitted": 2},
+                }
+            ],
+        },
+    ]
+
+    lines = history_preview(messages, width=80)
+
+    assert _plain(lines).endswith(
+        f"{TOOL_MARKER} Python  Count\n"
+        "  … +2 calls\n"
+        + "".join(f"  ├ Read  a{index}.py\n" for index in range(2, 6))
+        + "  └ github: create_issue  title=Bug\n"
+        "  … +2 calls not recorded\n"
+    )
+    # Only the header has a status marker; a failed call has its name in red.
+    failed = next(line for line in lines if isinstance(line, Text) and "github" in line.plain)
+    assert [span.style for span in failed.spans[:2]] == [MUTED, ERROR]
+
+
+def test_history_shows_a_python_call_without_calls_as_one_line() -> None:
+    messages: list[ConversationMessage] = [
+        {"role": "user", "content": [{"type": "text", "text": "add"}]},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "tool_use", "id": "p1", "name": "python", "input": {"description": "Add", "code": "1"}}
+            ],
+        },
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "p1", "output": "1", "is_error": False}]},
+    ]
+
+    assert _plain(history_preview(messages, width=80)).endswith(f"❯ add\n{TOOL_MARKER} Python  Add\n")
 
 
 def test_empty_agent_transcript_says_so() -> None:

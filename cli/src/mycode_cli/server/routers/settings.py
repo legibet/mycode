@@ -55,9 +55,11 @@ def _read_raw_config(path: Path) -> dict[str, Any]:
 def _present_config(raw: dict[str, Any]) -> dict[str, Any]:
     """Build the UI-facing view: deepcopy, mask literal secrets, normalise
     ``models`` to an ordered list of ids (keeping any per-model overrides
-    alongside)."""
+    alongside). ``mcp`` is left out: its ``env`` and ``headers`` hold secrets,
+    and the UI does not edit it."""
 
     out = copy.deepcopy(raw)
+    out.pop("mcp", None)
     providers = out.get("providers")
     if isinstance(providers, dict):
         for entry in providers.values():
@@ -192,6 +194,11 @@ def put_settings_endpoint(payload: SettingsRequest) -> dict[str, Any]:
             entry["api_key"] = prior["api_key"]
         else:
             entry.pop("api_key", None)
+
+    # The UI never sees ``mcp``, so the file's own stays.
+    incoming.pop("mcp", None)
+    if "mcp" in existing:
+        incoming["mcp"] = existing["mcp"]
 
     try:
         cleaned = validate_global_config(incoming)

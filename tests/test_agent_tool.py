@@ -17,12 +17,20 @@ from typing import Any, cast
 
 import pytest
 
-from mycode import Agent, ToolDoneEvent, ToolOutputEvent
-from mycode.messages import ContentBlock, MessageMeta, build_message, flatten_message_text, text_block
+from mycode import Agent, ToolDoneEvent, ToolOutputEvent, ToolStartEvent
+from mycode.messages import (
+    ContentBlock,
+    MessageMeta,
+    build_message,
+    flatten_message_text,
+    text_block,
+    tool_use_block,
+)
 from mycode.models import resolve_model_metadata
 from mycode.providers.base import MessageDone, ProviderRequest, ProviderStreamEvent, TextDelta
 from mycode.tools import ToolContext, ToolExecutionResult, ToolOutputCallback
 from mycode.usage import Usage
+from mycode_cli.agent_tool import _Summary
 from mycode_cli.agents import AgentDefinition
 from mycode_cli.background import BackgroundJob, BackgroundJobs
 from mycode_cli.config import (
@@ -176,8 +184,8 @@ async def _call_tool(
 ) -> ToolExecutionResult:
     args.setdefault("description", "Find things")
     args.setdefault("prompt", "find the things")
-    ctx = ToolContext(executor=parent.tools, deps=parent.deps, tool_call_id=call_id, emit=emit)
-    return await parent.tools.aexecute("agent", args, ctx)
+    ctx = ToolContext(deps=parent.deps, tool_call_id=call_id, emit=emit)
+    return await parent.tools["agent"].execute(ctx, args)
 
 
 def _child_dir(parent: Agent, child_id: str) -> Path:
@@ -301,6 +309,17 @@ class TestBlocking:
         await _call_tool(parent, "call_a", emit=emit)
 
         assert lines[:3] == [f"Read {Path('src') / 'a.py'}\n", f"Read {tmp_path / 'b.py'}\n", f"Bash ls {work}\n"]
+
+    def test_summary_lines_put_calls_made_by_code_under_the_python_call(self, tmp_path: Path) -> None:
+        lines: list[str] = []
+        summary = _Summary(lambda output="", /, *, metadata=None: lines.append(output), tmp_path)
+
+        python = tool_use_block(tool_id="c1", name="python", input={"description": "Count the notes", "code": "..."})
+        read = tool_use_block(tool_id="c1/1", name="read", input={"path": str(tmp_path / "a.py")})
+        summary.add(ToolStartEvent(tool_call=python))
+        summary.add(ToolStartEvent(tool_call=read, parent_tool_use_id="c1"))
+
+        assert lines == ["Python Count the notes\n", "  Read a.py\n"]
 
     async def test_parent_cancel_stops_the_child_and_returns_its_partial_text(
         self, tmp_path: Path, provider: _Provider
@@ -849,8 +868,8 @@ class TestChildSetup:
         blocking, _ = host.build(general, session_id="child_a", description="d", background=False)
         background, _ = host.build(general, session_id="child_b", description="d", background=True)
 
-        assert [spec.name for spec in blocking.tools.specs] == ["read", "write", "edit", "bash", "webfetch"]
-        assert [spec.name for spec in background.tools.specs] == ["read", "write", "edit", "bash"]
+        assert list(blocking.tools) == ["read", "write", "edit", "bash", "webfetch"]
+        assert list(background.tools) == ["read", "write", "edit", "bash"]
 
     async def test_child_lock_is_held_for_the_turn(self, tmp_path: Path, provider: _Provider) -> None:
         jobs = BackgroundJobs()

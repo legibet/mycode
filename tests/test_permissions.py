@@ -10,7 +10,7 @@ import pytest
 from mycode import Agent, SessionStore, ToolHookContext, tool
 from mycode.providers.base import MessageDone
 from mycode.tools import ToolExecutionResult, ToolSpec
-from mycode_cli.config import PermissionConfig, Settings, WebConfig
+from mycode_cli.config import McpConfig, McpServerConfig, PermissionConfig, Settings, WebConfig
 from mycode_cli.permissions import (
     PERMISSION_DENIED_BY_USER_OUTPUT,
     PERMISSION_DENIED_OUTPUT,
@@ -98,7 +98,7 @@ def test_narrow_permission_never_widens(
 def test_usable_tools_drop_tools_every_call_of_which_is_denied(permission: PermissionConfig, names: list[str]) -> None:
     tools = [*DEFAULT_TOOLS, *build_web_tools(WebConfig(search="exa")), _SPEC]
 
-    assert [spec.name for spec in usable_tools(tools, permission)] == names
+    assert [spec.name for spec in usable_tools(tools, permission, McpConfig())] == names
 
 
 def test_classifies_structured_tools_by_cwd_and_skill_paths(tmp_path: Path) -> None:
@@ -110,6 +110,7 @@ def test_classifies_structured_tools_by_cwd_and_skill_paths(tmp_path: Path) -> N
             _ctx("read", {"path": str(tmp_path / "tool-output" / "webfetch-call.md")}, cwd=tmp_path),
             project=str(tmp_path),
             skill_roots=[skill_dir],
+            mcp=McpConfig(),
         ).tier
         == "readonly"
     )
@@ -118,6 +119,7 @@ def test_classifies_structured_tools_by_cwd_and_skill_paths(tmp_path: Path) -> N
             _ctx("read", {"path": "src/app.py"}, cwd=tmp_path),
             project=str(tmp_path),
             skill_roots=[skill_dir],
+            mcp=McpConfig(),
         ).tier
         == "readonly"
     )
@@ -126,6 +128,7 @@ def test_classifies_structured_tools_by_cwd_and_skill_paths(tmp_path: Path) -> N
             _ctx("write", {"path": "src/app.py"}, cwd=tmp_path),
             project=str(tmp_path),
             skill_roots=[skill_dir],
+            mcp=McpConfig(),
         ).tier
         == "safe"
     )
@@ -134,6 +137,7 @@ def test_classifies_structured_tools_by_cwd_and_skill_paths(tmp_path: Path) -> N
             _ctx("read", {"path": str(skill_dir / "SKILL.md")}, cwd=tmp_path),
             project=str(tmp_path),
             skill_roots=[skill_dir],
+            mcp=McpConfig(),
         ).tier
         == "readonly"
     )
@@ -142,6 +146,7 @@ def test_classifies_structured_tools_by_cwd_and_skill_paths(tmp_path: Path) -> N
             _ctx("edit", {"path": str(tmp_path.parent / "outside.py")}, cwd=tmp_path),
             project=str(tmp_path),
             skill_roots=[skill_dir],
+            mcp=McpConfig(),
         ).tier
         == "yolo"
     )
@@ -161,6 +166,7 @@ def test_classifies_web_tools_as_standard_with_useful_preview(
         _ctx(name, {field: value}, cwd=tmp_path),
         project=str(tmp_path),
         skill_roots=[],
+        mcp=McpConfig(),
     )
 
     assert check == ("standard", value)
@@ -175,6 +181,7 @@ def test_classifies_structured_tools_inside_project_as_local(tmp_path: Path) -> 
         _ctx("edit", {"path": str(project / "README.md")}, cwd=cwd),
         project=str(project),
         skill_roots=[],
+        mcp=McpConfig(),
     )
 
     assert check.tier == "safe"
@@ -223,7 +230,9 @@ def test_classifies_structured_tools_inside_project_as_local(tmp_path: Path) -> 
     ],
 )
 def test_classifies_common_readonly_bash(command: str, tmp_path: Path) -> None:
-    check = classify_tool(_ctx("bash", {"command": command}, cwd=tmp_path), project=str(tmp_path), skill_roots=[])
+    check = classify_tool(
+        _ctx("bash", {"command": command}, cwd=tmp_path), project=str(tmp_path), skill_roots=[], mcp=McpConfig()
+    )
     assert check.tier == "readonly"
 
 
@@ -285,7 +294,9 @@ def test_classifies_common_readonly_bash(command: str, tmp_path: Path) -> None:
     ],
 )
 def test_classifies_other_bash_as_standard(command: str, tmp_path: Path) -> None:
-    check = classify_tool(_ctx("bash", {"command": command}, cwd=tmp_path), project=str(tmp_path), skill_roots=[])
+    check = classify_tool(
+        _ctx("bash", {"command": command}, cwd=tmp_path), project=str(tmp_path), skill_roots=[], mcp=McpConfig()
+    )
     assert check.tier == "standard"
 
 
@@ -338,7 +349,9 @@ def test_classifies_other_bash_as_standard(command: str, tmp_path: Path) -> None
     ],
 )
 def test_classifies_dangerous_or_unanalyzed_bash_as_yolo(command: str, tmp_path: Path) -> None:
-    check = classify_tool(_ctx("bash", {"command": command}, cwd=tmp_path), project=str(tmp_path), skill_roots=[])
+    check = classify_tool(
+        _ctx("bash", {"command": command}, cwd=tmp_path), project=str(tmp_path), skill_roots=[], mcp=McpConfig()
+    )
     assert check.tier == "yolo"
 
 
@@ -347,13 +360,17 @@ def test_agent_tool_is_safe_with_its_description_as_preview(tmp_path: Path) -> N
         _ctx("agent", {"description": "Find the config loader", "prompt": "..."}, cwd=tmp_path),
         project=str(tmp_path),
         skill_roots=[],
+        mcp=McpConfig(),
     )
     assert check == ("safe", "Find the config loader")
 
 
 def test_background_bash_keeps_its_level_and_marks_the_preview(tmp_path: Path) -> None:
     check = classify_tool(
-        _ctx("bash", {"command": "pytest -q", "background": True}, cwd=tmp_path), project=str(tmp_path), skill_roots=[]
+        _ctx("bash", {"command": "pytest -q", "background": True}, cwd=tmp_path),
+        project=str(tmp_path),
+        skill_roots=[],
+        mcp=McpConfig(),
     )
     assert check.tier == "standard"
     assert check.preview == "pytest -q (background)"
@@ -434,3 +451,27 @@ async def test_permission_hook_distinguishes_user_denial(tmp_path: Path, monkeyp
     result = stored[-1]["content"][0]
     assert result["type"] == "tool_result"
     assert result["output"] == PERMISSION_DENIED_BY_USER_OUTPUT
+
+
+def test_python_is_readonly_and_mcp_tools_take_their_server_level(tmp_path: Path) -> None:
+    mcp = McpConfig(servers={"github": McpServerConfig(command="gh-mcp", permission="standard")})
+
+    def classify(name: str, tool_input: dict[str, object]):
+        return classify_tool(_ctx(name, tool_input, cwd=tmp_path), project=str(tmp_path), skill_roots=[], mcp=mcp)
+
+    assert classify("python", {"description": "Tidy the notes", "code": "..."}) == ("readonly", "Tidy the notes")
+    assert classify("mcp__github__get_issue", {"number": 7, "with": {"comments": False, "labels": ["a"]}}) == (
+        "standard",
+        '{"number": 7, "with": {"comments": false, "labels": ["a"]}}',
+    )
+    assert classify("mcp__github__list_issues", {}).preview == ""
+    assert classify("mcp__other__get_issue", {}).tier == "yolo"
+
+    specs = [
+        ToolSpec(name=name, description="x", input_schema={}, runner=_SPEC.runner)
+        for name in ("python", "mcp__github__get_issue", "mcp__other__get_issue")
+    ]
+    assert [spec.name for spec in usable_tools(specs, PermissionConfig("standard", "deny"), mcp)] == [
+        "python",
+        "mcp__github__get_issue",
+    ]

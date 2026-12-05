@@ -6,9 +6,10 @@
  * payload is typeset; the shell never changes.
  */
 
-import { CornerDownLeft, Terminal } from "lucide-react";
+import { CornerDownLeft, SquareCode, Terminal } from "lucide-react";
 import { type KeyboardEvent, memo, useCallback } from "react";
 
+import { toolLabel } from "@/components/messages/toolArgs";
 import { TOOL_ICON } from "@/components/messages/toolIcons";
 import { Button } from "@/components/ui/button";
 import type { PermissionRequest } from "@/types";
@@ -36,8 +37,8 @@ interface PermissionPromptProps {
  * keeps its hairline.
  *
  * A command is code and can run long. A query is prose, not code. Anything else
- * is one identifier (path, URL, tool name) that has to wrap whole, since an
- * ellipsis would eat the part the decision turns on.
+ * is one identifier (path, URL) or an MCP tool's JSON arguments, which have to
+ * wrap whole, since an ellipsis would eat the part the decision turns on.
  */
 function Payload({ toolName, preview }: { toolName: string; preview: string }) {
   const isCommand = toolName === "bash";
@@ -81,7 +82,8 @@ export const PermissionPrompt = memo(function PermissionPrompt({
   };
 
   const Icon = TOOL_ICON[request.tool_name] ?? Terminal;
-  const title = TOOL_TITLE[request.tool_name] ?? "Run this tool?";
+  // Other tools, such as MCP tools, are named in the title: their preview is only their arguments.
+  const title = TOOL_TITLE[request.tool_name] ?? `Run ${toolLabel(request.tool_name)}?`;
 
   return (
     <div className="mx-auto max-w-4xl px-5 pt-3 pb-1 max-md:max-w-none max-md:px-3 max-md:pt-2">
@@ -102,10 +104,18 @@ export const PermissionPrompt = memo(function PermissionPrompt({
             <Icon className="size-3.5" aria-hidden="true" />
           </span>
           <span className="shrink-0 text-sm text-foreground/90">{title}</span>
-          {/* A subagent's call names the agent asking, as the TUI does. */}
-          {request.agent && (
-            <span className="min-w-0 truncate text-xs text-muted-foreground">
-              agent: {request.agent}
+          {/* A subagent's call names the agent asking, as the TUI does, and a
+              call made by code names the script, as its row is titled. */}
+          {(request.agent || request.script) && (
+            <span className="flex min-w-0 items-center gap-1 text-xs text-muted-foreground">
+              {request.agent && <span className="min-w-0 truncate">agent: {request.agent}</span>}
+              {request.agent && request.script && <span aria-hidden="true">·</span>}
+              {request.script && (
+                <>
+                  <SquareCode className="size-3 shrink-0" aria-hidden="true" />
+                  <span className="min-w-0 truncate">{request.script}</span>
+                </>
+              )}
             </span>
           )}
         </div>

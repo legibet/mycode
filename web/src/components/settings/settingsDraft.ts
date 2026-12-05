@@ -45,6 +45,7 @@ export interface SettingsDraft {
   web_fetch: WebFetchProvider;
   web_search: WebSearchProvider;
   web_keys: Record<WebKeyProvider, ApiKeyDraft>;
+  codemode: boolean;
   providers: ProviderDraft[];
   /** Not edited in the panel; carried through so a save keeps it. */
   subagent_models: string[];
@@ -65,6 +66,7 @@ export function buildDraft(config: GlobalConfig): SettingsDraft {
       tavily: buildApiKeyDraft(config.web?.tavily),
       exa: buildApiKeyDraft(config.web?.exa),
     },
+    codemode: Boolean(config.codemode),
     providers: Object.entries(config.providers ?? {}).map(([name, entry], i) => ({
       id: `p-${i}-${name}`,
       name,
@@ -118,6 +120,9 @@ export function buildPayload(draft: SettingsDraft): GlobalConfig {
     }
   }
   config.web = web;
+
+  // The server reads a missing key as off.
+  if (draft.codemode) config.codemode = true;
 
   const providers: Record<string, GlobalProviderEntry> = {};
   for (const p of draft.providers) {

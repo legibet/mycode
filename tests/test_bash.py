@@ -18,9 +18,9 @@ from mycode import (
     ToolOutputEvent,
 )
 from mycode.providers.base import MessageDone, ProviderStreamEvent
-from mycode.tools import ToolContext, ToolExecutor
+from mycode.tools import ToolContext
 from mycode_cli.config import WebConfig
-from mycode_cli.tools import DEFAULT_TOOLS, bash_tool
+from mycode_cli.tools import bash_tool
 from mycode_cli.workspace import CliDeps
 
 
@@ -31,9 +31,7 @@ def _ctx(
     tool_call_id: str | None = None,
     on_output=None,
 ) -> ToolContext[CliDeps]:
-    executor = ToolExecutor(DEFAULT_TOOLS)
     return ToolContext(
-        executor=executor,
         deps=CliDeps(
             cwd=Path(cwd),
             tool_output_dir=tool_output_dir if tool_output_dir is not None else Path(cwd),
@@ -45,7 +43,7 @@ def _ctx(
 
 
 def _bash(ctx: ToolContext[CliDeps], command: str, *, timeout: int | None = None):
-    return ctx.call("bash", {"command": command, "timeout": timeout})
+    return asyncio.run(bash_tool.execute(ctx, {"command": command, "timeout": timeout}))
 
 
 def _logs(directory: str | Path) -> list[Path]:
@@ -234,7 +232,7 @@ class TestAsyncBash:
             received_chunks: list[str] = []
             ctx = _ctx(tmpdir, tool_call_id="async-output", on_output=received_chunks.append)
 
-            result = await ctx.acall("bash", {"command": "printf 'first\\nsecond\\n'"})
+            result = await ctx.acall(bash_tool, {"command": "printf 'first\\nsecond\\n'"})
 
             assert result.output == "first\nsecond"
             assert "".join(received_chunks) == "first\nsecond\n"
@@ -243,7 +241,7 @@ class TestAsyncBash:
     async def test_async_bash_cancellation_finishes_promptly(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             ctx = _ctx(tmpdir, tool_call_id="async-cancel")
-            task = asyncio.create_task(ctx.acall("bash", {"command": "echo started; sleep 10", "timeout": 15}))
+            task = ctx.start_call(bash_tool, {"command": "echo started; sleep 10", "timeout": 15})
             await asyncio.sleep(0.1)
 
             task.cancel()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -10,13 +11,16 @@ import pytest
 from mycode.models import _ModelsCatalog, resolve_model_metadata
 from mycode.providers import get_provider_adapter, list_env_discoverable_providers
 from mycode_cli.config import (
+    McpServerConfig,
     ResolvedProvider,
     WebConfig,
     WebProviderConfig,
     get_settings,
+    resolve_env_refs,
     resolve_provider,
     resolve_provider_choices,
     resolve_web_api_key,
+    validate_global_config,
 )
 from mycode_cli.runtime import build_agent
 from mycode_cli.sessions import SessionStore
@@ -337,6 +341,99 @@ class TestGetSettings:
 
         with pytest.raises(ValueError, match="subagent"):
             get_settings(str(workspace.resolve()))
+
+    def test_loads_codemode_and_mcp_servers(self, workspace: Path, config_home: Path) -> None:
+        assert get_settings(str(workspace.resolve())).codemode is False
+        write_json(
+            config_home / "config.json",
+            {
+                "codemode": True,
+                "mcp": {
+                    "servers": {
+                        "github": {
+                            "command": "npx",
+                            "args": ["-y", "server-github"],
+                            "env": {"GITHUB_TOKEN": "${GITHUB_TOKEN}"},
+                            "permission": "standard",
+                        },
+                        "linear": {"url": "https://mcp.linear.app/mcp", "timeout": 120},
+                    }
+                },
+            },
+        )
+        write_json(
+            workspace / ".mycode" / "config.json",
+            {
+                "codemode": False,
+                "mcp": {"servers": {"linear": {"url": "https://example.com/mcp", "description": "Linear issues"}}},
+            },
+        )
+
+        settings = get_settings(str(workspace.resolve()))
+
+        assert settings.codemode is False
+        assert settings.mcp.servers == {
+            "github": McpServerConfig(
+                command="npx",
+                args=("-y", "server-github"),
+                env={"GITHUB_TOKEN": "${GITHUB_TOKEN}"},
+                permission="standard",
+            ),
+            # A later layer replaces the server as a whole.
+            "linear": McpServerConfig(url="https://example.com/mcp", description="Linear issues"),
+        }
+
+    @pytest.mark.parametrize(
+        ("config", "message"),
+        [
+            ({"codemode": "yes"}, "codemode must be a boolean"),
+            ({"mcp": {"servers": []}}, "mcp.servers must be an object"),
+            ({"mcp": {"servers": {"a": {}}}}, "exactly one of 'command' and 'url'"),
+            ({"mcp": {"servers": {"a": {"command": "x", "url": "https://x"}}}}, "exactly one of"),
+            ({"mcp": {"servers": {"a__b": {"command": "x"}}}}, "mcp server name 'a__b'"),
+            ({"mcp": {"servers": {"-a": {"command": "x"}}}}, "mcp server name '-a'"),
+            ({"mcp": {"servers": {"a.b": {"command": "x"}}}}, "mcp server name 'a.b'"),
+            ({"mcp": {"servers": {"a-b": {"command": "x"}, "a_b": {"command": "y"}}}}, "module 'mcp_a_b'"),
+            ({"mcp": {"servers": {"a": {"command": "x", "args": "-y"}}}}, "mcp.servers.a.args"),
+            ({"mcp": {"servers": {"a": {"command": "x", "env": {"K": 1}}}}}, "mcp.servers.a.env"),
+            ({"mcp": {"servers": {"a": {"command": "x", "headers": {}}}}}, "headers needs 'url'"),
+            ({"mcp": {"servers": {"a": {"url": "https://x", "env": {}}}}}, "need 'command'"),
+            ({"mcp": {"servers": {"a": {"url": "ftp://x"}}}}, "mcp.servers.a.url"),
+            ({"mcp": {"servers": {"a": {"command": "x", "permission": "all"}}}}, "unsupported permission level"),
+            ({"mcp": {"servers": {"a": {"command": "x", "timeout": 0}}}}, "timeout must be a positive integer"),
+            ({"mcp": {"servers": {"a": {"command": "x", "timeout": True}}}}, "timeout must be a positive integer"),
+        ],
+    )
+    def test_rejects_invalid_codemode_and_mcp_config(
+        self, workspace: Path, config_home: Path, config: dict[str, object], message: str
+    ) -> None:
+        write_json(config_home / "config.json", config)
+
+        with pytest.raises(ValueError, match=re.escape(message)):
+            get_settings(str(workspace.resolve()))
+
+    def test_rejects_mcp_servers_whose_modules_collide_across_layers(self, workspace: Path, config_home: Path) -> None:
+        write_json(config_home / "config.json", {"mcp": {"servers": {"my-tools": {"command": "x"}}}})
+        write_json(workspace / ".mycode" / "config.json", {"mcp": {"servers": {"my_tools": {"command": "y"}}}})
+
+        with pytest.raises(ValueError, match="both become Python module 'mcp_my_tools'"):
+            get_settings(str(workspace.resolve()))
+
+    def test_global_config_writes_keep_codemode_and_mcp(self) -> None:
+        config = {"codemode": True, "mcp": {"servers": {"docs": {"url": "https://docs.example/mcp", "headers": {}}}}}
+
+        assert validate_global_config(config) == {
+            "codemode": True,
+            "mcp": {"servers": {"docs": {"url": "https://docs.example/mcp"}}},
+        }
+
+    def test_resolve_env_refs_reads_references(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("TEST_MCP_TOKEN", "secret")
+        values = {"Authorization": "${TEST_MCP_TOKEN}", "X-Plain": "plain"}
+
+        assert resolve_env_refs(values, "mcp.servers.a.headers") == {"Authorization": "secret", "X-Plain": "plain"}
+        with pytest.raises(ValueError, match=r"'TEST_MCP_UNSET' referenced by mcp.servers.a.env.K"):
+            resolve_env_refs({"K": "${TEST_MCP_UNSET}"}, "mcp.servers.a.env")
 
     def test_rejects_invalid_permission_value(self, workspace: Path, config_home: Path) -> None:
         write_json(config_home / "config.json", {"permission": {"level": "careless"}})

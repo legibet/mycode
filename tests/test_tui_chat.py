@@ -94,13 +94,13 @@ async def test_new_session_keeps_configured_tools_and_uses_the_new_session_direc
     store = SessionStore(data_dir=tmp_path / "sessions")
     settings = replace(settings_for(str(tmp_path)), web=WebConfig(search="tavily"))
     chat = TerminalChat(settings=settings, store=store, resolved_provider=PROVIDER, session_id="old")
-    tools = [spec.name for spec in chat.agent.tools.specs]
+    tools = list(chat.agent.tools)
 
     await chat._leave_session("new")
 
     assert "websearch" in tools
     assert "agent" in tools
-    assert [spec.name for spec in chat.agent.tools.specs] == tools
+    assert list(chat.agent.tools) == tools
     deps = cast(CliDeps, chat.agent.deps)
     # The subagent host is rebuilt with the agent, for the new session.
     assert isinstance(deps.agents, LocalAgentHost)
@@ -365,6 +365,36 @@ class TestToolReview:
         blocked, *after = harness.statuses()
         assert blocked == {"state": "blocked", "app": "mycode", "kind": "permission", "msg": "Bash rm -rf build"}
         assert [report["state"] for report in after] == (["clear"] if cancelled else ["working", "clear"])
+
+    async def test_review_of_a_nested_call_names_its_python_call(
+        self, harness: TerminalHarness, tmp_path: Path, cli_home: Path
+    ) -> None:
+        results: list[str] = []
+
+        class _ScriptAgent(_AttachmentAgent):
+            context_window = None
+
+            async def achat(self, message: str, *, on_persist: object = None) -> AsyncIterator[Event]:
+                request = ToolReviewRequest("p1/1", "bash", "pytest", PermissionConfig(), script="Run the tests")
+                results.append(await chat._review_tool_call(request))
+                yield TextEvent(delta="done")
+
+        chat = _chat(_ScriptAgent(), tmp_path, harness)
+
+        async def main() -> None:
+            async def drive_input() -> None:
+                await asyncio.sleep(0.1)
+                harness.pipe.send_text("\r")
+
+            task = asyncio.create_task(drive_input())
+            renderer = await chat._turn_renderer()
+            await renderer.render(chat.agent, "test it")
+            await task
+
+        await chat.terminal.run(main)
+
+        assert results == ["allow"]
+        assert f"{TOOL_MARKER} Review  Bash  python: Run the tests\n  pytest\n" in harness.text()
 
     async def test_parallel_reviews_queue_one_at_a_time_and_name_their_agent(
         self, harness: TerminalHarness, tmp_path: Path, cli_home: Path

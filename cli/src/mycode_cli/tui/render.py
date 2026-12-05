@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import time
 from collections import deque
@@ -15,6 +16,7 @@ from typing import Any, Literal
 from rich.cells import cell_len
 from rich.console import Console, Group, RenderableType
 from rich.spinner import Spinner
+from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
@@ -77,7 +79,10 @@ _BUILTIN_TOOLS: dict[str, tuple[str, str]] = {
     "webfetch": ("WebFetch", "url"),
     "websearch": ("WebSearch", "query"),
     "agent": ("Agent", "description"),
+    "python": ("Python", "description"),
 }
+# MCP tools are named ``mcp__<server>__<tool>``.
+_MCP_PREFIX = "mcp__"
 
 # Notices bash appends to its output as separate paragraphs (docs/tools.md).
 _BASH_NOTICES = ("[Output truncated:", "[Command timed out", "[exit code:", "error: cancelled")
@@ -212,36 +217,55 @@ def header_lines(
 
 
 def tool_label(name: str) -> str:
-    """Return the display name of a tool."""
+    """Return the display name of a tool: ``server: tool`` for an MCP tool."""
 
-    return _BUILTIN_TOOLS[name][0] if name in _BUILTIN_TOOLS else name
+    if name in _BUILTIN_TOOLS:
+        return _BUILTIN_TOOLS[name][0]
+    server, separator, mcp_tool = name.removeprefix(_MCP_PREFIX).partition("__")
+    return f"{server}: {mcp_tool}" if name.startswith(_MCP_PREFIX) and separator else name
 
 
-def _title_line(title: str, preview: str, width: int, *, keep_end: bool = False) -> Text:
+def _title_line(
+    title: str, preview: str, width: int, *, keep_end: bool = False, title_style: Style = TOOL_NAME
+) -> Text:
     """Build ``Title  preview`` in at most ``width`` cells; only the preview is shortened.
 
     ``keep_end`` cuts the preview at its start instead, so a path keeps its file name.
     """
 
     # Styles go on spans: a base style would carry over to everything appended after it.
-    text = Text().append(title, style=TOOL_NAME)
+    text = Text().append(title, style=title_style)
     room = width - text.cell_len - 2
     if room > 1 and preview:
         text.append(f"  {_last_cells(preview, room) if keep_end else shorten(preview, room)}", style=MUTED)
     return text
 
 
-def _tool_title(name: str, args: dict[str, Any], width: int, *, suffix: Text | None = None) -> Text:
+def _tool_title(
+    name: str, args: dict[str, Any], width: int, *, suffix: Text | None = None, name_style: Style = TOOL_NAME
+) -> Text:
     """Build ``Name  preview  [suffix]`` on one line of ``width`` cells.
 
-    The preview is the tool's main argument, or the first one for tools that are not built in.
+    The preview is the tool's main argument, every argument as ``key=value`` for
+    an MCP tool, or the first one for other tools that are not built in.
     """
 
     key = _BUILTIN_TOOLS[name][1] if name in _BUILTIN_TOOLS else ""
-    raw = args.get(key) if key else next(iter(args.values()), "")
+    if key:
+        raw = args.get(key)
+    elif name.startswith(_MCP_PREFIX):
+        raw = ", ".join(
+            f"{arg}={value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)}"
+            for arg, value in args.items()
+        )
+    else:
+        raw = next(iter(args.values()), "")
     preview = " ".join(str(raw or "").split())
     tail = Text("  ").append_text(suffix) if suffix else Text()
-    return _title_line(tool_label(name), preview, width - tail.cell_len, keep_end=key == "path").append_text(tail)
+    title = _title_line(
+        tool_label(name), preview, width - tail.cell_len, keep_end=key == "path", title_style=name_style
+    )
+    return title.append_text(tail)
 
 
 def _tool_header(name: str, args: dict[str, Any], width: int, *, failed: bool, metadata: dict[str, Any] | None) -> Text:
@@ -254,6 +278,87 @@ def _tool_header(name: str, args: dict[str, Any], width: int, *, failed: bool, m
     stopped = name == "agent" and (metadata or {}).get("status") == "cancelled"
     suffix = _tool_suffix(name, args, metadata) if not failed or stopped else None
     return marker.append_text(_tool_title(name, args, width - marker.cell_len, suffix=suffix))
+
+
+def _pending_header(name: str, args: dict[str, Any], width: int) -> Text:
+    """Build the ``○ Name  preview`` line of a tool call without a result yet."""
+
+    marker = Text(no_wrap=True, overflow="ellipsis").append(f"{PENDING_MARKER} ", style=MUTED)
+    return marker.append_text(_tool_title(name, args, width - marker.cell_len))
+
+
+@dataclass
+class _NestedCall:
+    """A call made by the code of another tool call (``parent_tool_use_id``).
+
+    ``failed`` is ``None`` while it runs.
+    """
+
+    name: str
+    args: dict[str, Any]
+    failed: bool | None = None
+    metadata: dict[str, Any] | None = None
+
+
+def _last_rows(lines: list[Text], total: int, rows: int, noun: str) -> list[Text]:
+    """At most ``rows`` rows: the end of ``lines``, the last of ``total``, after a count of those left out."""
+
+    if rows <= 0:
+        return []
+    keep = min(_TOOL_OUTPUT_MAX_LINES, rows)
+    if total > keep:
+        # One row goes to the count.
+        keep = min(keep, rows - 1)
+    shown = lines[-keep:] if keep else []
+    hidden = total - len(shown)
+    count = [Text(f"  … +{hidden} {noun}", style=MUTED)] if hidden else []
+    return count + shown
+
+
+def _nested_lines(calls: list[_NestedCall], width: int, rows: int = _TOOL_OUTPUT_MAX_LINES + 1) -> list[Text]:
+    """Render the calls a tool call's code made as branches under its header, the last ones in at most ``rows`` rows.
+
+    Only the header has a status marker. A branch has its name plain when the
+    call succeeded, red when it failed, and dim while it runs.
+    """
+
+    shown = calls[-_TOOL_OUTPUT_MAX_LINES:]
+    lines: list[Text] = []
+    for index, call in enumerate(shown):
+        branch = "└" if index == len(shown) - 1 else "├"
+        line = Text(no_wrap=True, overflow="ellipsis").append(f"  {branch} ", style=MUTED)
+        suffix = _tool_suffix(call.name, call.args, call.metadata) if call.failed is False else None
+        name_style = {None: MUTED, False: Style(), True: ERROR}[call.failed]
+        title = _tool_title(call.name, call.args, width - line.cell_len, suffix=suffix, name_style=name_style)
+        lines.append(line.append_text(title))
+    return _last_rows(lines, len(calls), rows, "calls")
+
+
+def _recorded_calls(metadata: dict[str, Any] | None, width: int) -> list[Text]:
+    """Render the calls a finished python call's code made, from its result metadata.
+
+    Nested call events are not persisted; ``metadata.calls`` keeps the first
+    calls and ``metadata.omitted`` counts the others.
+    """
+
+    records = (metadata or {}).get("calls") or []
+    calls = [_NestedCall(r["name"], r["input"], failed=r["is_error"], metadata=r.get("metadata")) for r in records]
+    lines = _nested_lines(calls, width)
+    if omitted := (metadata or {}).get("omitted"):
+        lines.append(Text(f"  … +{omitted} calls not recorded", style=MUTED))
+    return lines
+
+
+def _script_result(output: str, metadata: Mapping[str, Any]) -> list[Text]:
+    """Render the result of a python run: the last lines of what its code printed, then the error of a failed run.
+
+    The rest of the output is written for the model; the call lines show the calls it lists.
+    """
+
+    lines = _output_tail(output[: metadata["printed"]])
+    if error := metadata.get("error"):
+        lines.append(Text(f"  {_display_line(str(error))[:_RESULT_LINE_MAX_CHARS]}", style=ERROR))
+    return lines
 
 
 def _job_blocks(message: ConversationMessage) -> list[TextBlock]:
@@ -428,10 +533,11 @@ def _history_lines(turns: list[list[_HistoryPart]], width: int) -> list[Renderab
                     lines.append(
                         _tool_header(call["name"], call["input"], width, failed=result["is_error"], metadata=metadata)
                     )
+                    if call["name"] == "python":
+                        lines.extend(_recorded_calls(metadata, width))
                 case ("tool", call, _):
                     # Still running: its result is not in the history yet.
-                    marker = Text(no_wrap=True, overflow="ellipsis").append(f"{PENDING_MARKER} ", style=MUTED)
-                    lines.append(marker.append_text(_tool_title(call["name"], call["input"], width - marker.cell_len)))
+                    lines.append(_pending_header(call["name"], call["input"], width))
                 case ("compact",):
                     lines.append(compact_marker())
     return lines
@@ -520,13 +626,15 @@ def _tool_suffix(name: str, args: dict[str, Any], metadata: dict[str, Any] | Non
 
 @dataclass
 class _RunningTool:
-    """A tool call in the tail: its last complete output lines, the unfinished line, and the complete line count."""
+    """A tool call in the tail: its last complete output lines, the unfinished line, the complete
+    line count, and the calls its code made, by call id in call order."""
 
     name: str
     args: dict[str, Any]
     lines: deque[str] = field(default_factory=lambda: deque(maxlen=_TOOL_OUTPUT_MAX_LINES))
     line: str = ""
     line_count: int = 0
+    calls: dict[str, _NestedCall] = field(default_factory=dict)
 
     def feed(self, delta: str) -> None:
         *complete, self.line = (self.line + delta).split("\n")
@@ -536,20 +644,9 @@ class _RunningTool:
     def output(self, rows: int = _TOOL_OUTPUT_MAX_LINES + 1) -> list[Text]:
         """At most ``rows`` rows: the last output lines, after a count of the lines left out."""
 
-        if rows <= 0:
-            return []
         lines = [*self.lines, self.line] if self.line else [*self.lines]
-        total = self.line_count + bool(self.line)
-        keep = min(_TOOL_OUTPUT_MAX_LINES, rows)
-        if total > keep:
-            # One row goes to the count.
-            keep = min(keep, rows - 1)
-        shown = lines[-keep:] if keep else []
-        hidden = total - len(shown)
-        count = [Text(f"  … +{hidden} lines", style=MUTED)] if hidden else []
-        return count + [
-            Text(f"  {_display_line(line)}", style=MUTED, no_wrap=True, overflow="ellipsis") for line in shown
-        ]
+        texts = [Text(f"  {_display_line(line)}", style=MUTED, no_wrap=True, overflow="ellipsis") for line in lines]
+        return _last_rows(texts, self.line_count + bool(self.line), rows, "lines")
 
 
 class TurnRenderer:
@@ -587,8 +684,10 @@ class TurnRenderer:
         self._stream = MarkdownStream()
         self._text_active = False
         self._tick: asyncio.Task[None] | None = None
-        # Tool phase: the running tools by call id, in call order.
+        # Tool phase: the running tools by call id, in call order, and the
+        # running nested calls by call id, each with the row it shows under.
         self._tools: dict[str, _RunningTool] = {}
+        self._nested: dict[str, _RunningTool] = {}
         # Stats reported by the agent's `usage` event for the latest request.
         self._stats: UsageEvent | None = None
 
@@ -668,31 +767,58 @@ class TurnRenderer:
             self._tick = asyncio.get_running_loop().create_task(self._text_tick())
 
     def _tool_start(self, event: ToolStartEvent) -> None:
-        """Show a running tool in the tail; it reaches the scrollback once it finishes."""
+        """Show a running tool in the tail; it reaches the scrollback once it finishes.
 
-        self._end_phase()
+        A nested call becomes a line under the row of the top-level call it belongs to.
+        """
+
         tool_call = event.tool_call
+        if event.parent_tool_use_id is not None:
+            row = self._tools.get(event.parent_tool_use_id) or self._nested.get(event.parent_tool_use_id)
+            if row is not None:
+                row.calls[tool_call["id"]] = _NestedCall(tool_call["name"], tool_call["input"])
+                self._nested[tool_call["id"]] = row
+                self._show_tools()
+            return
+        self._end_phase()
         self._tools[tool_call["id"]] = _RunningTool(tool_call["name"], tool_call["input"])
         self._show_tools()
 
     def _tool_output(self, event: ToolOutputEvent) -> None:
+        # A nested call shows only its header line.
+        if event.parent_tool_use_id is not None:
+            return
         self._tools[event.tool_use_id].feed(event.output)
         self._show_tools()
 
     def _tool_done(self, event: ToolDoneEvent) -> None:
-        """Print the finished tool: its header, last output lines, and result status.
+        """Print the finished tool: its header, its nested calls, last output lines, and result status.
 
         Parallel tools print in the order they finish; the others stay in the tail.
         """
 
-        tool = self._tools.pop(event.tool_use_id)
         metadata = event.metadata or {}
         # A blocking subagent's spend, which only its result metadata carries, counts
         # in the session at once; a background one's at the next load.
         self._session_base = self._session_base.add(metadata.get("usage"), metadata.get("cost"))
+        if event.parent_tool_use_id is not None:
+            row = self._nested.pop(event.tool_use_id, None)
+            if row is not None:
+                call = row.calls[event.tool_use_id]
+                call.failed, call.metadata = event.is_error, event.metadata
+                self._show_tools()
+            return
+
+        tool = self._tools.pop(event.tool_use_id)
+        # The row is printed now: anything its calls still send has nowhere to go.
+        self._nested = {call_id: row for call_id, row in self._nested.items() if row is not tool}
+        calls = _nested_lines(list(tool.calls.values()), self._terminal.width)
         if tool.name == "agent":
             # The reply replaces the summary lines; a background start has none yet.
             body = [] if metadata.get("background") else _agent_reply(event.output)
+        elif tool.name == "python" and event.metadata and "printed" in event.metadata:
+            # The final output, not the live one: it ends with the code's last value or its error.
+            body = _script_result(event.output, event.metadata)
         else:
             style = ERROR if event.is_error else MUTED
             body = [
@@ -704,6 +830,7 @@ class TurnRenderer:
             ]
         self._print(
             _tool_header(tool.name, tool.args, self._terminal.width, failed=event.is_error, metadata=event.metadata),
+            *calls,
             *body,
             joined=self._last_tool,
         )
@@ -813,9 +940,11 @@ class TurnRenderer:
             spinner = Spinner("dots", text=title, style=MUTED)
             # The turn spinner's start time keeps every tool spinner in step with it.
             spinner.start_time = self._spinner.start_time
+            calls = _nested_lines(list(tool.calls.values()), self._terminal.width, output_rows)
+            output_rows -= len(calls)
             output = tool.output(output_rows)
             output_rows -= len(output)
-            renderables += [spinner, *output]
+            renderables += [spinner, *calls, *output]
         if hidden:
             renderables.append(Text(f"  … +{hidden} running", style=MUTED))
         self._set_tail(Group(*renderables), joined=joined)

@@ -83,7 +83,7 @@ stdout carries only the selected output; diagnostics go to stderr.
 
 ### Events
 
-Between `init` and `result`, each line is an SDK event's `to_dict()` payload: `text`, `reasoning`, `reasoning_done`, `tool_start`, `tool_output`, `tool_done`, `usage`, `retry`, `compact`, `error`. Names and fields are those in `docs/sdk.md`, Streaming events; the same events feed the SSE stream, without its `seq` and server-added fields. As over SSE, `tool_done` omits the multimodal `content`. `text` and `reasoning` are deltas; `result.result` holds the joined reply.
+Between `init` and `result`, each line is an SDK event's `to_dict()` payload: `text`, `reasoning`, `reasoning_done`, `tool_start`, `tool_output`, `tool_done`, `usage`, `retry`, `compact`, `error`. Names and fields are those in `docs/sdk.md`, Streaming events; the same events feed the SSE stream, without its `seq` and server-added fields. As over SSE, `tool_done` omits the multimodal `content`, and the tool events of a nested call carry `parent_tool_use_id`. `text` and `reasoning` are deltas; `result.result` holds the joined reply.
 
 ### `result`
 
@@ -107,7 +107,7 @@ Between `init` and `result`, each line is an SDK event's `to_dict()` payload: `t
 - `is_error` is `true` exactly when the exit code is `1`. `error` is the agent's error message (for example `max_turns reached`), the message of an exception that ended the run (such as a failed session write), or, for a permission denial, the denied tool's output; `null` otherwise. An error does not clear `result`: the model may still have replied.
 - `usage` and `cost` are the turn totals from the last `usage` event plus the `usage` and `cost` of every `agent` result in the turn, in the `Usage` / `Cost` shapes of `docs/sdk.md`; `cost` is in USD and `null` when unknown.
 - `duration_ms` is wall-clock time from the start of the run.
-- `permission_denials` lists each denied tool call as `{"tool_use_id", "name", "input"}`.
+- `permission_denials` lists each denied tool call as `{"tool_use_id", "name", "input"}`, nested calls included.
 
 A failure before the agent starts (unknown session, no usable provider, invalid effort) prints a `result` with `is_error: true`, the message in `error`, `null` session/provider/model, and no `init` line.
 

@@ -20,6 +20,8 @@ from mycode.providers import (
 
 _DEFAULT_MYCODE_HOME = "~/.mycode"
 _API_KEY_ENV_REF_RE = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$")
+# MCP tools are named ``mcp__<server>__<tool>``, so a server name has no ``__``.
+_MCP_SERVER_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 
 # "auto" means "do not send an explicit effort to the provider"; after
 # normalization it is represented as None.
@@ -99,6 +101,29 @@ class SubagentConfig:
 
 
 @dataclass(frozen=True)
+class McpServerConfig:
+    """One MCP server: a local command speaking stdio, or the URL of a Streamable HTTP endpoint."""
+
+    command: str | None = None
+    args: tuple[str, ...] = ()
+    # Values may be ``${NAME}`` references, read from the environment at connect time.
+    env: dict[str, str] = field(default_factory=dict)
+    url: str | None = None
+    headers: dict[str, str] = field(default_factory=dict)
+    # The permission level a call of any of the server's tools needs.
+    permission: PermissionLevel = "yolo"
+    # One line telling the model what the server is for; the server's own title when unset.
+    description: str | None = None
+    # Seconds one tool call may take.
+    timeout: int = 300
+
+
+@dataclass(frozen=True)
+class McpConfig:
+    servers: dict[str, McpServerConfig] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class Settings:
     providers: dict[str, ProviderConfig]
     cwd: str
@@ -107,6 +132,9 @@ class Settings:
     permission: PermissionConfig = field(default_factory=PermissionConfig)
     web: WebConfig = field(default_factory=WebConfig)
     subagent: SubagentConfig = field(default_factory=SubagentConfig)
+    # The model works through the python tool: every other tool but agent is a function in its code.
+    codemode: bool = False
+    mcp: McpConfig = field(default_factory=McpConfig)
     config_paths: list[str] = field(default_factory=list)
 
 
@@ -217,6 +245,28 @@ def api_key_env_ref(value: str) -> str | None:
 
     match = _API_KEY_ENV_REF_RE.fullmatch(value.strip())
     return match.group(1) if match else None
+
+
+def resolve_env_refs(values: dict[str, str], label: str) -> dict[str, str]:
+    """Return ``values`` with each ``${NAME}`` value read from the environment.
+
+    Raises ``ValueError`` naming ``label`` and the key when a referenced variable is unset.
+    """
+
+    resolved: dict[str, str] = {}
+    for key, value in values.items():
+        if env_name := api_key_env_ref(value):
+            value = (os.environ.get(env_name) or "").strip()
+            if not value:
+                raise ValueError(f"missing env var {env_name!r} referenced by {label}.{key}")
+        resolved[key] = value
+    return resolved
+
+
+def mcp_module_name(server: str) -> str:
+    """The Python module an MCP server's tools form in code mode: ``mcp_<server>`` with ``-`` as ``_``."""
+
+    return "mcp_" + server.replace("-", "_")
 
 
 def normalize_reasoning_effort(value: Any) -> str | None:
@@ -330,6 +380,15 @@ def _clean_config_layer(data: Any) -> dict[str, Any]:
     if data.get("subagent") is not None:
         out["subagent"] = _validate_subagent_config(data["subagent"])
 
+    codemode = data.get("codemode")
+    if codemode is not None:
+        if not isinstance(codemode, bool):
+            raise ValueError("codemode must be a boolean")
+        out["codemode"] = codemode
+
+    if data.get("mcp") is not None:
+        out["mcp"] = _validate_mcp_config(data["mcp"])
+
     raw_providers = data.get("providers")
     if raw_providers is not None:
         if not isinstance(raw_providers, dict):
@@ -412,6 +471,84 @@ def _validate_subagent_config(raw: Any) -> dict[str, Any]:
             raise ValueError("subagent.models must be a list of model references")
         out["models"] = list(dict.fromkeys(model.strip() for model in models))
     return out
+
+
+def _validate_mcp_config(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError("mcp must be an object")
+    servers = raw.get("servers", {})
+    if not isinstance(servers, dict):
+        raise ValueError("mcp.servers must be an object")
+
+    out: dict[str, dict[str, Any]] = {}
+    for name, entry in servers.items():
+        if not isinstance(name, str) or not _MCP_SERVER_NAME_RE.fullmatch(name) or "__" in name:
+            raise ValueError(
+                f"mcp server name {name!r} must start with a letter or digit, "
+                + "contain only letters, digits, '_' and '-', and not contain '__'"
+            )
+        out[name] = _validate_mcp_server_config(f"mcp.servers.{name}", entry)
+    _check_mcp_module_names(out)
+    return {"servers": out}
+
+
+def _validate_mcp_server_config(label: str, raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError(f"{label} must be an object")
+
+    out: dict[str, Any] = {}
+    command = _optional_config_string(raw, "command", f"{label}.command")
+    url = _optional_config_string(raw, "url", f"{label}.url")
+    if (command is None) == (url is None):
+        raise ValueError(f"{label} must set exactly one of 'command' and 'url'")
+
+    if command is not None:
+        out["command"] = command
+        if "headers" in raw:
+            raise ValueError(f"{label}.headers needs 'url'")
+        args = raw.get("args", [])
+        if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
+            raise ValueError(f"{label}.args must be a list of strings")
+        if args:
+            out["args"] = args
+        if env := _validate_string_map(raw.get("env", {}), f"{label}.env"):
+            out["env"] = env
+    elif url is not None:
+        if not url.startswith(("http://", "https://")):
+            raise ValueError(f"{label}.url must start with http:// or https://")
+        out["url"] = url
+        if "args" in raw or "env" in raw:
+            raise ValueError(f"{label}: 'args' and 'env' need 'command'")
+        if headers := _validate_string_map(raw.get("headers", {}), f"{label}.headers"):
+            out["headers"] = headers
+
+    if "permission" in raw:
+        out["permission"] = normalize_permission_level(raw["permission"])
+    if description := _optional_config_string(raw, "description", f"{label}.description"):
+        out["description"] = description
+    if "timeout" in raw:
+        timeout = raw["timeout"]
+        if type(timeout) is not int or timeout <= 0:
+            raise ValueError(f"{label}.timeout must be a positive integer")
+        out["timeout"] = timeout
+    return out
+
+
+def _validate_string_map(raw: Any, label: str) -> dict[str, str]:
+    if not isinstance(raw, dict) or not all(isinstance(value, str) for value in raw.values()):
+        raise ValueError(f"{label} must be an object of strings")
+    return raw
+
+
+def _check_mcp_module_names(servers: dict[str, Any]) -> None:
+    """Reject servers whose code-mode modules would share a name, such as ``a-b`` and ``a_b``."""
+
+    seen: dict[str, str] = {}
+    for name in servers:
+        module = mcp_module_name(name)
+        if module in seen:
+            raise ValueError(f"mcp servers {seen[module]!r} and {name!r} both become Python module {module!r}")
+        seen[module] = name
 
 
 def _validate_provider_config(name: str, raw: Any) -> dict[str, Any]:
@@ -503,6 +640,8 @@ def get_settings(cwd: str | None = None) -> Settings:
     permission = PermissionConfig()
     raw_web: dict[str, Any] = {}
     subagent = SubagentConfig()
+    codemode = False
+    raw_mcp_servers: dict[str, dict[str, Any]] = {}
     config_paths: list[str] = []
 
     for path in _candidate_config_paths(resolved_cwd, resolved_project):
@@ -538,12 +677,25 @@ def get_settings(cwd: str | None = None) -> Settings:
         if "models" in data.get("subagent", {}):
             subagent = SubagentConfig(models=tuple(data["subagent"]["models"]))
 
+        if "codemode" in data:
+            codemode = data["codemode"]
+
+        # A later layer replaces a server of the same name as a whole.
+        raw_mcp_servers |= data.get("mcp", {}).get("servers", {})
+
+    _check_mcp_module_names(raw_mcp_servers)
+    mcp_servers = {
+        name: replace(McpServerConfig(**raw), args=tuple(raw.get("args", ()))) for name, raw in raw_mcp_servers.items()
+    }
+
     return Settings(
         providers=_build_providers(raw_providers),
         compact_threshold=compact_threshold,
         permission=permission,
         web=WebConfig(**raw_web),
         subagent=subagent,
+        codemode=codemode,
+        mcp=McpConfig(servers=mcp_servers),
         cwd=resolved_cwd,
         project=resolved_project,
         config_paths=config_paths,

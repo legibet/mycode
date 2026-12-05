@@ -194,7 +194,7 @@ async def _claim_for_run(store: SessionStore, session_id: str) -> AsyncIterator[
         raise
 
 
-def _build_session_agent(
+async def _build_session_agent(
     *,
     runs: RunManager,
     store: SessionStore,
@@ -210,29 +210,39 @@ def _build_session_agent(
     chat requests and reuses their cached prefix.
     """
 
-    agents = ServerAgentHost(
-        runs=runs,
-        store=store,
-        settings=settings,
-        resolved_provider=resolved_provider,
-        session_id=session_id,
-        review=review,
-    )
-    return build_agent(
-        store=store,
-        settings=settings,
-        resolved_provider=resolved_provider,
-        session_id=session_id,
-        review=review,
-        jobs=jobs,
-        agents=agents,
-    )
+    # Connects a server on its first use, and again after it went away.
+    mcp = await runs.mcp.servers(settings)
+
+    def build() -> Agent:
+        agents = ServerAgentHost(
+            runs=runs,
+            store=store,
+            settings=settings,
+            resolved_provider=resolved_provider,
+            session_id=session_id,
+            review=review,
+            mcp=mcp,
+        )
+        return build_agent(
+            store=store,
+            settings=settings,
+            resolved_provider=resolved_provider,
+            session_id=session_id,
+            review=review,
+            jobs=jobs,
+            agents=agents,
+            mcp=mcp,
+        )
+
+    # Reads the session and the system prompt sources from disk.
+    return await asyncio.to_thread(build)
 
 
 def _session_review(runs: RunManager, session_id: str) -> ToolReviewCallback:
     """Return a callback that bridges before_tool review waits to SSE events on the session's active run.
 
-    A blocking subagent's requests wait on it too, naming the subagent.
+    A blocking subagent's requests wait on it too, naming the subagent; a
+    nested call's request names the python call whose code made it.
     """
 
     async def review(request: ToolReviewRequest) -> ToolReviewDecision:
@@ -242,6 +252,7 @@ def _session_review(runs: RunManager, session_id: str) -> ToolReviewCallback:
             tool_name=request.tool_name,
             preview=request.preview,
             agent=request.agent,
+            script=request.script,
         )
 
     return review
@@ -301,8 +312,7 @@ async def chat(chat: ChatRequest, store: StoreDep, runs: RunManagerDep) -> ChatR
             )
 
             review = _session_review(runs, session_id)
-            agent = await asyncio.to_thread(
-                _build_session_agent,
+            agent = await _build_session_agent(
                 runs=runs,
                 store=store,
                 settings=settings,
@@ -369,8 +379,7 @@ async def _deliver_job_results(
             # included, holds the next one, like one that never committed.
             try:
                 async with _claim_for_run(store, session_id) as lock:
-                    agent = await asyncio.to_thread(
-                        _build_session_agent,
+                    agent = await _build_session_agent(
                         runs=runs,
                         store=store,
                         settings=settings,
@@ -499,8 +508,7 @@ async def compact_session(
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-            agent = await asyncio.to_thread(
-                _build_session_agent,
+            agent = await _build_session_agent(
                 runs=runs,
                 store=store,
                 settings=settings,

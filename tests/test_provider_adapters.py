@@ -1067,30 +1067,27 @@ def test_openai_responses_allows_null_for_optional_literal_tool_fields() -> None
         assert "const" not in mode_schema
 
 
-def test_openai_responses_rejects_dynamic_object_schemas() -> None:
-    with pytest.raises(ValueError, match="dynamic keys"):
-        OpenAIResponsesAdapter()._build_request_payload(
-            request_obj(
-                model="gpt-5.4",
-                messages=[{"role": "user", "content": [{"type": "text", "text": "hello"}]}],
-                tools=[
-                    {
-                        "name": "search",
-                        "description": "Search entries.",
-                        "input_schema": {
-                            "type": "object",
-                            "properties": {
-                                "filters": {
-                                    "type": "object",
-                                    "additionalProperties": {"type": "string"},
-                                }
-                            },
-                            "required": ["filters"],
-                        },
-                    }
-                ],
-            )
+@pytest.mark.parametrize(
+    "filters",
+    [{"type": "object", "additionalProperties": {"type": "string"}}, {"type": "object"}],
+)
+def test_openai_responses_sends_dynamic_object_schemas_as_written(filters: dict[str, Any]) -> None:
+    input_schema = {
+        "type": "object",
+        "properties": {"filters": filters, "limit": {"type": "integer", "default": 10}},
+        "required": ["filters"],
+    }
+
+    payload = OpenAIResponsesAdapter()._build_request_payload(
+        request_obj(
+            model="gpt-5.4",
+            messages=[{"role": "user", "content": [{"type": "text", "text": "hello"}]}],
+            tools=[{"name": "search", "description": "Search entries.", "input_schema": input_schema}],
         )
+    )
+
+    assert payload["tools"][0]["strict"] is False
+    assert payload["tools"][0]["parameters"] == input_schema
 
 
 # Gemini adapter

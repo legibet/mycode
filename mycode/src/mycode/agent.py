@@ -8,16 +8,18 @@ message is appended to the on-disk session log.
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import logging
 import random
 import threading
 import time
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import aclosing, asynccontextmanager
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import aclosing, asynccontextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Literal, cast
 from uuid import uuid4
 
@@ -62,6 +64,7 @@ from mycode.messages import (
     text_block,
     thinking_block,
     tool_result_block,
+    tool_use_block,
     user_text_message,
 )
 from mycode.models import infer_provider_from_model, resolve_model_metadata
@@ -82,7 +85,6 @@ from mycode.session import SessionStore
 from mycode.tools import (
     ToolContext,
     ToolExecutionResult,
-    ToolExecutor,
     ToolSpec,
 )
 from mycode.usage import Cost, Usage, add_cost, add_usage, estimate_cost
@@ -191,7 +193,10 @@ class Agent:
             raise ValueError(msg)
         self.messages: list[ConversationMessage] = list(messages)
 
-        self.tools = ToolExecutor(tools)
+        # The tools declared to the model, by name, in definition order.
+        self.tools: Mapping[str, ToolSpec] = MappingProxyType({spec.name: spec for spec in tools})
+        if len(self.tools) != len(tools):
+            raise ValueError(f"duplicate tool name in specs: {[spec.name for spec in tools]}")
 
     def set_model(
         self,
@@ -768,14 +773,22 @@ class Agent:
         """
 
         queue: asyncio.Queue[tuple[Event, asyncio.Future[None]] | BaseException | None] = asyncio.Queue()
+        consumer_left = False
+
+        async def deliver(event: Event) -> None:
+            """Hand ``event`` to the consumer and wait until it took it."""
+
+            if consumer_left:
+                return
+            delivered: asyncio.Future[None] = run.loop.create_future()
+            queue.put_nowait((event, delivered))
+            await delivered
 
         async def pump(tool_call: ToolUseBlock) -> None:
             try:
-                async with aclosing(self._run_tool_call(run, tool_call, stop_reason, results)) as events:
-                    async for event in events:
-                        delivered: asyncio.Future[None] = run.loop.create_future()
-                        queue.put_nowait((event, delivered))
-                        await delivered
+                error = _tool_call_error(tool_call, stop_reason)
+                spec = self.tools.get(tool_call["name"])
+                results[tool_call["id"]] = await self._run_tool_call(run, tool_call, spec, deliver, error=error)
             except BaseException as exc:
                 queue.put_nowait(exc)
                 raise
@@ -792,11 +805,20 @@ class Agent:
                         surfaced = item
                         raise item
                     event, delivered = item
-                    yield event
-                    # Cancelling a waiting pump cancels its future too.
-                    if not delivered.done():
-                        delivered.set_result(None)
+                    try:
+                        yield event
+                    finally:
+                        # Cancelling a waiting pump cancels its future too.
+                        if not delivered.done():
+                            delivered.set_result(None)
         finally:
+            # Nothing reads the queue from here on: release the calls waiting
+            # for the consumer, nested ones included, so they can wind down.
+            consumer_left = True
+            while not queue.empty():
+                item = queue.get_nowait()
+                if isinstance(item, tuple) and not item[1].done():
+                    item[1].set_result(None)
             for task in pumps:
                 task.cancel()
             outcomes = await _finish_task(asyncio.gather(*pumps, return_exceptions=True))
@@ -814,42 +836,98 @@ class Agent:
         self,
         run: _RunState,
         tool_use: ToolUseBlock,
-        stop_reason: StopReason | None,
-        results: dict[str, ToolExecutionResult],
-    ) -> AsyncGenerator[Event, None]:
-        """Run one tool call, emit its events, and record its result in ``results``."""
+        spec: ToolSpec | None,
+        deliver: Callable[[Event], Awaitable[None]],
+        *,
+        error: str | None = None,
+        parent: ToolHookContext[Any] | None = None,
+        gate: _NestedGate | None = None,
+    ) -> ToolExecutionResult:
+        """Run one tool call, deliver its events, and return its result.
 
+        ``spec`` is the tool to run, ``None`` when the model named one it was
+        not given. ``error`` rejects the call before it runs. With ``parent`` the call is
+        a nested one made through ``ToolContext.acall``: its events name the
+        parent, ``gate`` orders it among its siblings, and cancelling it gives
+        up this call alone instead of stopping the run. A call given up ends
+        cancelled, unless its tool had returned: then that result stands.
+        """
+
+        tool_id = tool_use["id"]
+        parent_id = parent.tool_call_id if parent is not None else None
+
+        def done(result: ToolExecutionResult) -> ToolDoneEvent:
+            return ToolDoneEvent(
+                tool_use_id=tool_id,
+                output=result.output,
+                is_error=result.is_error,
+                metadata=result.metadata or None,
+                content=result.content or None,
+                parent_tool_use_id=parent_id,
+            )
+
+        try:
+            # Surface the tool to the UI before running hooks so the call is
+            # always visible — even when a hook is awaiting a permission decision.
+            await deliver(ToolStartEvent(tool_call=tool_use.copy(), parent_tool_use_id=parent_id))
+            result = await self._tool_call_result(run, tool_use, spec, deliver, error, parent, gate)
+        except asyncio.CancelledError:
+            if parent is not None:
+                # The calling tool gave this call up; its row still gets an end.
+                await deliver(done(ToolExecutionResult(output="error: cancelled", is_error=True)))
+            raise
+        try:
+            await deliver(done(result))
+        except asyncio.CancelledError:
+            if parent is None:
+                raise
+            # Given up with its end already on the way to the consumer: the result stands.
+        return result
+
+    async def _tool_call_result(
+        self,
+        run: _RunState,
+        tool_use: ToolUseBlock,
+        spec: ToolSpec | None,
+        deliver: Callable[[Event], Awaitable[None]],
+        error: str | None,
+        parent: ToolHookContext[Any] | None,
+        gate: _NestedGate | None,
+    ) -> ToolExecutionResult:
         tool_id, name, args = tool_use["id"], tool_use["name"], tool_use["input"]
-        # Surface the tool to the UI before running hooks so the call is
-        # always visible — even when a hook is awaiting a permission decision.
-        yield ToolStartEvent(tool_call=tool_use.copy())
+        if error is None and run.cancel_requested:
+            error = "error: cancelled"
+        if error is None and spec is None:
+            error = f"error: unknown tool: {name}"
+        if error is not None or spec is None:
+            return ToolExecutionResult(output=error or "", is_error=True)
 
-        spec = self.tools.get(name)
-        if (error := _tool_call_error(run, tool_use, stop_reason)) is not None:
-            result = ToolExecutionResult(output=error, is_error=True)
-        elif spec is None:
-            result = ToolExecutionResult(output=f"error: unknown tool: {name}", is_error=True)
-        else:
-            hook_ctx = ToolHookContext(
-                session_id=self.session_id,
-                deps=self.deps,
-                provider=self.provider,
-                model=self.model,
-                tool_call_id=tool_id,
-                tool_name=name,
-                tool_input=args,
-                tool=spec,
-            )
-            output_buffer = _ToolOutputBuffer(run.loop) if spec.streams_output else None
-            ctx = ToolContext(
-                executor=self.tools,
-                deps=self.deps,
-                supports_image_input=self.supports_image_input,
-                tool_call_id=tool_id,
-                emit=output_buffer.append if output_buffer else None,
-            )
-            try:
-                async with run.task(self._execute_tool(run, hook_ctx, ctx, args)) as task:
+        hook_ctx = ToolHookContext(
+            session_id=self.session_id,
+            deps=self.deps,
+            provider=self.provider,
+            model=self.model,
+            tool_call_id=tool_id,
+            tool_name=name,
+            tool_input=args,
+            tool=spec,
+            parent=parent,
+        )
+        output_buffer = _ToolOutputBuffer(run.loop) if spec.streams_output else None
+        nested = _NestedCalls()
+        ctx = ToolContext(
+            deps=self.deps,
+            supports_image_input=self.supports_image_input,
+            tool_call_id=tool_id,
+            emit=output_buffer.append if output_buffer else None,
+            nested=functools.partial(self._start_nested_call, run, hook_ctx, nested, deliver),
+        )
+        task: asyncio.Future[ToolExecutionResult] | None = None
+        stands = False
+        try:
+            execution = self._execute_tool(run, hook_ctx, ctx, args, gate, nested)
+            async with run.task(execution, stops_run=parent is None) as task:
+                try:
                     if output_buffer is not None:
                         # The done callback wakes the consumer even when the tool
                         # task is cancelled before its coroutine starts.
@@ -857,18 +935,50 @@ class Agent:
                         while (pending := await output_buffer.get()) is not None:
                             output, metadata = pending
                             if (output or metadata is not None) and not run.cancel_requested:
-                                yield ToolOutputEvent(tool_use_id=tool_id, output=output, metadata=metadata)
-                    result = await asyncio.shield(task)
-            except _RunCancelled:
-                result = ToolExecutionResult(output="error: cancelled", is_error=True)
-        results[tool_id] = result
-        yield ToolDoneEvent(
-            tool_use_id=tool_id,
-            output=result.output,
-            is_error=result.is_error,
-            metadata=result.metadata or None,
-            content=result.content or None,
-        )
+                                await deliver(
+                                    ToolOutputEvent(
+                                        tool_use_id=tool_id,
+                                        output=output,
+                                        metadata=metadata,
+                                        parent_tool_use_id=hook_ctx.parent.tool_call_id if hook_ctx.parent else None,
+                                    )
+                                )
+                    return await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    # What the tool returns stands if this cancellation does not interrupt it.
+                    stands = task.done() or run.is_refusing(task)
+                    raise
+        except _RunCancelled:
+            return ToolExecutionResult(output="error: cancelled", is_error=True)
+        except asyncio.CancelledError:
+            # A nested call given up by its caller.
+            if parent is None or not stands or task is None or task.cancelled() or task.exception() is not None:
+                raise
+            return task.result()
+
+    def _start_nested_call(
+        self,
+        run: _RunState,
+        parent: ToolHookContext[Any],
+        nested: _NestedCalls,
+        deliver: Callable[[Event], Awaitable[None]],
+        spec: ToolSpec,
+        args: dict[str, Any],
+    ) -> asyncio.Task[ToolExecutionResult]:
+        """``ToolContext.nested`` of the call ``parent``: start a nested call to ``spec``, numbered under its id.
+
+        The call runs in a task of its own, so it ends with ``parent`` even
+        when the tool stops waiting for it.
+        """
+
+        if nested.closed:
+            raise RuntimeError(f"{parent.tool_name} has ended and cannot call {spec.name}")
+        nested.count += 1
+        tool_use = tool_use_block(tool_id=f"{parent.tool_call_id}/{nested.count}", name=spec.name, input=args)
+        task = asyncio.create_task(self._run_tool_call(run, tool_use, spec, deliver, parent=parent, gate=nested.gate))
+        nested.tasks.add(task)
+        task.add_done_callback(nested.tasks.discard)
+        return task
 
     async def _execute_tool(
         self,
@@ -876,6 +986,8 @@ class Agent:
         hook_ctx: ToolHookContext[Any],
         ctx: ToolContext[Any],
         args: dict[str, Any],
+        gate: _NestedGate | None,
+        nested: _NestedCalls,
     ) -> ToolExecutionResult:
         """One execution policy for hooks and both streaming and non-streaming tools."""
 
@@ -894,7 +1006,11 @@ class Agent:
 
         if result is None:
             try:
-                result = await self.tools.aexecute(hook_ctx.tool_name, args, ctx)
+                async with gate.hold(shared=hook_ctx.tool.parallel_safe) if gate is not None else nullcontext():
+                    try:
+                        result = await hook_ctx.tool.execute(ctx, args)
+                    finally:
+                        await nested.end()
             except Exception as exc:
                 result = ToolExecutionResult(output=f"error: {exc}", is_error=True)
         if run.cancel_requested:
@@ -1023,7 +1139,7 @@ class Agent:
         if self.include_current_date:
             messages = _with_date_notices(messages)
         messages = [*messages, *extra]
-        tools = self.tools.definitions
+        tools = [spec.definition for spec in self.tools.values()]
         context = context_size(history)
         if context is None:
             # No response has reported usage for this context: estimate the whole request.
@@ -1111,9 +1227,21 @@ class _RunState:
         if self.cancel_requested:
             raise _RunCancelled
 
+    def is_refusing(self, task: asyncio.Future[Any]) -> bool:
+        """Whether ``task`` is the one a stop does not interrupt: a hook finishing the refusal it stopped the run with."""
+
+        return self.cancel_requested and task in self.tasks
+
     @asynccontextmanager
-    async def task[T](self, awaitable: Awaitable[T]) -> AsyncGenerator[asyncio.Future[T], None]:
-        """Own one interruptible task, including its cancellation cleanup."""
+    async def task[T](
+        self, awaitable: Awaitable[T], *, stops_run: bool = True
+    ) -> AsyncGenerator[asyncio.Future[T], None]:
+        """Own one interruptible task, including its cancellation cleanup.
+
+        Cancelling the task that runs this scope stops the whole run, unless
+        ``stops_run`` is false: then it ends only the owned task, and not even
+        that one while it finishes a refusal.
+        """
 
         caller = asyncio.current_task()
         assert caller is not None
@@ -1138,7 +1266,9 @@ class _RunState:
             assert current is not None
             baseline = cancelling if current is caller else 0
             if current.cancelling() > baseline or not self.cancel_requested:
-                self.cancel_requested = True
+                if stops_run:
+                    # Every owned task stops now, so a tool waiting for its nested calls is not left waiting.
+                    self.cancel()
                 raise
             raise _RunCancelled from None
         except GeneratorExit:
@@ -1147,7 +1277,9 @@ class _RunState:
         finally:
             try:
                 if not task.done():
-                    self.cancel_task(task)
+                    # Giving up the call of a hook that is finishing a refusal does not interrupt it.
+                    if stops_run or not self.is_refusing(task):
+                        self.cancel_task(task)
                     (outcome,) = await _finish_task(asyncio.gather(task, return_exceptions=True))
                 else:
                     outcome = None if task.cancelled() else task.exception()
@@ -1164,8 +1296,8 @@ class _RunState:
 # ------------------------------------------------------------------
 
 
-def _tool_call_error(run: _RunState, tool_use: ToolUseBlock, stop_reason: StopReason | None) -> str | None:
-    """Return the error output for a tool call that must not run, else ``None``."""
+def _tool_call_error(tool_use: ToolUseBlock, stop_reason: StopReason | None) -> str | None:
+    """Return the error output for a tool call the response did not deliver whole, else ``None``."""
 
     meta = tool_use.get("meta", {})
     if stop_reason == "length":
@@ -1180,9 +1312,57 @@ def _tool_call_error(run: _RunState, tool_use: ToolUseBlock, stop_reason: StopRe
         )
     if stop_reason not in {"stop", "tool_use"}:
         return "error: provider response did not complete the tool call and it was not executed"
-    if run.cancel_requested:
-        return "error: cancelled"
     return None
+
+
+class _NestedGate:
+    """Orders the nested calls of one tool call as the loop orders the model's own:
+    parallel-safe calls overlap, any other call runs alone."""
+
+    def __init__(self) -> None:
+        self._shared = 0
+        self._exclusive = False
+        self._waiters: list[asyncio.Future[None]] = []
+
+    @asynccontextmanager
+    async def hold(self, *, shared: bool) -> AsyncGenerator[None, None]:
+        while self._exclusive or (self._shared and not shared):
+            waiter: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+            self._waiters.append(waiter)
+            await waiter
+        if shared:
+            self._shared += 1
+        else:
+            self._exclusive = True
+        try:
+            yield
+        finally:
+            if shared:
+                self._shared -= 1
+            else:
+                self._exclusive = False
+            waiters, self._waiters = self._waiters, []
+            for waiter in waiters:
+                if not waiter.done():
+                    waiter.set_result(None)
+
+
+@dataclass
+class _NestedCalls:
+    """The calls one tool call made through its context. They end with it."""
+
+    gate: _NestedGate = field(default_factory=_NestedGate)
+    tasks: set[asyncio.Task[ToolExecutionResult]] = field(default_factory=set)
+    count: int = 0
+    closed: bool = False
+
+    async def end(self) -> None:
+        """Refuse further calls, give up the ones still running and wait for them."""
+
+        self.closed = True
+        for task in self.tasks:
+            task.cancel()
+        await _finish_task(asyncio.gather(*self.tasks, return_exceptions=True))
 
 
 _LIVE_OUTPUT_OMISSION = "[live output omitted]"

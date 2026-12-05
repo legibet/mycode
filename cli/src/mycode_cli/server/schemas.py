@@ -100,6 +100,8 @@ class StreamEvent(BaseModel):
     duration_ms: int | None = None  # reasoning_done
     tool_call: ToolCallPayload | None = None  # tool_start
     tool_use_id: str | None = None
+    # tool_start + tool_output + tool_done of a call made by another call's code
+    parent_tool_use_id: str | None = None
     output: str | None = None  # tool_output + tool_done
     metadata: dict[str, Any] | None = None  # tool_output + tool_done
     is_error: bool | None = None  # tool_done
@@ -108,6 +110,7 @@ class StreamEvent(BaseModel):
     tool_name: str | None = None  # permission_request
     preview: str | None = None  # permission_request
     agent: str | None = None  # permission_request: the description of the subagent asking
+    script: str | None = None  # permission_request: the description of the python call making the call
     decision: str | None = None  # permission_resolved
     trigger: CompactTrigger | None = None  # compact
     context_tokens: int | None = None  # usage

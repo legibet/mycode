@@ -9,16 +9,17 @@ redirections to ``/dev/null`` write nothing and are ignored.
 
 from __future__ import annotations
 
+import json
 import re
 import shlex
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, NamedTuple
 
 from mycode import Hooks, ToolExecutionResult, ToolHookContext
 from mycode.tools import ToolSpec
-from mycode_cli.config import PermissionConfig, PermissionLevel, Settings
+from mycode_cli.config import McpConfig, PermissionConfig, PermissionLevel, Settings
 from mycode_cli.system_prompt import Skill
 from mycode_cli.workspace import CliDeps, resolve_path
 
@@ -30,8 +31,10 @@ PERMISSION_DENIED_BY_USER_OUTPUT = "error: permission denied by user"
 
 _LEVEL_RANK: dict[PermissionLevel, int] = {"readonly": 0, "safe": 1, "standard": 2, "yolo": 3}
 
-# The lowest tier ``classify_tool`` gives a call of each tool; other tools are ``yolo``.
+# The lowest tier ``classify_tool`` gives a call of each tool. An MCP tool has
+# the tier of its server; other tools are ``yolo``.
 _TOOL_LOWEST_LEVEL: dict[str, PermissionLevel] = {
+    "python": "readonly",
     "read": "readonly",
     "bash": "readonly",
     "write": "safe",
@@ -95,6 +98,8 @@ class ToolReviewRequest:
     permission: PermissionConfig
     # The description of the subagent whose tool call this is; ``None`` for the main agent.
     agent: str | None = None
+    # The description of the python call whose code made this call; ``None`` for a call the model made itself.
+    script: str | None = None
 
 
 ToolReviewCallback = Callable[[ToolReviewRequest], Awaitable[ToolReviewDecision]]
@@ -113,7 +118,7 @@ def build_permission_hooks(
 
     @hooks.before_tool
     async def check_permission(ctx: ToolHookContext[CliDeps]) -> ToolExecutionResult | None:
-        check = classify_tool(ctx, project=settings.project, skill_roots=skill_roots)
+        check = classify_tool(ctx, project=settings.project, skill_roots=skill_roots, mcp=settings.mcp)
         decision = permission_decision(settings.permission, check.tier)
         if decision == "allow":
             return None
@@ -125,6 +130,7 @@ def build_permission_hooks(
                     tool_name=ctx.tool_name,
                     preview=check.preview,
                     permission=settings.permission,
+                    script=str(ctx.parent.tool_input.get("description") or "") if ctx.parent is not None else None,
                 )
             )
             if review_decision == "allow":
@@ -155,13 +161,27 @@ def narrow_permission(permission: PermissionConfig, limit: PermissionConfig) -> 
     return PermissionConfig(level=level, mode="deny" if "deny" in (permission.mode, limit.mode) else "ask")
 
 
-def usable_tools(tools: Sequence[ToolSpec], permission: PermissionConfig) -> list[ToolSpec]:
+def usable_tools(tools: Sequence[ToolSpec], permission: PermissionConfig, mcp: McpConfig) -> list[ToolSpec]:
     """``tools`` without those whose every call ``permission`` denies; in ``ask`` mode any call can be approved."""
 
     if permission.mode == "ask":
         return list(tools)
     rank = _LEVEL_RANK[permission.level]
-    return [spec for spec in tools if _LEVEL_RANK[_TOOL_LOWEST_LEVEL.get(spec.name, "yolo")] <= rank]
+    return [spec for spec in tools if _LEVEL_RANK[_lowest_level(spec.name, mcp)] <= rank]
+
+
+def _lowest_level(tool_name: str, mcp: McpConfig) -> PermissionLevel:
+    server = _mcp_server(tool_name)
+    if server is not None and server in mcp.servers:
+        return mcp.servers[server].permission
+    return _TOOL_LOWEST_LEVEL.get(tool_name, "yolo")
+
+
+def _mcp_server(tool_name: str) -> str | None:
+    """The server of an MCP tool, named ``mcp__<server>__<tool>``; ``None`` for any other tool."""
+
+    prefix, _, rest = tool_name.partition("__")
+    return rest.partition("__")[0] if prefix == "mcp" and rest else None
 
 
 def classify_tool(
@@ -169,8 +189,24 @@ def classify_tool(
     *,
     project: str,
     skill_roots: list[Path],
+    mcp: McpConfig,
 ) -> PermissionCheck:
     name = ctx.tool_name.lower()
+
+    if name == "python":
+        # Running code has no effect of its own; each call the code makes is checked.
+        return PermissionCheck("readonly", str(ctx.tool_input.get("description") or "").strip())
+
+    if _mcp_server(ctx.tool_name) is not None:
+        # The hook context holds the input as read-only mappings, which are not JSON objects to ``json``.
+        arguments = json.dumps(
+            ctx.tool_input,
+            ensure_ascii=False,
+            default=lambda value: dict(value) if isinstance(value, Mapping) else str(value),
+        )
+        if len(arguments) > 200:
+            arguments = arguments[:199] + "…"
+        return PermissionCheck(_lowest_level(ctx.tool_name, mcp), arguments if ctx.tool_input else "")
 
     if name == "bash":
         command = str(ctx.tool_input.get("command") or "").strip()

@@ -8,6 +8,7 @@ import time
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from mycode.agent import Agent
 from mycode.events import CancelledEvent, ErrorEvent, Event
@@ -26,9 +27,13 @@ from mycode_cli.permissions import (
 )
 from mycode_cli.sessions import SessionStore
 from mycode_cli.system_prompt import Skill, build_system_prompt, discover_skills
-from mycode_cli.tools import DEFAULT_TOOLS
+from mycode_cli.tools import DEFAULT_TOOLS, TOOL_STUBS
 from mycode_cli.web_tools import build_web_tools
 from mycode_cli.workspace import AgentHost, ChildOutcome, ChildTurn, CliDeps, OnChildComplete
+
+if TYPE_CHECKING:
+    # Importing it loads the MCP SDK, which only a process with MCP servers needs.
+    from mycode_cli.mcp import McpServer
 
 logger = logging.getLogger(__name__)
 
@@ -49,26 +54,27 @@ def build_agent(
     review: ToolReviewCallback | None = None,
     jobs: BackgroundJobs | None = None,
     agents: AgentHost | None = None,
+    mcp: Sequence[McpServer] = (),
 ) -> Agent:
     """Build an agent from the resolved provider, honoring model config overrides.
 
     History is auto-loaded from disk when ``session_id`` already exists under
     the store; callers never pass messages explicitly. With an ``agents``
-    host the agent gets the ``agent`` tool.
+    host the agent gets the ``agent`` tool. ``mcp`` are the connected servers
+    of ``settings.mcp``.
     """
 
     skills = discover_skills(settings.cwd)
-    tools = [*DEFAULT_TOOLS, *build_web_tools(settings.web)]
-    if agents is not None:
-        tools.append(agent_tool(agents.definitions, list(agents.models)))
     return _new_agent(
         store=store,
         settings=settings,
         resolved_provider=resolved_provider,
         session_id=session_id,
         skills=skills,
-        system=build_system_prompt(settings.cwd, skills),
-        tools=tools,
+        system=build_system_prompt(settings.cwd, skills, codemode=settings.codemode),
+        tools=[*DEFAULT_TOOLS, *build_web_tools(settings.web)],
+        mcp=mcp,
+        agent=agent_tool(agents.definitions, list(agents.models)) if agents is not None else None,
         review=review,
         max_turns=max_turns,
         deps=CliDeps(
@@ -95,6 +101,7 @@ def build_child_agent(
     endpoint: tuple[str, str] | None = None,
     default_endpoint: tuple[str, str] | None = None,
     effort: str | None = None,
+    mcp: Sequence[McpServer] = (),
 ) -> tuple[Agent, str]:
     """Build the subagent ``session_id`` of the parent session; return it and its provider name.
 
@@ -106,7 +113,8 @@ def build_child_agent(
     (``ResolvedProvider.with_effort_at_least``). It has no ``agent`` tool and
     no job registry. Its permission is the parent's narrowed by the
     definition's, in deny mode when it runs in the background, since nobody
-    can answer; it gets only the tools that permission can allow.
+    can answer; of the parent's tools and ``mcp`` servers it gets only those
+    that permission can allow.
     """
 
     resolved = resolved_provider
@@ -123,7 +131,9 @@ def build_child_agent(
     permission = narrow_permission(settings.permission, definition.permission)
     if background:
         permission = replace(permission, mode="deny")
-    tools = usable_tools([*DEFAULT_TOOLS, *build_web_tools(settings.web)], permission)
+    tools = usable_tools([*DEFAULT_TOOLS, *build_web_tools(settings.web)], permission, settings.mcp)
+    # A server's tools share one level, so a server is usable as a whole or not at all.
+    mcp = [server for server in mcp if usable_tools(server.tools, permission, settings.mcp)]
 
     child_review: ToolReviewCallback | None = None
     if review is not None:
@@ -135,7 +145,13 @@ def build_child_agent(
     children = SessionStore(data_dir=store.agents_dir(parent_session_id))
     skills = discover_skills(settings.cwd)
     system = "\n\n".join(
-        part for part in (build_system_prompt(settings.cwd, skills), _SUBAGENT_PROMPT, definition.body) if part
+        part
+        for part in (
+            build_system_prompt(settings.cwd, skills, codemode=settings.codemode),
+            _SUBAGENT_PROMPT,
+            definition.body,
+        )
+        if part
     )
     agent = _new_agent(
         store=children,
@@ -145,6 +161,8 @@ def build_child_agent(
         skills=skills,
         system=system,
         tools=tools,
+        mcp=mcp,
+        agent=None,
         review=child_review,
         max_turns=definition.max_turns,
         deps=CliDeps(cwd=Path(settings.cwd), tool_output_dir=children.tool_output_dir(session_id), web=settings.web),
@@ -161,10 +179,27 @@ def _new_agent(
     skills: list[Skill],
     system: str,
     tools: Sequence[ToolSpec],
+    mcp: Sequence[McpServer],
+    agent: ToolSpec | None,
     review: ToolReviewCallback | None,
     max_turns: int | None,
     deps: CliDeps,
 ) -> Agent:
+    """Build an agent with the local ``tools``, the ``mcp`` servers' tools and the ``agent`` tool.
+
+    In code mode the model is given the python tool in their place and calls
+    them from the code it runs, each server as a module; ``agent`` it still
+    calls itself.
+    """
+
+    if settings.codemode:
+        from mycode_cli.codemode import python_tool
+
+        declared = [python_tool(tools, [server.module() for server in mcp], stubs=TOOL_STUBS)]
+    else:
+        declared = [*tools, *(spec for server in mcp for spec in server.tools)]
+    if agent is not None:
+        declared.append(agent)
     metadata = resolved_provider.metadata
     return Agent(
         model=resolved_provider.model,
@@ -183,7 +218,7 @@ def _new_agent(
         max_turns=max_turns,
         system=system,
         include_current_date=True,
-        tools=tools,
+        tools=declared,
         hooks=build_permission_hooks(settings, skills=skills, review=review),
         deps=deps,
     )
@@ -202,6 +237,7 @@ class LocalAgentHost:
     resolved_provider: ResolvedProvider
     session_id: str
     review: ToolReviewCallback | None = None
+    mcp: Sequence[McpServer] = ()
     definitions: list[AgentDefinition] = field(init=False)
     models: dict[str, tuple[str, str]] = field(init=False)
     locks: dict[str, asyncio.Lock] = field(default_factory=dict, init=False)
@@ -249,6 +285,7 @@ class LocalAgentHost:
             # The first usable model of ``subagent.models``.
             default_endpoint=next(iter(self.models.values()), None),
             effort=effort,
+            mcp=self.mcp,
         )
 
     def start_turn(

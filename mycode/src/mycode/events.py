@@ -60,10 +60,15 @@ class ReasoningDoneEvent(_BaseEvent):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ToolStartEvent(_BaseEvent):
-    """A tool call is about to run, before its hooks."""
+    """A tool call is about to run, before its hooks.
+
+    The three tool events carry ``parent_tool_use_id`` when the call was made
+    by another tool call (``ToolContext.acall``) rather than by the model.
+    """
 
     type: ClassVar[Literal["tool_start"]] = "tool_start"
     tool_call: ToolUseBlock
+    parent_tool_use_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -76,6 +81,7 @@ class ToolOutputEvent(_BaseEvent):
     tool_use_id: str
     output: str
     metadata: dict[str, Any] | None = None
+    parent_tool_use_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -88,6 +94,7 @@ class ToolDoneEvent(_BaseEvent):
     is_error: bool
     metadata: dict[str, Any] | None = None
     content: list[TextBlock | ImageBlock] | None = None
+    parent_tool_use_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

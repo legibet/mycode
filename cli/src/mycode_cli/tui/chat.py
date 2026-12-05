@@ -5,11 +5,11 @@ from __future__ import annotations
 import asyncio
 import re
 import shlex
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, override
+from typing import TYPE_CHECKING, Any, override
 from uuid import uuid4
 
 from prompt_toolkit.application import get_app
@@ -66,6 +66,9 @@ from .render import (
     tool_label,
     user_echo,
 )
+
+if TYPE_CHECKING:
+    from mycode_cli.mcp import McpServer
 from .terminal import Terminal
 from .theme import MUTED, SUCCESS, TOOL_MARKER, WARNING
 
@@ -297,8 +300,11 @@ class TerminalChat:
         resolved_provider: ResolvedProvider,
         session_id: str,
         max_turns: int | None = None,
+        mcp: Sequence[McpServer] = (),
     ) -> None:
         self.settings = settings
+        # The connected MCP servers, the same for every agent built here.
+        self.mcp = mcp
         self.store = store
         self.resolved_provider = resolved_provider
         self.session_id = session_id
@@ -338,6 +344,7 @@ class TerminalChat:
             resolved_provider=resolved_provider,
             session_id=session_id,
             review=self._review_tool_call,
+            mcp=self.mcp,
         )
         return build_agent(
             store=self.store,
@@ -348,6 +355,7 @@ class TerminalChat:
             review=self._review_tool_call,
             jobs=jobs,
             agents=agents,
+            mcp=self.mcp,
         )
 
     async def _review_tool_call(self, request: ToolReviewRequest) -> ToolReviewDecision:
@@ -356,6 +364,8 @@ class TerminalChat:
         title.append(f"  {tool_label(request.tool_name)}")
         if request.agent is not None:
             title.append(f"  agent: {request.agent}", style=MUTED)
+        if request.script is not None:
+            title.append(f"  python: {request.script}", style=MUTED)
         lines: list[Text] = [title]
         if request.preview:
             lines.append(Text(f"  {shorten(request.preview, self.terminal.width - 2)}", style=MUTED))

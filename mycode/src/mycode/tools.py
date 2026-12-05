@@ -2,12 +2,11 @@
 
 Tools are :class:`ToolSpec` values, usually produced by wrapping a typed
 Python function with :func:`tool`. A tool runner receives a
-:class:`ToolContext` and can dispatch to other registered tools through the
-generic ``call`` / ``acall``::
+:class:`ToolContext` and can call another tool through ``acall``::
 
     @tool
-    def shout(ctx: ToolContext, name: str) -> str:
-        return ctx.call("greet", {"name": name}).output.upper()
+    async def shout(ctx: ToolContext, name: str) -> str:
+        return (await ctx.acall(greet, {"name": name})).output.upper()
 """
 
 from __future__ import annotations
@@ -17,7 +16,7 @@ import functools
 import inspect
 import json
 import typing
-from collections.abc import Callable, Coroutine, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import dataclass
 from types import FunctionType
 from typing import Any, Protocol, TypedDict, cast, overload
@@ -53,6 +52,9 @@ class ToolExecutionResult:
 
     # Replayed to providers on later turns.
     output: str
+    # The result as JSON-like data, for a caller in code such as a tool that made
+    # this call through ``ToolContext.acall``. The model gets ``output``, never this.
+    value: Any = None
     # Structured replay content, e.g. an image returned by a tool.
     content: list[TextBlock | ImageBlock] | None = None
     # UI-only structured data such as edit patches and line stats.
@@ -63,6 +65,7 @@ class ToolExecutionResult:
 SyncToolRunner = Callable[["ToolContext[Any]", dict[str, Any]], ToolExecutionResult]
 AsyncToolRunner = Callable[["ToolContext[Any]", dict[str, Any]], Coroutine[Any, Any, ToolExecutionResult]]
 ToolRunner = SyncToolRunner | AsyncToolRunner
+NestedToolCall = Callable[["ToolSpec", dict[str, Any]], asyncio.Future[ToolExecutionResult]]
 
 
 def _is_async_callable(runner: ToolRunner) -> bool:
@@ -77,12 +80,14 @@ def _is_async_callable(runner: ToolRunner) -> bool:
 
 @dataclass(frozen=True)
 class ToolSpec:
-    """One tool the agent can call."""
+    """One tool: what the model is told about it and how it runs."""
 
     name: str
     description: str
     input_schema: dict[str, Any]
     runner: ToolRunner
+    # JSON schema of ``ToolExecutionResult.value``, for a tool that sets one.
+    output_schema: dict[str, Any] | None = None
     # Streaming tools push incremental output through ToolContext.emit.
     streams_output: bool = False
     # Consecutive calls of parallel-safe tools run concurrently, so such a tool
@@ -92,6 +97,17 @@ class ToolSpec:
     @property
     def is_async(self) -> bool:
         return _is_async_callable(self.runner)
+
+    @property
+    def definition(self) -> ToolDefinition:
+        return {"name": self.name, "description": self.description, "input_schema": self.input_schema}
+
+    async def execute(self, ctx: ToolContext[Any], args: dict[str, Any]) -> ToolExecutionResult:
+        """Run the tool: an async runner on the event loop, a sync one in a worker thread."""
+
+        if self.is_async:
+            return await cast(AsyncToolRunner, self.runner)(ctx, args)
+        return await asyncio.to_thread(cast(SyncToolRunner, self.runner), ctx, args)
 
 
 # ---------------------------------------------------------------------------
@@ -108,73 +124,36 @@ class ToolContext[DepsT]:
     annotate tools as ``ToolContext[MyDeps]`` to get typed access.
     """
 
-    executor: ToolExecutor
     deps: DepsT
     supports_image_input: bool = False
-    # Only agent-loop calls have a provider tool-call id and live output sink.
+    # Only agent-loop calls have a tool-call id, a live output sink and nested calls.
     tool_call_id: str | None = None
     emit: ToolOutputCallback | None = None
+    nested: NestedToolCall | None = None
 
-    def call(self, name: str, args: dict[str, Any]) -> ToolExecutionResult:
-        """Dispatch another registered tool by name."""
+    def start_call(self, tool: ToolSpec, args: dict[str, Any]) -> asyncio.Future[ToolExecutionResult]:
+        """Start a call to ``tool`` and return it as a task.
 
-        return self.executor.execute(name, args, self)
+        Inside an agent run this is a nested tool call: it passes the agent's
+        hooks, has its own id and events, and ends with this call at the
+        latest. Cancelling the task gives the call up. ``tool`` need not be
+        one of the agent's tools. A context built by hand runs it directly.
+        """
 
-    async def acall(self, name: str, args: dict[str, Any]) -> ToolExecutionResult:
-        """Asynchronously dispatch another registered tool by name."""
+        if self.nested is not None:
+            return self.nested(tool, args)
+        return asyncio.ensure_future(tool.execute(self, args))
 
-        return await self.executor.aexecute(name, args, self)
+    async def acall(self, tool: ToolSpec, args: dict[str, Any]) -> ToolExecutionResult:
+        """Call ``tool`` and wait for its result (see ``start_call``)."""
 
-
-# ---------------------------------------------------------------------------
-# ToolExecutor
-# ---------------------------------------------------------------------------
-
-
-class ToolExecutor:
-    """Tool registry and dispatch for one agent session."""
-
-    def __init__(self, tools: Sequence[ToolSpec]):
-        names = [spec.name for spec in tools]
-        if len(set(names)) != len(names):
-            raise ValueError(f"duplicate tool name in specs: {names}")
-        self._tools: dict[str, ToolSpec] = {spec.name: spec for spec in tools}
-
-    @property
-    def specs(self) -> tuple[ToolSpec, ...]:
-        """Return the registered tool specs in definition order."""
-
-        return tuple(self._tools.values())
-
-    @property
-    def definitions(self) -> list[ToolDefinition]:
-        return [
-            {"name": spec.name, "description": spec.description, "input_schema": spec.input_schema}
-            for spec in self._tools.values()
-        ]
-
-    def get(self, name: str) -> ToolSpec | None:
-        return self._tools.get(name)
-
-    def execute(self, name: str, args: dict[str, Any], ctx: ToolContext[Any]) -> ToolExecutionResult:
-        spec = self._tools.get(name)
-        if spec is None:
-            return ToolExecutionResult(output=f"error: unknown tool: {name}", is_error=True)
-        if spec.is_async:
-            runner = cast(AsyncToolRunner, spec.runner)
-            return asyncio.run(runner(ctx, args))
-        runner = cast(SyncToolRunner, spec.runner)
-        return runner(ctx, args)
-
-    async def aexecute(self, name: str, args: dict[str, Any], ctx: ToolContext[Any]) -> ToolExecutionResult:
-        spec = self._tools.get(name)
-        if spec is None:
-            return ToolExecutionResult(output=f"error: unknown tool: {name}", is_error=True)
-        if spec.is_async:
-            runner = cast(AsyncToolRunner, spec.runner)
-            return await runner(ctx, args)
-        runner = cast(SyncToolRunner, spec.runner)
-        return await asyncio.to_thread(runner, ctx, args)
+        call = self.start_call(tool, args)
+        try:
+            return await asyncio.shield(call)
+        except asyncio.CancelledError:
+            # A cancelled wait gives the call up, and stays cancelled whatever the call still returns.
+            call.cancel()
+            raise
 
 
 # ---------------------------------------------------------------------------

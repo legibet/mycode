@@ -1,4 +1,4 @@
-"""Tests for the tool runtime: executor dispatch and the @tool decorator."""
+"""Tests for the tool runtime: running a ToolSpec and the @tool decorator."""
 
 from __future__ import annotations
 
@@ -14,30 +14,12 @@ from pydantic import BaseModel, Field
 from mycode import (
     ToolContext,
     ToolExecutionResult,
-    ToolExecutor,
     ToolSpec,
     tool,
 )
 
 
-class TestToolExecutor:
-    def test_specs_preserve_definition_order(self) -> None:
-        @tool
-        def first() -> str:
-            """Return first."""
-
-            return "first"
-
-        @tool
-        def second() -> str:
-            """Return second."""
-
-            return "second"
-
-        executor = ToolExecutor([first, second])
-
-        assert [spec.name for spec in executor.specs] == ["first", "second"]
-
+class TestToolSpecExecute:
     @pytest.mark.asyncio
     async def test_async_tool_can_use_loop_bound_resource(self) -> None:
         loop = asyncio.get_running_loop()
@@ -50,30 +32,12 @@ class TestToolExecutor:
 
             return await response
 
-        executor = ToolExecutor([wait_for_response])
-        ctx = ToolContext(executor=executor, deps=None)
-
-        result = await executor.aexecute("wait_for_response", {}, ctx)
+        result = await wait_for_response.execute(ToolContext(deps=None), {})
 
         assert result.output == "ready"
 
-    def test_sync_executor_runs_async_tool(self) -> None:
-        @tool
-        async def greet() -> str:
-            """Return a greeting."""
-
-            await asyncio.sleep(0)
-            return "hello"
-
-        executor = ToolExecutor([greet])
-        ctx = ToolContext(executor=executor, deps=None)
-
-        result = executor.execute("greet", {}, ctx)
-
-        assert result.output == "hello"
-
     @pytest.mark.asyncio
-    async def test_executor_awaits_wrapped_async_callable_runner(self) -> None:
+    async def test_awaits_wrapped_async_callable_runner(self) -> None:
         class AsyncRunner:
             async def __call__(self, _ctx: ToolContext[Any], args: dict[str, Any]) -> ToolExecutionResult:
                 await asyncio.sleep(0)
@@ -85,10 +49,7 @@ class TestToolExecutor:
             input_schema={"type": "object"},
             runner=functools.partial(AsyncRunner()),
         )
-        executor = ToolExecutor([spec])
-        ctx = ToolContext(executor=executor, deps=None)
-
-        result = await executor.aexecute("echo", {"value": "async callable"}, ctx)
+        result = await spec.execute(ToolContext(deps=None), {"value": "async callable"})
 
         assert result.output == "async callable"
 
@@ -105,9 +66,7 @@ class TestToolExecutor:
             release.wait(timeout=1)
             return "released"
 
-        executor = ToolExecutor([wait_for_release])
-        ctx = ToolContext(executor=executor, deps=None)
-        task = asyncio.create_task(executor.aexecute("wait_for_release", {}, ctx))
+        task = asyncio.create_task(wait_for_release.execute(ToolContext(deps=None), {}))
 
         assert await asyncio.to_thread(started.wait, 1)
         assert not task.done()
@@ -153,9 +112,7 @@ class TestToolDecorator:
             captured["value"] = target
             return str(target)
 
-        executor = ToolExecutor([show])
-        ctx = ToolContext(executor=executor, deps=None)
-        result = executor.execute("show", {"target": "/etc/hosts"}, ctx)
+        result = asyncio.run(show.execute(ToolContext(deps=None), {"target": "/etc/hosts"}))
 
         assert show.input_schema["properties"]["target"] == {"type": "string"}
         assert isinstance(captured["value"], Path)
@@ -169,9 +126,7 @@ class TestToolDecorator:
 
             return f"{key}:{limit}"
 
-        executor = ToolExecutor([lookup])
-        ctx = ToolContext(executor=executor, deps=None)
-        result = executor.execute("lookup", {"key": "a", "limit": None}, ctx)
+        result = asyncio.run(lookup.execute(ToolContext(deps=None), {"key": "a", "limit": None}))
 
         assert result.output == "a:10"
         assert result.is_error is False
@@ -186,9 +141,7 @@ class TestToolDecorator:
             calls.append(key)
             return key
 
-        executor = ToolExecutor([lookup])
-        ctx = ToolContext(executor=executor, deps=None)
-        result = executor.execute("lookup", {}, ctx)
+        result = asyncio.run(lookup.execute(ToolContext(deps=None), {}))
 
         assert result.is_error is True
         assert result.output.startswith("error: invalid tool input:")
@@ -247,9 +200,9 @@ class TestToolDecorator:
             captured["edit"] = edits[0]
             return path
 
-        executor = ToolExecutor([replace])
-        ctx = ToolContext(executor=executor, deps=None)
-        result = executor.execute("replace", {"path": "x.txt", "edits": [{"oldText": "a", "newText": "b"}]}, ctx)
+        result = asyncio.run(
+            replace.execute(ToolContext(deps=None), {"path": "x.txt", "edits": [{"oldText": "a", "newText": "b"}]})
+        )
 
         assert result.output == "x.txt"
         assert isinstance(captured["edit"], EditEntry)

@@ -51,8 +51,15 @@ You are mycode, a coding agent working in the user's workspace.
 - Prefer read over cat or sed to examine files.
 - Read a file before editing it.
 - Use edit for targeted changes and write only for new files or complete rewrites.
-- Issue independent tool calls together in one response.
+{calls}
 - Respond in the user's language, and be concise and relevant.\
+"""
+
+_DIRECT_CALLS = "- Issue independent tool calls together in one response."
+# In code mode bash, read, edit and write are functions in the code given to the python tool.
+_CODE_CALLS = """\
+- These tools are functions in the code you give the python tool. Put the steps that belong together in one \
+piece of code, and run independent calls together with asyncio.gather.\
 """
 
 
@@ -61,10 +68,13 @@ You are mycode, a coding agent working in the user's workspace.
 # ---------------------------------------------------------------------
 
 
-def build_system_prompt(cwd: str, skills: list[Skill]) -> str:
-    """Build the full runtime system prompt for the workspace ``cwd`` and its discovered ``skills``."""
+def build_system_prompt(cwd: str, skills: list[Skill], *, codemode: bool = False) -> str:
+    """Build the full runtime system prompt for the workspace ``cwd`` and its discovered ``skills``.
 
-    parts = [_BASE_PROMPT]
+    With ``codemode`` it tells the model that its tools are called from code.
+    """
+
+    parts = [_BASE_PROMPT.format(calls=_CODE_CALLS if codemode else _DIRECT_CALLS)]
 
     instructions_prompt = load_instructions_prompt(cwd)
     if instructions_prompt:

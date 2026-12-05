@@ -229,6 +229,8 @@ function AssistantBubble({
             metadata={block.runtime?.metadata}
             pending={block.runtime?.pending}
             isError={block.runtime?.isError}
+            calls={block.children}
+            omittedCalls={block.omittedChildren}
           />
         </RenderErrorBoundary>
       );

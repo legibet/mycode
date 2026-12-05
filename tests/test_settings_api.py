@@ -245,6 +245,20 @@ class TestSettingsWriteNormalization:
         on_disk = json.loads((home / "config.json").read_text(encoding="utf-8"))
         assert on_disk == {"providers": {"anthropic": {}}}
 
+    def test_mcp_servers_stay_on_disk_and_out_of_the_response(self, client: TestClient, home: Path) -> None:
+        mcp = {"servers": {"github": {"command": "github-mcp", "env": {"TOKEN": "secret"}}}}
+        _write_config(home, {"codemode": True, "mcp": mcp})
+
+        loaded = client.get("/api/settings").json()["config"]
+        assert loaded == {"codemode": True}
+
+        response = client.put("/api/settings", json={"config": {"codemode": False, "mcp": {"servers": {}}}})
+        assert response.status_code == 200
+        assert response.json()["config"] == {"codemode": False}
+
+        on_disk = json.loads((home / "config.json").read_text(encoding="utf-8"))
+        assert on_disk == {"codemode": False, "mcp": mcp}
+
     def test_put_compact_threshold_false_persists_as_false(self, client: TestClient, home: Path) -> None:
         response = client.put("/api/settings", json={"config": {"compact_threshold": False}})
         assert response.status_code == 200

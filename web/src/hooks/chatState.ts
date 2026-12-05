@@ -398,7 +398,18 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
       } else if (event.type === "text") {
         rawMessages = appendAssistantDelta(rawMessages, "text", event.delta);
       } else if (event.type === "tool_start") {
-        rawMessages = appendToolUse(rawMessages, event.tool_call);
+        const parentId = event.parent_tool_use_id;
+        if (parentId) {
+          // A call made by a `python` call's code is a child of that call,
+          // not a block of the history the model sees.
+          const parent = toolRuntimeById[parentId] ?? NEW_TOOL_RUNTIME;
+          toolRuntimeById[parentId] = {
+            ...parent,
+            calls: [...(parent.calls ?? []), event.tool_call],
+          };
+        } else {
+          rawMessages = appendToolUse(rawMessages, event.tool_call);
+        }
         toolRuntimeById[event.tool_call.id] = NEW_TOOL_RUNTIME;
       } else if (event.type === "tool_output") {
         const current = toolRuntimeById[event.tool_use_id] ?? NEW_TOOL_RUNTIME;
@@ -419,6 +430,8 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
           metadata,
           isError,
         };
+        // A nested call's result reaches the history through its parent's.
+        if (event.parent_tool_use_id) return { ...state, toolRuntimeById };
         rawMessages = appendToolResult(rawMessages, toolUseId, finalOutput, metadata, isError);
         // A blocking subagent's spend counts in the session as soon as it
         // returns. The server's totals include it from here on, so the next
@@ -484,10 +497,11 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
           pending: withoutPending(state.pending, new Set(event.message.meta?.input_ids ?? [])),
         };
       } else if (event.type === "permission_request") {
-        const { request_id, tool_use_id, tool_name, preview, agent } = event;
+        const { request_id, tool_use_id, tool_name, preview, agent, script } = event;
         if (state.permissions.some((request) => request.request_id === request_id)) return state;
         const request: PermissionRequest = { request_id, tool_use_id, tool_name, preview };
         if (agent) request.agent = agent;
+        if (script) request.script = script;
         return { ...state, permissions: [...state.permissions, request] };
       } else if (event.type === "permission_resolved") {
         return {

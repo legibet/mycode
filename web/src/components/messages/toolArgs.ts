@@ -18,6 +18,22 @@ export function asNumber(value: unknown): number | null {
   return typeof value === "number" ? value : null;
 }
 
+/** The name a row shows: `server: tool` for an MCP tool, named `mcp__<server>__<tool>`. */
+export function toolLabel(name: string): string {
+  const match = /^mcp__(.+?)__(.+)$/.exec(name);
+  return match ? `${match[1]}: ${match[2]}` : name;
+}
+
+/** A `python` call's `inputs`: strings bound to variables in its code. */
+export function getScriptInputs(args: ToolArgs): { name: string; value: string }[] {
+  const inputs = args?.["inputs"];
+  if (!Array.isArray(inputs)) return [];
+  return inputs.map((input: Record<string, unknown> | null | undefined) => ({
+    name: asString(input?.["name"]),
+    value: asString(input?.["value"]),
+  }));
+}
+
 /** The row's one-line summary of what the call acts on. */
 export function getPreview(name: string, args: ToolArgs): string {
   if (!args) return "";

@@ -4,11 +4,12 @@ import type { GlobalConfig } from "@/api";
 import { buildDraft, buildPayload } from "@/components/settings/settingsDraft";
 
 describe("settings draft", () => {
-  it("round-trips a loaded config, keeping saved keys, model overrides and subagent models", () => {
+  it("round-trips a loaded config, keeping saved keys, model overrides, subagent models and code mode", () => {
     const loaded: GlobalConfig = {
       compact_threshold: false,
       permission: "standard",
       web: { fetch: "tavily", search: "off", tavily: { api_key: null, api_key_saved: true } },
+      codemode: true,
       providers: {
         anthropic: { models: ["claude-sonnet-5"], api_key: null, api_key_saved: true },
         local: {
@@ -26,6 +27,7 @@ describe("settings draft", () => {
       compact_threshold: false,
       permission: { level: "standard", mode: "ask" },
       web: { fetch: "tavily", search: "off", tavily: { api_key: null } },
+      codemode: true,
       providers: {
         anthropic: { type: "anthropic", models: ["claude-sonnet-5"], api_key: null },
         local: {
@@ -36,6 +38,13 @@ describe("settings draft", () => {
       },
       subagent: { models: ["local/a"] },
     });
+  });
+
+  it("sends no codemode key while code mode is off", () => {
+    const draft = buildDraft({ codemode: true });
+    draft.codemode = false;
+    expect(buildPayload(draft)).not.toHaveProperty("codemode");
+    expect(buildPayload(buildDraft({}))).not.toHaveProperty("codemode");
   });
 
   it("sends edited keys and re-sends the input when a provider is renamed", () => {

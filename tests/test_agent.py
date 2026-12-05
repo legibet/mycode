@@ -109,18 +109,11 @@ def note() -> str:
     return "hello from sdk"
 
 
-@tool
-def read_back(context: ToolContext[None]) -> str:
-    """Fetch the note through another registered tool."""
-
-    return context.call("note", {}).output
-
-
 @tool(streams_output=True)
 async def read_back_async(context: ToolContext[None]) -> str:
-    """Fetch the note through another registered tool, streaming the output."""
+    """Fetch the note through another tool, streaming the output."""
 
-    output = (await context.acall("note", {})).output
+    output = (await context.acall(note, {})).output
     if context.emit:
         context.emit(output)
     return output
@@ -320,10 +313,8 @@ def test_agent_forwards_runtime_configuration_to_provider(tmp_path: Path) -> Non
     assert request.session_id == "configured-session"
     assert request.system == "Use this exact system prompt."
     assert request.reasoning_effort == "vendor-specific"
-    assert {tool_definition["name"] for tool_definition in request.tools} == {
-        "note",
-        "ping",
-    }
+    # Definitions keep the order the tools were given in.
+    assert [tool_definition["name"] for tool_definition in request.tools] == ["ping", "note"]
 
 
 @pytest.mark.asyncio
@@ -534,26 +525,7 @@ class TestAgentSessions:
 
 
 @pytest.mark.asyncio
-async def test_custom_tools_can_call_other_registered_tools(tmp_path: Path) -> None:
-    adapter = _FakeProviderAdapter(
-        [
-            _tool_turn("call_1", name="read_back", tool_input={}),
-            _text_turn(),
-        ]
-    )
-
-    with patch("mycode.agent.get_provider_adapter", return_value=adapter):
-        events = _chat_events(
-            [event async for event in _new_agent(tmp_path, tools=[note, read_back]).achat("Fetch the note")]
-        )
-
-    assert [event.type for event in events] == ["tool_start", "tool_done"]
-    assert isinstance(events[1], ToolDoneEvent)
-    assert events[1].output == "hello from sdk"
-
-
-@pytest.mark.asyncio
-async def test_async_custom_tools_can_call_and_stream_other_tools(tmp_path: Path) -> None:
+async def test_custom_tools_can_call_and_stream_other_tools(tmp_path: Path) -> None:
     adapter = _FakeProviderAdapter(
         [
             _tool_turn("call_1", name="read_back_async", tool_input={}),
@@ -561,16 +533,273 @@ async def test_async_custom_tools_can_call_and_stream_other_tools(tmp_path: Path
         ]
     )
 
+    agent = _new_agent(tmp_path, tools=[note, read_back_async])
     with patch("mycode.agent.get_provider_adapter", return_value=adapter):
-        events = _chat_events(
-            [event async for event in _new_agent(tmp_path, tools=[note, read_back_async]).achat("Fetch the note")]
-        )
+        events = _chat_events([event async for event in agent.achat("Fetch the note")])
 
-    assert [event.type for event in events] == ["tool_start", "tool_output", "tool_done"]
-    assert isinstance(events[1], ToolOutputEvent)
-    assert events[1].output == "hello from sdk"
-    assert isinstance(events[2], ToolDoneEvent)
-    assert events[2].output == "hello from sdk"
+    # The nested call has its own events, which name the call that made it.
+    assert [(event.type, getattr(event, "parent_tool_use_id", None)) for event in events] == [
+        ("tool_start", None),
+        ("tool_start", "call_1"),
+        ("tool_done", "call_1"),
+        ("tool_output", None),
+        ("tool_done", None),
+    ]
+    nested_start, nested_done, output, done = events[1:]
+    assert isinstance(nested_start, ToolStartEvent)
+    assert nested_start.tool_call["id"] == "call_1/1"
+    assert nested_start.tool_call["name"] == "note"
+    assert isinstance(nested_done, ToolDoneEvent)
+    assert (nested_done.tool_use_id, nested_done.output) == ("call_1/1", "hello from sdk")
+    assert isinstance(output, ToolOutputEvent)
+    assert output.output == "hello from sdk"
+    assert isinstance(done, ToolDoneEvent)
+    assert done.output == "hello from sdk"
+    # Only the model's own call is part of the conversation.
+    results = [block for message in agent.messages for block in message["content"] if block["type"] == "tool_result"]
+    assert [block["tool_use_id"] for block in results] == ["call_1"]
+
+
+# ---------------------------------------------------------------------------
+# Nested calls in the agent loop
+# ---------------------------------------------------------------------------
+
+
+async def _chat(agent: Agent, *calls: tuple[str, dict[str, object]]) -> list[Event]:
+    """Answer with one tool call per turn, ids ``call_1`` on, then with text; return the events but usage."""
+
+    turns = [
+        _tool_turn(f"call_{index}", name=name, tool_input=tool_input)
+        for index, (name, tool_input) in enumerate(calls, 1)
+    ]
+    with patch("mycode.agent.get_provider_adapter", return_value=_FakeProviderAdapter([*turns, _text_turn()])):
+        return _chat_events(await _collect_events(agent.achat("go")))
+
+
+def _done(events: list[Event], tool_use_id: str = "call_1") -> ToolDoneEvent:
+    return next(event for event in events if isinstance(event, ToolDoneEvent) and event.tool_use_id == tool_use_id)
+
+
+async def test_nested_calls_pass_hooks_with_their_parent(tmp_path: Path) -> None:
+    seen: list[tuple[str, str, str | None]] = []
+    hooks = Hooks()
+
+    @tool
+    def load(name: str) -> str:
+        """Load a note."""
+        return f"note {name}"
+
+    @tool
+    async def twice(ctx: ToolContext[None], name: str) -> str:
+        """Load a note twice through nested calls."""
+        first = await ctx.acall(load, {"name": name})
+        second = await ctx.acall(load, {"name": name})
+        return f"{first.output} / {second.output}"
+
+    @hooks.before_tool
+    def deny_second(ctx: ToolHookContext[None]) -> ToolExecutionResult | None:
+        seen.append((ctx.tool_call_id, ctx.tool_name, ctx.parent.tool_name if ctx.parent else None))
+        if ctx.tool_call_id == "call_1/2":
+            return ToolExecutionResult(output="error: not this one", is_error=True)
+        return None
+
+    # load is not one of the agent's tools: a nested call runs the tool it is given.
+    events = await _chat(_new_agent(tmp_path, tools=[twice], hooks=hooks), ("twice", {"name": "a"}))
+
+    assert seen == [("call_1", "twice", None), ("call_1/1", "load", "twice"), ("call_1/2", "load", "twice")]
+    assert _done(events).output == "note a / error: not this one"
+    assert _done(events, "call_1/2").is_error
+
+
+async def test_nested_calls_overlap_only_when_parallel_safe(tmp_path: Path) -> None:
+    running = 0
+    peaks: dict[str, int] = {}
+
+    async def track(name: str) -> str:
+        nonlocal running
+        running += 1
+        peaks[name] = max(peaks.get(name, 0), running)
+        await asyncio.sleep(0.02)
+        running -= 1
+        return name
+
+    @tool(parallel_safe=True)
+    async def shared() -> str:
+        """Overlaps with other shared calls."""
+        return await track("shared")
+
+    @tool
+    async def alone() -> str:
+        """Runs by itself."""
+        return await track("alone")
+
+    @tool
+    async def fan_out(ctx: ToolContext[None], name: str) -> str:
+        """Make three nested calls at once."""
+        target = {"shared": shared, "alone": alone}[name]
+        await asyncio.gather(*(ctx.acall(target, {}) for _ in range(3)))
+        return "ok"
+
+    agent = _new_agent(tmp_path, tools=[shared, alone, fan_out])
+    await _chat(agent, ("fan_out", {"name": "shared"}), ("fan_out", {"name": "alone"}))
+
+    assert peaks == {"shared": 3, "alone": 1}
+
+
+async def test_cancel_ends_nested_calls_with_their_own_events(tmp_path: Path) -> None:
+    started = asyncio.Event()
+
+    @tool
+    async def wait_forever() -> str:
+        """Never returns."""
+        started.set()
+        await asyncio.Event().wait()
+        return "unreachable"
+
+    @tool
+    async def outer(ctx: ToolContext[None]) -> str:
+        """Wait for a nested call."""
+        return (await ctx.acall(wait_forever, {})).output
+
+    agent = _new_agent(tmp_path, tools=[wait_forever, outer])
+
+    async def stop() -> None:
+        await started.wait()
+        agent.cancel()
+
+    stopper = asyncio.create_task(stop())
+    events = await _chat(agent, ("outer", {}))
+    await stopper
+
+    assert [event.type for event in events] == ["tool_start", "tool_start", "tool_done", "tool_done", "cancelled"]
+    assert _done(events, "call_1/1") == ToolDoneEvent(
+        tool_use_id="call_1/1", output="error: cancelled", is_error=True, parent_tool_use_id="call_1"
+    )
+
+
+async def test_closing_the_stream_releases_a_nested_call_waiting_for_the_consumer(tmp_path: Path) -> None:
+    @tool
+    async def outer(ctx: ToolContext[None]) -> str:
+        """Make a nested call."""
+        return (await ctx.acall(note, {})).output
+
+    agent = _new_agent(tmp_path, tools=[note, outer])
+    adapter = _FakeProviderAdapter([_tool_turn("call_1", name="outer", tool_input={})])
+    with patch("mycode.agent.get_provider_adapter", return_value=adapter):
+        stream = agent.achat("go")
+        async for event in stream:
+            # Leave while the nested call waits for this event to be taken.
+            if isinstance(event, ToolStartEvent) and event.parent_tool_use_id == "call_1":
+                break
+        async with asyncio.timeout(5):
+            await stream.aclose()
+
+
+async def test_a_nested_call_left_running_ends_with_its_caller(tmp_path: Path) -> None:
+    started = asyncio.Event()
+    finished = False
+
+    @tool
+    async def slow() -> str:
+        """Take a long time."""
+        nonlocal finished
+        started.set()
+        await asyncio.sleep(30)
+        finished = True
+        return "late"
+
+    @tool
+    async def outer(ctx: ToolContext[None]) -> str:
+        """Start a nested call and return without waiting for it."""
+        ctx.start_call(slow, {})
+        await started.wait()
+        return "left"
+
+    async with asyncio.timeout(5):
+        events = await _chat(_new_agent(tmp_path, tools=[slow, outer]), ("outer", {}))
+
+    assert not finished
+    assert [(event.type, getattr(event, "tool_use_id", None)) for event in events[:4]] == [
+        ("tool_start", None),
+        ("tool_start", None),
+        ("tool_done", "call_1/1"),
+        ("tool_done", "call_1"),
+    ]
+    assert _done(events, "call_1/1").output == "error: cancelled"
+    assert _done(events).output == "left"
+
+
+async def test_giving_up_a_call_cancels_its_tool_whatever_its_own_calls_return(tmp_path: Path) -> None:
+    waiting = asyncio.Event()
+    resumed = False
+
+    @tool
+    async def leaf() -> str:
+        """Return a result when cancelled."""
+        waiting.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            return "cleaned up"
+        return "unreachable"
+
+    @tool
+    async def middle(ctx: ToolContext[None]) -> str:
+        """Wait for a nested call, then for something that never comes."""
+        nonlocal resumed
+        await ctx.acall(leaf, {})
+        resumed = True
+        await asyncio.Event().wait()
+        return "unreachable"
+
+    @tool
+    async def outer(ctx: ToolContext[None]) -> str:
+        """Start a nested call and return without waiting for it."""
+        ctx.start_call(middle, {})
+        await waiting.wait()
+        return "left"
+
+    async with asyncio.timeout(5):
+        events = await _chat(_new_agent(tmp_path, tools=[leaf, middle, outer]), ("outer", {}))
+
+    assert not resumed
+    assert _done(events, "call_1/1/1").output == "error: cancelled"
+    assert _done(events, "call_1/1").output == "error: cancelled"
+    assert _done(events).output == "left"
+
+
+async def test_a_nested_call_refused_while_stopping_the_run_keeps_its_refusal(tmp_path: Path) -> None:
+    hooks = Hooks()
+
+    @tool
+    def save(name: str, text: str) -> str:
+        """Save a note."""
+        return f"saved {name}"
+
+    @tool
+    async def outer(ctx: ToolContext[None]) -> str:
+        """Make a nested call, then wait for something that never comes."""
+        await ctx.acall(save, {"name": "a", "text": "t"})
+        await asyncio.Event().wait()
+        return "unreachable"
+
+    agent = _new_agent(tmp_path, tools=[save, outer], hooks=hooks)
+
+    @hooks.before_tool
+    async def review(ctx: ToolHookContext[None]) -> ToolExecutionResult | None:
+        if ctx.tool_name != "save":
+            return None
+        agent.cancel()
+        await asyncio.sleep(0.01)
+        return ToolExecutionResult(output="error: permission denied by user", is_error=True)
+
+    # The stop reaches the waiting tool although its nested call still returns a result.
+    async with asyncio.timeout(5):
+        events = await _chat(agent, ("outer", {}))
+
+    assert events[-1].type == "cancelled"
+    assert _done(events, "call_1/1").output == "error: permission denied by user"
+    assert _done(events).output == "error: cancelled"
 
 
 class TestAgentReasoningPersistence:
@@ -708,7 +937,7 @@ class TestAgentTurnLimits:
 
 class TestCustomTools:
     @pytest.mark.asyncio
-    async def test_agent_executes_custom_tool_executor_tools(self):
+    async def test_agent_executes_custom_tools(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             session_dir = Path(tmpdir)
             agent = Agent(

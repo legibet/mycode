@@ -38,6 +38,23 @@ file and adapts it for the UI.
   "subagent": {
     "models": ["deepseek/deepseek-v4-flash", "claude-sonnet-5-5"]
   },
+  "codemode": false,
+  "mcp": {
+    "servers": {
+      "github": {
+        "command": "npx",
+        "args": ["-y", "@modelcontextprotocol/server-github"],
+        "env": {"GITHUB_TOKEN": "${GITHUB_TOKEN}"},
+        "permission": "standard"
+      },
+      "linear": {
+        "url": "https://mcp.linear.app/mcp",
+        "headers": {"Authorization": "${LINEAR_AUTHORIZATION}"},
+        "description": "Linear issues",
+        "timeout": 120
+      }
+    }
+  },
   "providers": {
     "<name>": {
       "type": "<adapter-id>",
@@ -68,6 +85,14 @@ file and adapts it for the UI.
 - `web.search` — `off`, `tavily`, or `exa`; default `off`. `websearch` is registered only when a provider is selected. Use explicit `off` in a project config to override a provider inherited from the global config.
 - `web.tavily.api_key` / `web.exa.api_key` — literal value or `${ENV_NAME}` reference, shared by fetch and search for that provider
 - `subagent.models` — model references (`docs/cli.md`, Model selection) the model may choose from for a new subagent; the first usable one is the subagents' default model (`docs/subagents.md`). Default `[]`: subagents run on the session's model and the model has no choice. A later layer replaces the list. The web settings panel keeps it but does not edit it
+- `codemode` — `true` gives the model a `python` tool and makes every other tool except `agent` a function it calls from its code; MCP servers appear there as Python modules. Default `false`
+- `mcp.servers.<name>` — an MCP server (see MCP Servers). The name starts with a letter or digit, has only letters, digits, `_` and `-`, and no `__`; two names that differ only in `-` versus `_` are rejected because they make the same Python module. A later layer replaces a server of the same name as a whole
+- `mcp.servers.<name>.command` / `.args` / `.env` — a local server spoken to over stdio: the command, its argument list, and environment variables added to the child's minimal environment (`HOME`, `LOGNAME`, `PATH`, `SHELL`, `TERM`, `USER`)
+- `mcp.servers.<name>.url` / `.headers` — a Streamable HTTP server: its `http://` or `https://` endpoint and the HTTP headers sent with every request. Exactly one of `command` and `url` is set
+- `env` and `headers` values — literal value or `${ENV_NAME}` reference to the whole value, read when the server connects; an unset reference makes the connection fail
+- `mcp.servers.<name>.permission` — the permission level a call of any of the server's tools needs: `readonly` · `safe` · `standard` · `yolo`; default `yolo`
+- `mcp.servers.<name>.description` — one line telling the model what the server is for; default: the description, title or name the server reports
+- `mcp.servers.<name>.timeout` — seconds one tool call may take; positive integer; default `300`
 - `providers.<name>` — a provider name must not contain `/`, which separates provider and model in a `provider/model` reference (`docs/cli.md`, Model selection)
 - `providers.<name>.type` — internal adapter id (see `docs/providers.md`). Required for custom aliases. Built-in providers can omit `type` when the key matches their adapter id.
 - `providers.<name>.models` — model map. Keys are model ids shown in UI. Values can override the bundled model metadata for that exact model.
@@ -151,6 +176,18 @@ Available values come from the selected model's metadata or its `reasoning_effor
 - `yolo` — allow all tool calls
 
 With `mode: "ask"` the TUI and web prompt for approval outside the level; `"deny"` rejects without prompting. The classification rules — the level of each shell command, the webfetch trust boundary — are specified in `docs/tools.md`.
+
+## MCP Servers
+
+Source: `cli/src/mycode_cli/mcp.py`
+
+Servers are connected on first use, and every session of the process with the same config shares the connection. A stdio server starts in the session's `cwd`, and its stderr is appended to `~/.mycode/logs/mcp-<name>.log` (or under `$MYCODE_HOME`).
+
+A server that fails to connect, or does not answer within 30 seconds, is logged and left out. It is tried again after 60 seconds, or at once when its config changes. When a connected server exits, calls to its tools fail until it is connected again.
+
+The web server connects when it builds a session's agent, so each chat request gets the servers connected at that time. The terminal UI and `mycode run` connect once at startup: a server that fails or exits stays out until the next start.
+
+Each MCP tool is named `mcp__<server>__<tool>`, with characters other than letters, digits, `_` and `-` replaced by `_`. A tool whose name is longer than 64 characters, or already taken, is skipped with a warning. Calls and results are described in `docs/tools.md`, MCP tools.
 
 ## Project Boundary
 

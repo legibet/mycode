@@ -8,16 +8,16 @@ from pathlib import Path
 
 from mycode import build_message, text_block
 from mycode.messages import TextBlock
-from mycode.tools import ToolContext, ToolExecutor
+from mycode.tools import ToolContext
 from mycode_cli.background import BackgroundJob, BackgroundJobs
 from mycode_cli.config import WebConfig
-from mycode_cli.tools import DEFAULT_TOOLS
+from mycode_cli.tools import bash_tool
 from mycode_cli.workspace import CliDeps
 
 
 def _ctx(tmp_path: Path, jobs: BackgroundJobs | None, tool_call_id: str = "toolu_1") -> ToolContext[CliDeps]:
     deps = CliDeps(cwd=tmp_path, tool_output_dir=tmp_path / "tool-output", web=WebConfig(), jobs=jobs)
-    return ToolContext(executor=ToolExecutor(DEFAULT_TOOLS), deps=deps, tool_call_id=tool_call_id)
+    return ToolContext(deps=deps, tool_call_id=tool_call_id)
 
 
 async def _wait_for_file(path: Path, content: bytes | None = None) -> None:
@@ -38,7 +38,7 @@ def _job_block(job_id: str, tool_use_id: str = "toolu_1") -> TextBlock:
 
 class TestTool:
     async def test_refused_without_registry(self, tmp_path: Path) -> None:
-        result = await _ctx(tmp_path, None).acall("bash", {"command": "echo hi", "background": True})
+        result = await _ctx(tmp_path, None).acall(bash_tool, {"command": "echo hi", "background": True})
 
         assert result.is_error is True
         assert result.output == "error: background commands are not available in this mode"
@@ -47,7 +47,9 @@ class TestTool:
         jobs = BackgroundJobs()
         ctx = _ctx(tmp_path, jobs)
 
-        result = await ctx.acall("bash", {"command": "echo first; sleep 0.2; echo second; exit 3", "background": True})
+        result = await ctx.acall(
+            bash_tool, {"command": "echo first; sleep 0.2; echo second; exit 3", "background": True}
+        )
 
         assert result.is_error is False
         assert result.output.startswith("Started in background (pid ")
@@ -89,7 +91,7 @@ class TestTool:
         jobs = BackgroundJobs()
         marker = tmp_path / "child.pid"
         ctx = _ctx(tmp_path, jobs)
-        await ctx.acall("bash", {"command": f"sleep 30 & echo $! > {marker}; wait", "background": True})
+        await ctx.acall(bash_tool, {"command": f"sleep 30 & echo $! > {marker}; wait", "background": True})
         await _wait_for_file(marker)
         child_pid = int(marker.read_text())
 
@@ -107,7 +109,7 @@ class TestTool:
 
     async def test_kill_ends_the_command_and_still_delivers_its_result(self, tmp_path: Path) -> None:
         jobs = BackgroundJobs()
-        result = await _ctx(tmp_path, jobs).acall("bash", {"command": "sleep 30", "background": True})
+        result = await _ctx(tmp_path, jobs).acall(bash_tool, {"command": "sleep 30", "background": True})
         assert result.metadata is not None
         job_id = result.metadata["job_id"]
 

@@ -761,6 +761,31 @@ def _kill_proc_tree(proc: asyncio.subprocess.Process) -> None:
             proc.kill()
 
 
+# bash as a function in code mode: what a call returns depends on ``background``, which a
+# JSON schema cannot say. The tool sets ``ToolExecutionResult.value`` to match.
+_BASH_STUB = f"""\
+class BashResult(TypedDict):
+    # Combined stdout and stderr; only the end of it when truncated.
+    output: str
+    # A non-zero exit code does not raise.
+    exit_code: int
+    truncated: bool
+    # The file holding the complete output when it was truncated.
+    log_path: str | None
+
+class BashJob(TypedDict):
+    job_id: str
+    pid: int
+    # The file the command's output is written to.
+    log_path: str
+
+@overload
+async def bash(command: str, *, timeout: int = {BASH_TIMEOUT_SECONDS}, background: Literal[False] = False) -> BashResult: ...
+@overload
+async def bash(command: str, *, timeout: int = {BASH_TIMEOUT_SECONDS}, background: Literal[True]) -> BashJob: ...
+"""
+
+
 @tool(
     name="bash",
     description=(
@@ -849,6 +874,7 @@ async def bash_tool(
     )
     return ToolExecutionResult(
         output=f"Started in background (pid {proc.pid}): {label}\nLog: {log_path}",
+        value={"job_id": job_id, "pid": proc.pid, "log_path": str(log_path)},
         metadata={"background": True, "pid": proc.pid, "log": str(log_path), "job_id": job_id},
     )
 
@@ -896,11 +922,21 @@ async def _run_foreground(
                 is_error=True,
             )
 
-        result = _format_bash_output(output.snapshot())
-        exit_code = proc.returncode
+        snapshot = output.snapshot()
+        result = _format_bash_output(snapshot)
+        exit_code = proc.returncode or 0
         if exit_code:
             result += f"\n\n[exit code: {exit_code}]"
-        return ToolExecutionResult(output=result, is_error=bool(exit_code))
+        return ToolExecutionResult(
+            output=result,
+            value={
+                "output": snapshot.content,
+                "exit_code": exit_code,
+                "truncated": snapshot.truncation.truncated_by is not None,
+                "log_path": str(snapshot.full_output_path) if snapshot.full_output_path is not None else None,
+            },
+            is_error=bool(exit_code),
+        )
 
     except asyncio.CancelledError:
         # The cancellation ends here: uncancel so terminate_and_drain's
@@ -982,3 +1018,5 @@ async def _finish_background(
 
 
 DEFAULT_TOOLS: tuple[ToolSpec, ...] = (read_tool, write_tool, edit_tool, bash_tool)
+# Tool name -> its Python signature in code mode, where the one generated from the schemas is not enough.
+TOOL_STUBS: dict[str, str] = {bash_tool.name: _BASH_STUB}

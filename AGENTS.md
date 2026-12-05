@@ -17,7 +17,7 @@ mycode/src/mycode/        # SDK package
   events.py               # streaming events yielded by achat (dataclasses)
   messages.py             # internal block-based message format
   compact.py              # context compaction rules (pure functions)
-  tools.py                # ToolSpec, ToolExecutor, ToolContext, @tool
+  tools.py                # ToolSpec, ToolContext, @tool
   hooks.py                # before_tool / after_tool hook protocol
   session.py              # append-only JSONL timeline and rewind replay
   models.py               # bundled model metadata lookup
@@ -37,6 +37,8 @@ cli/src/mycode_cli/       # CLI + FastAPI web server
   workspace.py            # CLI workspace/tool dependency context
   tools.py                # local tools (read, write, edit, bash)
   web_tools.py            # configurable webfetch / websearch tools
+  mcp.py                  # MCP servers: connections, their tools as ToolSpec / ToolModule
+  codemode.py             # python tool: runs model-written code that calls tools as functions
   attachments.py          # files attached to a user message: what the model gets for each
   agent_tool.py           # agent tool: subagent turns, blocking or background, resume
   agents.py               # subagent definitions: built-in general + agents/*.md discovery
@@ -67,7 +69,7 @@ Per user turn (`mycode/src/mycode/agent.py`):
 1. Append user message to session.
 2. Call provider adapter → stream events to CLI/server.
 3. Persist assistant message to JSONL.
-4. Execute tool calls locally.
+4. Execute tool calls locally. A tool's own calls to other tools (`ToolContext.acall`) run as nested calls: same hooks, own events carrying `parent_tool_use_id`, results kept out of the history.
 5. Append `user` tool-result message.
 6. Repeat until no tool calls; `max_turns` defaults to unlimited.
 7. Before every provider request (step 2), compact first when the last reported `total_tokens` plus an estimate of later messages ≥ `context_window × compact_threshold` (default `0.8`).
@@ -90,7 +92,7 @@ Read the relevant doc before related changes.
 | `mycode/src/mycode/session.py`, `cli/src/mycode_cli/sessions.py`, anything touching JSONL / compact / rewind | `docs/sessions.md`                            |
 | `mycode/src/mycode/providers/*`                                                                              | `docs/providers.md`                           |
 | `cli/src/mycode_cli/main.py` (commands, options, `run` output)                                               | `docs/cli.md`                                 |
-| `cli/src/mycode_cli/tools.py`, `web_tools.py`, `attachments.py`, `permissions.py`                            | `docs/tools.md`                               |
+| `cli/src/mycode_cli/tools.py`, `web_tools.py`, `mcp.py`, `codemode.py`, `attachments.py`, `permissions.py`   | `docs/tools.md`                               |
 | `cli/src/mycode_cli/agent_tool.py`, `agents.py`, subagent building in `runtime.py`                           | `docs/subagents.md`                           |
 | `cli/src/mycode_cli/server/**` or any SSE event / route                                                      | `docs/api.md`                                 |
 | `cli/src/mycode_cli/config.py`, `state.py`                                                                   | `docs/config.md`                              |

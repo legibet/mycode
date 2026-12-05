@@ -1,8 +1,44 @@
 # Built-in Tools
 
-Sources: `cli/src/mycode_cli/tools.py`, `cli/src/mycode_cli/web_tools.py`, `cli/src/mycode_cli/attachments.py`, `cli/src/mycode_cli/permissions.py`
+Sources: `cli/src/mycode_cli/tools.py`, `cli/src/mycode_cli/web_tools.py`, `cli/src/mycode_cli/mcp.py`, `cli/src/mycode_cli/codemode.py`, `cli/src/mycode_cli/attachments.py`, `cli/src/mycode_cli/permissions.py`
 
-The CLI always registers `read`, `write`, `edit`, `bash`, and `webfetch`. It registers `websearch` when `web.search` selects a provider, and `agent` everywhere except inside a subagent (`docs/subagents.md`). They are ordinary `ToolSpec` values on the SDK tool runtime; streaming, cancellation, and hook behavior follow the contract in `docs/sdk.md`. `read`, `webfetch`, `websearch`, and `agent` are parallel-safe, so consecutive calls to them run concurrently; `write`, `edit`, and `bash` run one at a time. The output text formats below are a cross-component contract: the TUI and web UI render them directly.
+The CLI always registers `read`, `write`, `edit`, `bash`, and `webfetch`. It registers `websearch` when `web.search` selects a provider, the tools of the configured MCP servers (MCP tools), and `agent` everywhere except inside a subagent (`docs/subagents.md`). They are ordinary `ToolSpec` values on the SDK tool runtime; streaming, cancellation, and hook behavior follow the contract in `docs/sdk.md`. `read`, `webfetch`, `websearch`, and `agent` are parallel-safe, so consecutive calls to them run concurrently; `write`, `edit`, and `bash` run one at a time. The output text formats below are a cross-component contract: the TUI and web UI render them directly.
+
+## Code mode
+
+With `codemode: true` (`docs/config.md`) the model is given `python` and `agent`. Every other tool is a function it calls from the code it passes to `python`. Subagents follow the same setting.
+
+- `read`, `write`, `edit`, `bash`, `webfetch` and `websearch` are global functions, with their signatures in the `python` tool description.
+- Each MCP server is a module `mcp_<server>`, listed there by name and description. The code gets a function's signature from `search_tools(query, module=None)` and imports it. An empty query lists the modules, or the functions of `module`.
+- Each call the code makes is a nested call (`docs/sdk.md`, Nested calls): the permission policy checks it with its real arguments, and the TUI and web UI show it as a row under the `python` call.
+
+`python` takes `description`, which UIs show as the call's title, `code`, and `inputs`: `{name, value}` strings bound as variables, so long text needs no escaping in the code.
+
+`python_tool(tools, modules, stubs=...)` in `codemode.py` builds the tool. `runtime._new_agent` gives it the local tools and one `ToolModule` per MCP server. Tool names must be distinct, because hooks, permissions and UIs identify a tool by name.
+
+**Signatures.** A signature is generated from the tool's `input_schema`: required parameters first, objects as `TypedDict` classes, `enum` as `Literal`, additional properties as `**kwargs`. The return type is `str`, or the type of the tool's `output_schema`. A stub replaces the generated signature with Python source, for what a schema cannot say: `TOOL_STUBS` in `tools.py` gives `bash` a pair of `@overload` signatures, because its return type depends on `background`. A stub must define only `async def <name>`, with the parameters of the input schema.
+
+**What code receives.** A call returns the result's `value` when it has one, otherwise its `output`. A failed result without a value raises `RuntimeError(output)`.
+
+**A run.**
+
+- The code is type-checked against the signatures first. When the check fails, nothing is executed and the diagnostics are the result.
+- Each run starts a new interpreter: Monty (`pydantic-monty`), a sandboxed Python with no file, network or process access.
+- Limits: 30 seconds of the code's own running time, not counting the time spent waiting for calls, 256 MiB of memory, and 50,000 characters of printed text, kept as the first and last half.
+- The calls end with the code. A call the code never awaited, or one still running when the code fails, is cancelled.
+
+**The result.** `output` is the printed text followed by the value of the last expression. Printed text also streams as `tool_output`. When the code fails, `output` adds the traceback and the calls made so far, which are not undone:
+
+```text
+Calls made before the failure (not undone):
+  1-2. read (2 calls)
+  3. write(path="notes.md", content="…")
+  4. read(path="missing.md") -> failed: error: file not found: missing.md
+```
+
+A user stop returns the same report with `error: cancelled`. Images in the results of nested calls, at most 8, are added to the result's `content`.
+
+`metadata`, for UIs, is `{"printed": n, "error": text, "calls": [{"name", "input", "output", "is_error", "metadata"}], "omitted": n}`. The first `printed` characters of `output` are what the code printed and returned. `error` is one line naming a failed run, and `null` for a successful one. `calls` are the nested calls in order, bounded in number and size, and `omitted` counts the calls left out.
 
 ## read
 
@@ -38,6 +74,7 @@ Runs `bash -c <command>` in the CLI workspace (`CliDeps.cwd`), using the first `
 - **Cancellation**: bash handles task cancellation itself — it kills the process group, drains remaining output, and returns the captured tail plus `error: cancelled` with `is_error=true`.
 - **Exit code**: non-zero exit appends `[exit code: N]` and sets `is_error=true`. Empty output renders as `(empty)`.
 - **Missing bash**: if no `bash` is on `PATH`, the result is `error: bash not found on PATH` with `is_error=true`.
+- **In code** (Code mode): a finished command returns `{"output", "exit_code", "truncated", "log_path"}`, and a non-zero exit code does not raise. `bash(..., background=True)` returns `{"job_id", "pid", "log_path"}`. A timeout, a cancellation and a command that cannot start raise `RuntimeError`.
 
 ### Background commands
 
@@ -82,6 +119,15 @@ Searches with the configured Tavily or Exa provider and returns matching pages w
 - The internal whole-call timeout is fixed at 30 seconds. The tool has no timeout parameter.
 - Result metadata is `{"results": N}`, used by the WebUI collapsed suffix.
 
+## MCP tools
+
+Each tool of a connected MCP server (`docs/config.md`, MCP Servers) is a tool named `mcp__<server>__<tool>`, with the server's description and input schema.
+
+- **Result**: the tool's text content, or its structured content as JSON when it has no text. Text over 2000 lines or 50 KB is cut and saved in full under the session's tool output directory. Images are returned when the model takes image input. A result with `isError`, a call that exceeds the server's `timeout`, and a lost connection are `is_error=true`.
+- **In code** (Code mode): a tool that declares an output schema returns its structured content, typed by that schema; any other tool returns the text. An error result raises `RuntimeError`.
+- **Parallel calls**: a tool the server marks read-only is parallel-safe.
+- **Permission**: the server's `permission` level (Permissions).
+
 ## Attachments
 
 A file attached to a user message becomes one block, chosen by the file's content. This covers a TUI `@path`, a web upload, and a workspace file picked in the web `@` menu.
@@ -118,6 +164,6 @@ The shell checks are intentionally simple and conservative. `readonly` is a heur
 - An unquoted `2>&1` word and a redirection to `/dev/null` write nothing, so they are ignored: `rg foo 2>/dev/null | head` is `readonly`.
 - Commands that are not analyzed (`|&`, `&`, other redirections, subshells, command and process substitution, newlines, control flow such as `for` and `if`) and obvious destructive commands (`rm`, `sudo`, `chmod`, `git reset`, `git clean`, `git push --force`, etc.) are `yolo`: they require level `yolo` or `mode: "ask"` approval.
 
-`agent` is `safe`, with the description as its preview; the child's own calls are checked when it makes them. `webfetch` and `websearch` are `standard`. Their permission previews show the initial URL and query respectively. Reads inside the current session's `tool_output_dir` or a discovered skill's directory are `readonly`, including follow-up reads of truncated webfetch output.
+`agent` is `safe`, with the description as its preview; the child's own calls are checked when it makes them. `python` is `readonly`, with its description as the preview; each call its code makes is checked when it is made. A call the policy denies raises in the code, and a user `Deny` stops the run. An MCP tool has its server's `permission` level, `yolo` by default, and its arguments as JSON as the preview. `webfetch` and `websearch` are `standard`. Their permission previews show the initial URL and query respectively. Reads inside the current session's `tool_output_dir` or a discovered skill's directory are `readonly`, including follow-up reads of truncated webfetch output.
 
 Local webfetch intentionally does not block localhost, private address ranges, or cloud metadata endpoints. The machine is the trust boundary. The permission prompt displays the initial URL only; redirects are followed up to five times without another prompt, so a public URL can redirect to a private or metadata address.

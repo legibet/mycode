@@ -84,6 +84,7 @@ export interface GlobalConfig {
     exa?: WebProviderEntry;
   };
   subagent?: { models?: string[] };
+  codemode?: boolean;
 }
 
 /** `GET /api/settings` and `PUT /api/settings`. */
@@ -141,18 +142,25 @@ export type ServerEvent =
 
 /** One event of a run, without the stream's `seq`. Field optionality follows
  * the SSE contract: the server omits `None` fields, which only the tool events'
- * `metadata` and the `usage` fields can be. */
+ * `metadata` and `parent_tool_use_id`, the permission request's `agent` and
+ * `script`, and the `usage` fields can be. */
 export type RunEvent =
   | { type: "reasoning"; delta: string }
   | { type: "reasoning_done"; duration_ms: number }
   | { type: "text"; delta: string }
-  | { type: "tool_start"; tool_call: { id: string; name: string; input: ToolInput } }
+  | {
+      type: "tool_start";
+      tool_call: { id: string; name: string; input: ToolInput };
+      /** Set on a call made by the code of the `python` call with this id. */
+      parent_tool_use_id?: string;
+    }
   | {
       type: "tool_output";
       tool_use_id: string;
       output: string;
       /** The call's metadata so far, replacing any sent earlier. */
       metadata?: Record<string, unknown>;
+      parent_tool_use_id?: string;
     }
   | {
       type: "tool_done";
@@ -160,6 +168,7 @@ export type RunEvent =
       output: string;
       is_error: boolean;
       metadata?: Record<string, unknown>;
+      parent_tool_use_id?: string;
     }
   | { type: "error"; message: string }
   | { type: "cancelled" }

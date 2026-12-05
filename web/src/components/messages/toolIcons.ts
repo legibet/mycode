@@ -5,11 +5,13 @@ import {
   type LucideIcon,
   PenLine,
   Search,
+  SquareCode,
   SquarePen,
   Terminal,
 } from "lucide-react";
 
 export const TOOL_ICON: Record<string, LucideIcon> = {
+  python: SquareCode,
   bash: Terminal,
   read: FileText,
   write: PenLine,

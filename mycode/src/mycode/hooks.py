@@ -32,6 +32,8 @@ class ToolHookContext[DepsT]:
     tool_name: str
     tool_input: Mapping[str, Any]
     tool: ToolSpec
+    # The call that made this one through ``ToolContext.acall``; ``None`` for a call the model made.
+    parent: ToolHookContext[DepsT] | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "tool_input", _freeze(self.tool_input))
