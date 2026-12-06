@@ -277,6 +277,34 @@ class TestTurnRenderer:
 
         assert f'{TOOL_MARKER} github: create_issue  title=Bug, labels=["x"]\n' in rendered
 
+    async def test_search_tools_row_shows_module_and_query(self, harness: TerminalHarness) -> None:
+        _, rendered = await _render_turn(
+            harness,
+            [
+                ToolStartEvent(
+                    tool_call={
+                        "type": "tool_use",
+                        "id": "1",
+                        "name": "search_tools",
+                        "input": {"query": "issue", "module": "mcp_github"},
+                    }
+                ),
+                ToolDoneEvent(tool_use_id="1", output="matches", is_error=False),
+                ToolStartEvent(
+                    tool_call={
+                        "type": "tool_use",
+                        "id": "2",
+                        "name": "search_tools",
+                        "input": {"query": "", "module": "mcp_github"},
+                    }
+                ),
+                ToolDoneEvent(tool_use_id="2", output="list", is_error=False),
+            ],
+        )
+
+        assert f"{TOOL_MARKER} SearchTools  mcp_github: issue\n" in rendered
+        assert f"{TOOL_MARKER} SearchTools  mcp_github\n" in rendered
+
     async def test_streamed_markdown_is_printed_once_in_order(self, harness: TerminalHarness) -> None:
         paragraphs = [f"Paragraph {index} has a few words in it." for index in range(30)]
         document = (

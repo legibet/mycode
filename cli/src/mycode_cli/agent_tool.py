@@ -415,9 +415,14 @@ class _Summary:
             case ToolStartEvent(tool_call=call, parent_tool_use_id=parent):
                 self.flush()
                 label, field = _TOOL_SUMMARIES.get(call["name"], (call["name"], None))
-                value = call["input"].get(field) if field else None
-                if field == "path" and isinstance(value, str):
-                    value = self._relative(value)
+                if call["name"] == "search_tools":
+                    query = str(call["input"].get("query") or "").strip()
+                    module = str(call["input"].get("module") or "").strip()
+                    value: Any = f"{module}: {query}" if module and query else module or query
+                else:
+                    value = call["input"].get(field) if field else None
+                    if field == "path" and isinstance(value, str):
+                        value = self._relative(value)
                 # A call made by python code goes under the python line.
                 self._line(f"{label} {value or ''}" if field else label, indent="  " if parent else "")
             case UsageEvent():

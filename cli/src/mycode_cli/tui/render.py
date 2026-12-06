@@ -252,7 +252,11 @@ def _tool_title(
     """
 
     key = _BUILTIN_TOOLS[name][1] if name in _BUILTIN_TOOLS else ""
-    if key:
+    if name == "search_tools":
+        query = str(args.get("query") or "").strip()
+        module = str(args.get("module") or "").strip()
+        raw = f"{module}: {query}" if module and query else module or query
+    elif key:
         raw = args.get(key)
     elif name.startswith(_MCP_PREFIX):
         raw = ", ".join(

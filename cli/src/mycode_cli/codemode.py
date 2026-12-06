@@ -21,7 +21,7 @@ import textwrap
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 from uuid import uuid4
 
 from pydantic_monty import (
@@ -491,6 +491,7 @@ class _Run:
     omitted: int = 0
     # The file that holds all of the printed text, once head and tail no longer do.
     full_output: Path | None = None
+    _output_file: TextIO | None = None
     calls: list[_Call] = field(default_factory=list)
     # Calls made after the recorded ones, by status.
     unrecorded: dict[str, int] = field(default_factory=dict)
@@ -501,13 +502,13 @@ class _Run:
     closed: bool = False
 
     def write(self, text: str) -> None:
-        if self.full_output is None and len(self.head) + len(self.tail) + len(text) > _OUTPUT_LIMIT:
+        if self._output_file is None and len(self.head) + len(self.tail) + len(text) > _OUTPUT_LIMIT:
             self.full_output = self.ctx.deps.tool_output_dir / f"python-{uuid4().hex}.txt"
             self.full_output.parent.mkdir(parents=True, exist_ok=True)
-            self.full_output.write_text(self.head + self.tail, encoding="utf-8")
-        if self.full_output is not None:
-            with self.full_output.open("a", encoding="utf-8") as file:
-                file.write(text)
+            self._output_file = self.full_output.open("w", encoding="utf-8")
+            self._output_file.write(self.head + self.tail)
+        if self._output_file is not None:
+            self._output_file.write(text)
         half = _OUTPUT_LIMIT // 2
         room = half - len(self.head)
         if room > 0:
@@ -638,6 +639,11 @@ class _Run:
             lines.append(f"  ... and {sum(counts.values())} more calls ({detail})")
         return "\n".join([heading, *lines]) if lines else ""
 
+    def close(self) -> None:
+        if self._output_file is not None:
+            self._output_file.close()
+            self._output_file = None
+
     def result(self, *parts: str, error: str | None = None) -> ToolExecutionResult:
         """The result of the run: the printed text, then ``parts``.
 
@@ -763,67 +769,72 @@ def python_tools(
 
     async def python(ctx: ToolContext[CliDeps], description: str, code: str) -> ToolExecutionResult:
         run = _Run(ctx)
-        lookup: dict[str, Callable[..., Any]] = {name: run.host_function(f) for name, f in functions.items()}
-
-        def loader(module: _Module) -> Callable[[], Awaitable[ExternalModule]]:
-            async def load() -> ExternalModule:
-                # Runs when the code imports the module, also while it is only being type-checked.
-                return ExternalModule(
-                    {name: run.host_function(function) for name, function in module.functions.items()},
-                    stubs=module.check,
-                )
-
-            return load
-
-        value = failure = None
-        cancelled = False
         try:
-            async with (
-                AsyncMonty() as pool,
-                pool.checkout(
-                    type_check=True,
-                    type_check_stubs=check_stubs,
-                    type_check_format="concise",
-                    limits=_LIMITS,
-                    external_modules={name: loader(module) for name, module in known.items()},
-                ) as session,
-            ):
-                # Fed on its own, so that the lines of the code keep their numbers.
-                await session.feed_run("import asyncio")
-                value = await session.feed_run(code, external_lookup=lookup, print_callback=run.print)
-        except MontyTypingError as exc:
-            diagnostics = exc.display().strip()
-            return run.result(
-                f"The code did not pass the check and nothing was executed.\n\n{diagnostics}",
-                error=_first_line(diagnostics),
-            )
-        except MontyError as exc:
-            failure = (exc.display() if isinstance(exc, MontyRuntimeError) else str(exc)).strip()
-            if len(failure) > _TRACEBACK_LIMIT:
-                # The end names the error; the start may be a long chain of frames.
-                failure = "[...]\n" + failure[-_TRACEBACK_LIMIT:]
-        except asyncio.CancelledError:
-            cancelled = True
-        except BaseException:
-            await run.finish()
-            raise
+            lookup: dict[str, Callable[..., Any]] = {name: run.host_function(f) for name, f in functions.items()}
 
-        # The code is over, so its calls are: one still running failed with it or was never awaited.
-        cancelled = await run.finish() or cancelled
-        if cancelled:
-            # The cancellation ends here: like bash, return what there is.
-            return run.result(
-                "error: cancelled", run.report("Calls made before the cancellation (not undone):"), error="cancelled"
-            )
-        if failure is not None:
-            # The last line of a traceback names the error.
-            return run.result(
-                failure,
-                run.report("Calls made before the failure (not undone):"),
-                error=failure.rpartition("\n")[2].strip(),
-            )
-        run.write_value(value)
-        return run.result(run.report("Calls cancelled because the code did not await them:", only="cancelled"))
+            def loader(module: _Module) -> Callable[[], Awaitable[ExternalModule]]:
+                async def load() -> ExternalModule:
+                    # Runs when the code imports the module, also while it is only being type-checked.
+                    return ExternalModule(
+                        {name: run.host_function(function) for name, function in module.functions.items()},
+                        stubs=module.check,
+                    )
+
+                return load
+
+            value = failure = None
+            cancelled = False
+            try:
+                async with (
+                    AsyncMonty() as pool,
+                    pool.checkout(
+                        type_check=True,
+                        type_check_stubs=check_stubs,
+                        type_check_format="concise",
+                        limits=_LIMITS,
+                        external_modules={name: loader(module) for name, module in known.items()},
+                    ) as session,
+                ):
+                    # Fed on its own, so that the lines of the code keep their numbers.
+                    await session.feed_run("import asyncio")
+                    value = await session.feed_run(code, external_lookup=lookup, print_callback=run.print)
+            except MontyTypingError as exc:
+                diagnostics = exc.display().strip()
+                return run.result(
+                    f"The code did not pass the check and nothing was executed.\n\n{diagnostics}",
+                    error=_first_line(diagnostics),
+                )
+            except MontyError as exc:
+                failure = (exc.display() if isinstance(exc, MontyRuntimeError) else str(exc)).strip()
+                if len(failure) > _TRACEBACK_LIMIT:
+                    # The end names the error; the start may be a long chain of frames.
+                    failure = "[...]\n" + failure[-_TRACEBACK_LIMIT:]
+            except asyncio.CancelledError:
+                cancelled = True
+            except BaseException:
+                await run.finish()
+                raise
+
+            # The code is over, so its calls are: one still running failed with it or was never awaited.
+            cancelled = await run.finish() or cancelled
+            if cancelled:
+                # The cancellation ends here: like bash, return what there is.
+                return run.result(
+                    "error: cancelled",
+                    run.report("Calls made before the cancellation (not undone):"),
+                    error="cancelled",
+                )
+            if failure is not None:
+                # The last line of a traceback names the error.
+                return run.result(
+                    failure,
+                    run.report("Calls made before the failure (not undone):"),
+                    error=failure.rpartition("\n")[2].strip(),
+                )
+            run.write_value(value)
+            return run.result(run.report("Calls cancelled because the code did not await them:", only="cancelled"))
+        finally:
+            run.close()
 
     python_tool = tool(
         python,
