@@ -266,7 +266,7 @@ class TestBlocking:
         [first, _] = provider.requests_for("child_a")
         _date_notice, prompt = first.messages[0]["content"]
         assert prompt == text_block("summarize notes.txt")
-        assert "You were started by another agent" in first.system
+        assert "You are a subagent in mycode" in first.system
         assert "agent" not in {tool["name"] for tool in first.tools}
         parent_tools = {tool["name"]: tool for tool in provider.requests_for("parent")[0].tools}
         assert "- general: " in parent_tools["agent"]["description"]

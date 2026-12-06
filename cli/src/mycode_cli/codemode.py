@@ -65,34 +65,37 @@ _STUB_IMPORTS = (
 )
 
 _DESCRIPTION = """\
-Run Python code that calls tools as functions. The functions below exist only inside this code.
+Run Python code that calls the tools listed below as functions. Only those tools are callable inside the code. \
+Call every other tool directly.
 
-- The code is an async script: use `await` at the top level. `asyncio` is already imported: run \
-independent calls together with `await asyncio.gather(a(), b())`. `gather` takes no keyword arguments, and \
-`asyncio` has no tasks, timeouts or semaphores.
-- The result is what the code prints, followed by the value of its last expression. Print or return \
-only what you need to read. Of more than 50,000 characters you get the start and the end, and the path of \
-a file that holds them all.
-- Every run starts a new interpreter: no variables carry over from earlier calls.
+- Combine related steps into one run. Use `await` at the top level, and run independent calls together with \
+`await asyncio.gather(a(), b())`. `asyncio` is already imported. `gather` takes no keyword arguments, and \
+`asyncio` has no tasks, timeouts, or semaphores.
+- Await every call. Any call still pending when the code ends is cancelled.
+- Every run starts a new interpreter. No variables carry over from earlier calls.
+- The interpreter is a sandboxed subset of Python with no file, network, or process access and no \
+third-party packages. Standard modules such as `json`, `re`, `math`, `datetime`, `collections`, and \
+`itertools` can be imported.
 - The code is type-checked against the signatures before it runs. When the check fails, nothing is executed.
-- A tool call that fails raises `RuntimeError` with the tool's error text. When the code fails, the calls \
-it already made are not undone; the result lists them. To let one call of a `gather` fail, wrap it in an \
+- A tool call that fails raises `RuntimeError` with the tool's error text. When the code fails, calls that \
+already ran are not undone and are listed in the result. To let one call in a `gather` fail, wrap it in an \
 `async def` that catches the error.
-- Await every call. A call still pending when the code ends is cancelled.
-- The interpreter is a sandboxed subset of Python with no file, network or process access and no \
-third-party packages: the code reaches nothing outside it except through the functions. Standard modules \
-such as `json`, `re`, `math`, `datetime`, `collections` and `itertools` can be imported.
+- The result is what the code prints, followed by the value of its last expression. Print or return only what \
+you need to read. If the output exceeds 50,000 characters, you get the start and end along with the path to \
+a file containing the full output.
 """
 
 _MODULES_DESCRIPTION = """\
-Modules. Import one to call its functions, for example `from {example} import <function>`. Their signatures \
-are not listed: get them from the search_tools tool before you write the code.
+Modules:
+
+Import a module with `from {example} import <function>`. Signatures are not listed here. Look them up with \
+`search_tools` before you write the code.
 """
 
 _SEARCH_DESCRIPTION = """\
-Find functions in the modules of the python tool by words in their names and descriptions. Returns the \
-signatures of the best matches, each under the line that imports it. An empty query lists the modules, or \
-the functions of `module` with a one-line description.\
+Find functions in the modules of the `python` tool by words in their names and descriptions. It returns the \
+signatures of the best matches, each under its import line. Pass an empty query to list all modules, or pass \
+an empty query with `module` to list that module's functions.\
 """
 
 

@@ -37,12 +37,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_SUBAGENT_PROMPT = """\
-You were started by another agent to carry out the task in the first message. \
-Your final message is returned to that agent and is not shown to the user, \
-so make it self-contained and concise: the result, and the facts the agent needs to use it.\
-"""
-
 
 def build_agent(
     *,
@@ -144,14 +138,12 @@ def build_child_agent(
 
     children = SessionStore(data_dir=store.agents_dir(parent_session_id))
     skills = discover_skills(settings.cwd)
-    system = "\n\n".join(
-        part
-        for part in (
-            build_system_prompt(settings.cwd, skills, full_codemode=settings.full_codemode),
-            _SUBAGENT_PROMPT,
-            definition.body,
-        )
-        if part
+    system = build_system_prompt(
+        settings.cwd,
+        skills,
+        full_codemode=settings.full_codemode,
+        subagent=True,
+        role=definition.body,
     )
     agent = _new_agent(
         store=children,

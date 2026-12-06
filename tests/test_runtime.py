@@ -78,7 +78,7 @@ def test_the_model_calls_local_tools_itself_and_mcp_tools_from_code(tmp_path: Pa
     assert "get_issue" not in description
     # A tool is called one way: the code has no local tools.
     assert "async def read(" not in description
-    assert "Issue independent tool calls together" in agent.system
+    assert "Run independent tool calls in parallel." in agent.system
 
 
 def test_the_model_calls_the_tools_of_a_direct_server_itself(tmp_path: Path) -> None:
@@ -113,7 +113,7 @@ def test_full_code_mode_makes_every_tool_but_agent_a_function(tmp_path: Path) ->
     assert "class BashResult(TypedDict):" in description
     assert "- `mcp_github`: github issues\n- `mcp_linear`: linear issues\n" in description
     assert "async def agent(" not in description
-    assert "functions in the code you give the python tool" in agent.system
+    assert "Combine related steps into one `python` call." in agent.system
 
 
 def test_a_child_in_deny_mode_gets_the_servers_its_level_allows(tmp_path: Path) -> None:

@@ -44,23 +44,16 @@ _BUILTIN_SLASH_NAMES = (
 )
 _RESERVED_SLASH_NAMES = frozenset(name[:length] for name in _BUILTIN_SLASH_NAMES for length in range(1, len(name) + 1))
 
-_BASE_PROMPT = """\
-You are mycode, a coding agent working in the user's workspace.
+_BASE_PROMPT = "You are mycode, a coding agent working in the user's workspace. {calls}"
 
-- Use bash to explore the workspace (ls, rg, find) and run commands.
-- Prefer read over cat or sed to examine files.
-- Read a file before editing it.
-- Use edit for targeted changes and write only for new files or complete rewrites.
-{calls}
-- Respond in the user's language, and be concise and relevant.\
-"""
+_SUBAGENT_PROMPT = (
+    "You are a subagent in mycode, started by another agent to carry out the task in the first message. "
+    "Your final message is returned to that agent and is not shown to the user, so make it self-contained "
+    "and concise. Include the result and the facts the agent needs to use it. {calls}"
+)
 
-_DIRECT_CALLS = "- Issue independent tool calls together in one response."
-# In full code mode bash, read, edit and write are functions in the code given to the python tool.
-_CODE_CALLS = """\
-- These tools are functions in the code you give the python tool. Put the steps that belong together in one \
-piece of code, and run independent calls together with asyncio.gather.\
-"""
+_DIRECT_CALLS = "Run independent tool calls in parallel."
+_FULL_CODE_CALLS = "Combine related steps into one `python` call."
 
 
 # ---------------------------------------------------------------------
@@ -68,13 +61,27 @@ piece of code, and run independent calls together with asyncio.gather.\
 # ---------------------------------------------------------------------
 
 
-def build_system_prompt(cwd: str, skills: list[Skill], *, full_codemode: bool = False) -> str:
-    """Build the full runtime system prompt for the workspace ``cwd`` and its discovered ``skills``.
+def build_system_prompt(
+    cwd: str,
+    skills: list[Skill],
+    *,
+    full_codemode: bool = False,
+    subagent: bool = False,
+    role: str = "",
+) -> str:
+    """Build the runtime system prompt for the workspace ``cwd`` and its discovered ``skills``.
 
-    With ``full_codemode`` it tells the model that the tools it names are called from code.
+    With ``full_codemode`` it tells the model that workspace tools live inside ``python``.
+    With ``subagent`` it frames the prompt for a child agent and places ``role`` ahead of
+    project context.
     """
 
-    parts = [_BASE_PROMPT.format(calls=_CODE_CALLS if full_codemode else _DIRECT_CALLS)]
+    calls = _FULL_CODE_CALLS if full_codemode else _DIRECT_CALLS
+    template = _SUBAGENT_PROMPT if subagent else _BASE_PROMPT
+    parts = [template.format(calls=calls)]
+
+    if role.strip():
+        parts.append(role.strip())
 
     instructions_prompt = load_instructions_prompt(cwd)
     if instructions_prompt:
@@ -133,11 +140,15 @@ def load_instructions_prompt(cwd: str) -> str:
     if not sections:
         return ""
 
+    header = (
+        ["Files are ordered from global to project to cwd. Later instructions take precedence.", ""]
+        if len(sections) > 1
+        else []
+    )
     return "\n".join(
         [
             "<project_instructions>",
-            "Ordered from global to project to cwd; later instructions take precedence.",
-            "",
+            *header,
             "\n\n".join(sections),
             "</project_instructions>",
         ]
@@ -349,9 +360,10 @@ def format_skills_prompt(skills: list[Skill]) -> str:
     logger.info("Discovered %d skill(s): %s", len(skills), ", ".join(skill.name for skill in skills))
 
     lines = [
-        "When a task matches a skill's description, prefer the skill over manual alternatives. Read its <location> and follow the instructions.",
-        "Relative paths inside a skill file resolve against the skill's directory (dirname of <location>).",
         "<available_skills>",
+        "When a task matches a skill below, read its <location> and follow the instructions.",
+        "Relative paths inside a skill file resolve against the skill's directory (dirname of <location>).",
+        "",
     ]
     # Escape element content so a description cannot break out of the block.
     for skill in skills:
