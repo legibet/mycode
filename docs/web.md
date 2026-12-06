@@ -60,6 +60,7 @@ The rendered list is derived, never stored: `buildRenderMessages()` in `utils/me
 - A `python` call renders as `PythonCard`, titled by its `description`. It opens to the code, the calls the code made, and the output. Each nested call is a row rendered by the same card as a top-level call. While the call runs, it opens to its latest three calls and the live output.
 - The rows come from the live `calls`, and in a reloaded session from the result's `metadata.calls`; `metadata.omitted` renders as `N more calls not listed`.
 - An MCP tool `mcp__<server>__<tool>` is labeled `<server>: <tool>` and has no card of its own.
+- A `search_tools` row previews the query as `<module>: <query>`, or either one alone. It opens to the output, highlighted as Python when it lists matches (output starting `# from `) and plain otherwise.
 - An `agent` call renders as `AgentCard`: `agent  <description>` with a status pill (`running`, `12 tools · 45s · $0.03`, `failed`, `stopped`, `background`, `steered`). It opens to the latest steps while a blocking call runs, then to the reply; a background card opens once its job has replied. `Open transcript` appears once the call has named its child in `metadata.session_id`, and opens the child in the transcript dialog.
 - A finished turn whose work includes a tool call or automatic compaction folds into one summary row (`Worked for 23s · 2 edits · …`). A stopped or failed turn leads that row with `Stopped` or `Failed`. The running turn shows its work open; it never remounts when it folds.
 - A turn ends interrupted when its last record is a `cancelled` or `error` response, or a tool result or automatic compact marker with nothing after it (the SDK persists nothing for a stop between rounds), unless a steer continued the turn. An `error` event adds no content: it marks the tail assistant with the error, which renders as one plain line at the end of the bubble.
@@ -143,7 +144,7 @@ The Web UI persists to `localStorage`: the selected provider, model and workspac
 
 The desktop sidebar owns its width: it is saved when a drag, arrow key or reset changes it, and the shown width is clamped to 40% of the window without overwriting the saved value. The mobile drawer has the fixed default width.
 
-The effort selector reads `providers[name].reasoning_efforts[model]` and renders only when the model has values. `SettingsPanel` keeps its form draft inside the dialog content, so each opening starts from the loaded settings and a background refetch does not overwrite unsaved edits. The draft keeps the keys the panel does not edit, so a save does not drop them. `codemode` is a checkbox; `mcp` is not editable here (`docs/api.md`). A save updates the SWR cache and revalidates `GET /api/config`.
+The effort selector reads `providers[name].reasoning_efforts[model]` and renders only when the model has values. `SettingsPanel` keeps its form draft inside the dialog content, so each opening starts from the loaded settings and a background refetch does not overwrite unsaved edits. The draft keeps the keys the panel does not edit, so a save does not drop them. `full_codemode` is a checkbox, sent only when on; `mcp` is not editable here (`docs/api.md`). A save updates the SWR cache and revalidates `GET /api/config`.
 
 ## Development
 

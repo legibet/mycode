@@ -40,6 +40,11 @@ export function getPreview(name: string, args: ToolArgs): string {
       return asString(args["query"]);
     case "agent":
       return asString(args["description"]);
+    case "search_tools": {
+      const query = asString(args["query"]);
+      const moduleName = asString(args["module"]);
+      return moduleName && query ? `${moduleName}: ${query}` : moduleName || query;
+    }
     default: {
       const values: string[] = [];
       for (const [key, value] of Object.entries(args)) {

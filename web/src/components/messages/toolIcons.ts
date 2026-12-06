@@ -5,6 +5,7 @@ import {
   type LucideIcon,
   PenLine,
   Search,
+  SearchCode,
   SquareCode,
   SquarePen,
   Terminal,
@@ -12,6 +13,7 @@ import {
 
 export const TOOL_ICON: Record<string, LucideIcon> = {
   python: SquareCode,
+  search_tools: SearchCode,
   bash: Terminal,
   read: FileText,
   write: PenLine,

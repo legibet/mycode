@@ -6,15 +6,24 @@ The CLI always registers `read`, `write`, `edit`, `bash`, and `webfetch`. It reg
 
 ## Code mode
 
-With `codemode: true` (`docs/config.md`) the model is given `python` and `agent`. Every other tool is a function it calls from the code it passes to `python`. Subagents follow the same setting.
+The model calls a tool itself or from the code it passes to the `python` tool, never both. Which one depends on the tool and on two settings (`docs/config.md`): `full_codemode` and a server's `direct`.
 
-- `read`, `write`, `edit`, `bash`, `webfetch` and `websearch` are global functions, with their signatures in the `python` tool description.
-- Each MCP server is a module `mcp_<server>`, listed there by name and description. The code gets a function's signature from `search_tools(query, module=None)` and imports it. An empty query lists the modules, or the functions of `module`.
+| Tool | By default | With `full_codemode: true` |
+| --- | --- | --- |
+| `read`, `write`, `edit`, `bash`, `webfetch`, `websearch` | called by the model | a global function in the code |
+| A tool of an MCP server | a function of the module `mcp_<server>` | the same |
+| A tool of an MCP server with `direct: true` | called by the model | a function of the module `mcp_<server>` |
+| `agent` | called by the model | called by the model |
+
+The model has `python` when there is anything to call from code, and `search_tools` when the code has a module. Subagents follow the same settings.
+
+- A global function has its signature in the `python` tool description.
+- A module is listed there by name and description only. The model gets the signatures of its functions from `search_tools` and imports them in its code.
 - Each call the code makes is a nested call (`docs/sdk.md`, Nested calls): the permission policy checks it with its real arguments, and the TUI and web UI show it as a row under the `python` call.
 
-`python` takes `description`, which UIs show as the call's title, and `code`.
+`python` takes `description`, which UIs show as the call's title, and `code`. `search_tools` takes `query` and an optional `module`. It returns the signatures of the functions whose names and descriptions hold the query's words, the best eight matches, each under a `# from <module> import <function>` line. An empty query lists the modules, or the functions of `module` with one line each, the first hundred of them.
 
-`python_tool(tools, modules, stubs=...)` in `codemode.py` builds the tool. `runtime._new_agent` gives it the local tools, with those of `CODE_TOOLS` in place of the ones they are named after, and one `ToolModule` per MCP server. Tool names must be distinct, because hooks, permissions and UIs identify a tool by name.
+`python_tools(tools, modules, stubs=...)` in `codemode.py` builds both tools. `runtime._new_agent` gives it one `ToolModule` per server called from code and, with `full_codemode`, the local tools, with those of `CODE_TOOLS` in place of the ones they are named after. Tool names must be distinct, because hooks, permissions and UIs identify a tool by name.
 
 **Signatures.** A signature is generated from the tool's `input_schema`: required parameters first, objects as `TypedDict` classes, `enum` as `Literal`, additional properties as `**kwargs`. The return type is `str`, or the type of the tool's `output_schema`. A stub replaces the generated signature with Python source, for what a schema cannot say: `TOOL_STUBS` in `tools.py` gives `bash` a pair of `@overload` signatures, because its return type depends on `background`. A stub must define only `async def <name>`, with the parameters of the input schema.
 
@@ -26,7 +35,7 @@ With `codemode: true` (`docs/config.md`) the model is given `python` and `agent`
 
 - The code is type-checked against the signatures first. When the check fails, nothing is executed and the diagnostics are the result.
 - Each run starts a new interpreter: Monty (`pydantic-monty`), a sandboxed Python with no file, network or process access. `asyncio` is imported before the code runs. Monty's `asyncio` has `gather` without keyword arguments, `sleep` and `run`, and no tasks, timeouts or semaphores.
-- Limits: 30 seconds of the code's own running time, not counting the time spent waiting for calls, 256 MiB of memory, and 50,000 characters of printed text, kept as the first and last half.
+- Limits: 30 seconds of the code's own running time, not counting the time spent waiting for calls, 256 MiB of memory, and 50,000 characters of printed text, kept as the first and last half. Longer text is also written whole to `<tool_output_dir>/python-<id>.txt`, and the notice between the two halves names that file, so a result too long to read can still be handled as a file.
 - The calls end with the code. A call the code never awaited, or one still running when the code fails, is cancelled.
 
 **The result.** `output` is the printed text followed by the value of the last expression. Printed text also streams as `tool_output`. When the code fails, `output` adds the traceback and the calls made so far, which are not undone:
@@ -125,7 +134,7 @@ Searches with the configured Tavily or Exa provider and returns matching pages w
 
 ## MCP tools
 
-Each tool of a connected MCP server (`docs/config.md`, MCP Servers) is a tool named `mcp__<server>__<tool>`, with the server's description and input schema.
+Each tool of a connected MCP server (`docs/config.md`, MCP Servers) is a tool named `mcp__<server>__<tool>`, with the server's description and input schema. The model calls it by that name when the server is `direct` and `full_codemode` is off, and otherwise as a function in code (Code mode); a nested call carries the same name.
 
 - **Result**: the tool's text content, or its structured content as JSON when it has no text. Text over 2000 lines or 50 KB is cut and saved in full under the session's tool output directory. Images are returned when the model takes image input. A result with `isError`, a call that exceeds the server's `timeout`, and a lost connection are `is_error=true`.
 - **In code** (Code mode): a tool that declares an output schema returns its structured content, typed by that schema; any other tool returns the text. An error result raises `RuntimeError`.
@@ -168,6 +177,6 @@ The shell checks are intentionally simple and conservative. `readonly` is a heur
 - An unquoted `2>&1` word and a redirection to `/dev/null` write nothing, so they are ignored: `rg foo 2>/dev/null | head` is `readonly`.
 - Commands that are not analyzed (`|&`, `&`, other redirections, subshells, command and process substitution, newlines, control flow such as `for` and `if`) and obvious destructive commands (`rm`, `sudo`, `chmod`, `git reset`, `git clean`, `git push --force`, etc.) are `yolo`: they require level `yolo` or `mode: "ask"` approval.
 
-`agent` is `safe`, with the description as its preview; the child's own calls are checked when it makes them. `python` is `readonly`, with its description as the preview; each call its code makes is checked when it is made. A call the policy denies raises in the code, and a user `Deny` stops the run. An MCP tool has its server's `permission` level, `yolo` by default, and its arguments as JSON as the preview. `webfetch` and `websearch` are `standard`. Their permission previews show the initial URL and query respectively. Reads inside the current session's `tool_output_dir` or a discovered skill's directory are `readonly`, including follow-up reads of truncated webfetch output.
+`agent` is `safe`, with the description as its preview; the child's own calls are checked when it makes them. `search_tools` is `readonly`, with the query as its preview. `python` is `readonly`, with its description as the preview; each call its code makes is checked when it is made. A call the policy denies raises in the code, and a user `Deny` stops the run. An MCP tool has its server's `permission` level, `yolo` by default, and its arguments as JSON as the preview. `webfetch` and `websearch` are `standard`. Their permission previews show the initial URL and query respectively. Reads inside the current session's `tool_output_dir` or a discovered skill's directory are `readonly`, including follow-up reads of truncated webfetch output.
 
 Local webfetch intentionally does not block localhost, private address ranges, or cloud metadata endpoints. The machine is the trust boundary. The permission prompt displays the initial URL only; redirects are followed up to five times without another prompt, so a public URL can redirect to a private or metadata address.

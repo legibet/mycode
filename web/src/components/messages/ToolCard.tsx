@@ -621,7 +621,13 @@ function ToolCallCard({
       (expanded: boolean) => (
         <BashBody args={args} metadata={metadata} display={display} open={expanded} />
       )
-    ) : name === "read" || name === "webfetch" || name === "websearch" ? (
+    ) : name === "search_tools" && display.startsWith("# from ") ? (
+      // Matches come back as Python signatures; listings and misses are plain text.
+      <ToolSurface head={<HighlightedCode code={display} language="python" />} />
+    ) : name === "read" ||
+      name === "webfetch" ||
+      name === "websearch" ||
+      name === "search_tools" ? (
       <ToolSurface body={display} />
     ) : name === "write" ? (
       <WriteBody args={args} display={display} isError={resolvedIsError} />

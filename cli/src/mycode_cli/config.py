@@ -116,6 +116,8 @@ class McpServerConfig:
     description: str | None = None
     # Seconds one tool call may take.
     timeout: int = 300
+    # The model calls the server's tools itself, not from code. ``Settings.full_codemode`` overrides it.
+    direct: bool = False
 
 
 @dataclass(frozen=True)
@@ -132,8 +134,9 @@ class Settings:
     permission: PermissionConfig = field(default_factory=PermissionConfig)
     web: WebConfig = field(default_factory=WebConfig)
     subagent: SubagentConfig = field(default_factory=SubagentConfig)
-    # The model works through the python tool: every other tool but agent is a function in its code.
-    codemode: bool = False
+    # The model calls every tool but agent from the code it gives the python tool. When off, it calls
+    # only the tools of MCP servers that are not ``direct`` from code.
+    full_codemode: bool = False
     mcp: McpConfig = field(default_factory=McpConfig)
     config_paths: list[str] = field(default_factory=list)
 
@@ -380,11 +383,11 @@ def _clean_config_layer(data: Any) -> dict[str, Any]:
     if data.get("subagent") is not None:
         out["subagent"] = _validate_subagent_config(data["subagent"])
 
-    codemode = data.get("codemode")
-    if codemode is not None:
-        if not isinstance(codemode, bool):
-            raise ValueError("codemode must be a boolean")
-        out["codemode"] = codemode
+    full_codemode = data.get("full_codemode")
+    if full_codemode is not None:
+        if not isinstance(full_codemode, bool):
+            raise ValueError("full_codemode must be a boolean")
+        out["full_codemode"] = full_codemode
 
     if data.get("mcp") is not None:
         out["mcp"] = _validate_mcp_config(data["mcp"])
@@ -531,6 +534,10 @@ def _validate_mcp_server_config(label: str, raw: Any) -> dict[str, Any]:
         if type(timeout) is not int or timeout <= 0:
             raise ValueError(f"{label}.timeout must be a positive integer")
         out["timeout"] = timeout
+    if "direct" in raw:
+        if not isinstance(raw["direct"], bool):
+            raise ValueError(f"{label}.direct must be a boolean")
+        out["direct"] = raw["direct"]
     return out
 
 
@@ -640,7 +647,7 @@ def get_settings(cwd: str | None = None) -> Settings:
     permission = PermissionConfig()
     raw_web: dict[str, Any] = {}
     subagent = SubagentConfig()
-    codemode = False
+    full_codemode = False
     raw_mcp_servers: dict[str, dict[str, Any]] = {}
     config_paths: list[str] = []
 
@@ -677,8 +684,8 @@ def get_settings(cwd: str | None = None) -> Settings:
         if "models" in data.get("subagent", {}):
             subagent = SubagentConfig(models=tuple(data["subagent"]["models"]))
 
-        if "codemode" in data:
-            codemode = data["codemode"]
+        if "full_codemode" in data:
+            full_codemode = data["full_codemode"]
 
         # A later layer replaces a server of the same name as a whole.
         raw_mcp_servers |= data.get("mcp", {}).get("servers", {})
@@ -694,7 +701,7 @@ def get_settings(cwd: str | None = None) -> Settings:
         permission=permission,
         web=WebConfig(**raw_web),
         subagent=subagent,
-        codemode=codemode,
+        full_codemode=full_codemode,
         mcp=McpConfig(servers=mcp_servers),
         cwd=resolved_cwd,
         project=resolved_project,

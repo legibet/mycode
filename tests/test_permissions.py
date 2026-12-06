@@ -460,6 +460,7 @@ def test_python_is_readonly_and_mcp_tools_take_their_server_level(tmp_path: Path
         return classify_tool(_ctx(name, tool_input, cwd=tmp_path), project=str(tmp_path), skill_roots=[], mcp=mcp)
 
     assert classify("python", {"description": "Tidy the notes", "code": "..."}) == ("readonly", "Tidy the notes")
+    assert classify("search_tools", {"query": "issue", "module": "mcp_github"}) == ("readonly", "issue")
     assert classify("mcp__github__get_issue", {"number": 7, "with": {"comments": False, "labels": ["a"]}}) == (
         "standard",
         '{"number": 7, "with": {"comments": false, "labels": ["a"]}}',

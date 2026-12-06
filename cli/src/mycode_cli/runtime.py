@@ -71,7 +71,7 @@ def build_agent(
         resolved_provider=resolved_provider,
         session_id=session_id,
         skills=skills,
-        system=build_system_prompt(settings.cwd, skills, codemode=settings.codemode),
+        system=build_system_prompt(settings.cwd, skills, full_codemode=settings.full_codemode),
         tools=[*DEFAULT_TOOLS, *build_web_tools(settings.web)],
         mcp=mcp,
         agent=agent_tool(agents.definitions, list(agents.models)) if agents is not None else None,
@@ -147,7 +147,7 @@ def build_child_agent(
     system = "\n\n".join(
         part
         for part in (
-            build_system_prompt(settings.cwd, skills, codemode=settings.codemode),
+            build_system_prompt(settings.cwd, skills, full_codemode=settings.full_codemode),
             _SUBAGENT_PROMPT,
             definition.body,
         )
@@ -187,19 +187,23 @@ def _new_agent(
 ) -> Agent:
     """Build an agent with the local ``tools``, the ``mcp`` servers' tools and the ``agent`` tool.
 
-    In code mode the model is given the python tool in their place and calls
-    them from the code it runs, each server as a module; ``agent`` it still
-    calls itself. A tool in ``CODE_TOOLS`` is what the code calls in place of
-    the tool it is named after.
+    Each tool is called one way. The model calls ``tools`` and the tools of a
+    ``direct`` server itself, and the tools of the other servers from the code
+    it gives the python tool, each server as a module. With ``full_codemode``
+    it calls all of them from code, a tool in ``CODE_TOOLS`` as the tool given
+    there. ``agent`` it always calls itself.
     """
 
-    if settings.codemode:
-        from mycode_cli.codemode import python_tool
+    full = settings.full_codemode
+    direct = set() if full else {name for name, server in settings.mcp.servers.items() if server.direct}
+    declared = [] if full else [*tools, *(spec for server in mcp if server.name in direct for spec in server.tools)]
+    modules = [server.module() for server in mcp if server.tools and server.name not in direct]
+    if full or modules:
+        # The interpreter is loaded only for an agent with something to call from code.
+        from mycode_cli.codemode import python_tools
 
-        functions = [CODE_TOOLS.get(spec.name, spec) for spec in tools]
-        declared = [python_tool(functions, [server.module() for server in mcp], stubs=TOOL_STUBS)]
-    else:
-        declared = [*tools, *(spec for server in mcp for spec in server.tools)]
+        functions = [CODE_TOOLS.get(spec.name, spec) for spec in tools] if full else []
+        declared += python_tools(functions, modules, stubs=TOOL_STUBS)
     if agent is not None:
         declared.append(agent)
     metadata = resolved_provider.metadata

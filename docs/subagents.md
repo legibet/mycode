@@ -51,13 +51,13 @@ The child's permission is the parent's, narrowed by the definition's: it takes t
 
 The child has no job registry, so its `bash` cannot run in the background. There is no limit on running children and no timeout.
 
-The child uses the parent's MCP connections and follows the `codemode` setting (`docs/tools.md`, Code mode).
+The child uses the parent's MCP connections and follows the `full_codemode` and `direct` settings (`docs/tools.md`, Code mode).
 
 ## Calls and results
 
 A new child gets a generated id (a uuid hex). As soon as the child exists, the call emits a `tool_output` with empty text and metadata `{"agent", "session_id", "background"}`, so a UI can link the running call to its child. Every result carries the same fields.
 
-While a blocking call runs, it streams one line per child step: `Read <path>`, `Write <path>`, `Edit <path>`, `Bash <command>`, `WebFetch <url>`, `WebSearch <query>`, `Python <description>`, the name of any other tool, and the first line of each text reply. A call made by the code of a `python` call is indented under its line. These lines are not persisted. A completed call returns the child's final reply and a notice:
+While a blocking call runs, it streams one line per child step: `Read <path>`, `Write <path>`, `Edit <path>`, `Bash <command>`, `WebFetch <url>`, `WebSearch <query>`, `Python <description>`, `SearchTools <query>`, the name of any other tool, and the first line of each text reply. A call made by the code of a `python` call is indented under its line. These lines are not persisted. A completed call returns the child's final reply and a notice:
 
 ```text
 <final reply>

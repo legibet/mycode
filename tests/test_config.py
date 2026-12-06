@@ -342,12 +342,12 @@ class TestGetSettings:
         with pytest.raises(ValueError, match="subagent"):
             get_settings(str(workspace.resolve()))
 
-    def test_loads_codemode_and_mcp_servers(self, workspace: Path, config_home: Path) -> None:
-        assert get_settings(str(workspace.resolve())).codemode is False
+    def test_loads_full_codemode_and_mcp_servers(self, workspace: Path, config_home: Path) -> None:
+        assert get_settings(str(workspace.resolve())).full_codemode is False
         write_json(
             config_home / "config.json",
             {
-                "codemode": True,
+                "full_codemode": True,
                 "mcp": {
                     "servers": {
                         "github": {
@@ -355,6 +355,7 @@ class TestGetSettings:
                             "args": ["-y", "server-github"],
                             "env": {"GITHUB_TOKEN": "${GITHUB_TOKEN}"},
                             "permission": "standard",
+                            "direct": True,
                         },
                         "linear": {"url": "https://mcp.linear.app/mcp", "timeout": 120},
                     }
@@ -364,20 +365,21 @@ class TestGetSettings:
         write_json(
             workspace / ".mycode" / "config.json",
             {
-                "codemode": False,
+                "full_codemode": False,
                 "mcp": {"servers": {"linear": {"url": "https://example.com/mcp", "description": "Linear issues"}}},
             },
         )
 
         settings = get_settings(str(workspace.resolve()))
 
-        assert settings.codemode is False
+        assert settings.full_codemode is False
         assert settings.mcp.servers == {
             "github": McpServerConfig(
                 command="npx",
                 args=("-y", "server-github"),
                 env={"GITHUB_TOKEN": "${GITHUB_TOKEN}"},
                 permission="standard",
+                direct=True,
             ),
             # A later layer replaces the server as a whole.
             "linear": McpServerConfig(url="https://example.com/mcp", description="Linear issues"),
@@ -386,7 +388,7 @@ class TestGetSettings:
     @pytest.mark.parametrize(
         ("config", "message"),
         [
-            ({"codemode": "yes"}, "codemode must be a boolean"),
+            ({"full_codemode": "yes"}, "full_codemode must be a boolean"),
             ({"mcp": {"servers": []}}, "mcp.servers must be an object"),
             ({"mcp": {"servers": {"a": {}}}}, "exactly one of 'command' and 'url'"),
             ({"mcp": {"servers": {"a": {"command": "x", "url": "https://x"}}}}, "exactly one of"),
@@ -402,9 +404,10 @@ class TestGetSettings:
             ({"mcp": {"servers": {"a": {"command": "x", "permission": "all"}}}}, "unsupported permission level"),
             ({"mcp": {"servers": {"a": {"command": "x", "timeout": 0}}}}, "timeout must be a positive integer"),
             ({"mcp": {"servers": {"a": {"command": "x", "timeout": True}}}}, "timeout must be a positive integer"),
+            ({"mcp": {"servers": {"a": {"command": "x", "direct": "yes"}}}}, "mcp.servers.a.direct must be a boolean"),
         ],
     )
-    def test_rejects_invalid_codemode_and_mcp_config(
+    def test_rejects_invalid_full_codemode_and_mcp_config(
         self, workspace: Path, config_home: Path, config: dict[str, object], message: str
     ) -> None:
         write_json(config_home / "config.json", config)
@@ -419,11 +422,14 @@ class TestGetSettings:
         with pytest.raises(ValueError, match="both become Python module 'mcp_my_tools'"):
             get_settings(str(workspace.resolve()))
 
-    def test_global_config_writes_keep_codemode_and_mcp(self) -> None:
-        config = {"codemode": True, "mcp": {"servers": {"docs": {"url": "https://docs.example/mcp", "headers": {}}}}}
+    def test_global_config_writes_keep_full_codemode_and_mcp(self) -> None:
+        config = {
+            "full_codemode": True,
+            "mcp": {"servers": {"docs": {"url": "https://docs.example/mcp", "headers": {}}}},
+        }
 
         assert validate_global_config(config) == {
-            "codemode": True,
+            "full_codemode": True,
             "mcp": {"servers": {"docs": {"url": "https://docs.example/mcp"}}},
         }
 

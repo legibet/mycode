@@ -1,11 +1,12 @@
-"""Code mode: the ``python`` tool.
+"""Code mode: the ``python`` and ``search_tools`` tools.
 
-In code mode the model is given this one tool in place of the others and
-reaches them by writing code that calls them as functions. The code runs in
-Monty, a sandboxed Python interpreter with no file, network or process access
-of its own, and every function call in it is a nested tool call made through
+In code mode the model is given ``python`` in place of other tools and reaches
+them by writing code that calls them as functions. The code runs in Monty, a
+sandboxed Python interpreter with no file, network or process access of its
+own, and every function call in it is a nested tool call made through
 ``ToolContext.start_call``: it passes the agent's hooks, has its own events,
-and ends with the code that made it.
+and ends with the code that made it. ``search_tools`` gives the model the
+signatures of the functions that ``python`` does not list.
 """
 
 from __future__ import annotations
@@ -19,7 +20,9 @@ import re
 import textwrap
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from pydantic_monty import (
     AsyncMonty,
@@ -32,6 +35,7 @@ from pydantic_monty import (
 
 from mycode.messages import ImageBlock, text_block
 from mycode.tools import ToolContext, ToolExecutionResult, ToolSpec, tool
+from mycode_cli.workspace import CliDeps
 
 _LIMITS: ResourceLimits = {
     # Time spent running the code itself; waiting for a tool call does not count.
@@ -41,7 +45,7 @@ _LIMITS: ResourceLimits = {
     "max_suspensions": 100_000,
 }
 
-# Characters of printed text kept for the model: the first and the last half of it.
+# Characters of printed text kept for the model: the first and the last half of it. Longer text is saved to a file.
 _OUTPUT_LIMIT = 50_000
 _TRACEBACK_LIMIT = 10_000
 # Calls recorded one by one, for the failure report and the UI; later ones are only counted.
@@ -51,20 +55,14 @@ _RECORD_STRING_LIMIT = 2_000
 _RECORDS_LIMIT = 100_000
 _MAX_IMAGES = 8
 _SEARCH_RESULTS = 8
+# Bounds on a module's listing: the functions listed, and the characters of one line.
+_LISTED_FUNCTIONS = 100
+_LISTED_LINE_LIMIT = 120
 
 _STUB_IMPORTS = (
     "from collections.abc import Mapping, Sequence\n"
     "from typing import Any, Literal, NotRequired, TypedDict, overload\n\n"
 )
-
-_SEARCH_TOOLS_STUB = '''\
-def search_tools(query: str, module: str | None = None) -> str:
-    """Find functions in the modules by words in their names and descriptions.
-
-    Returns the signatures of the best matches. An empty query lists every
-    function of `module` with a one-line description.
-    """
-'''
 
 _DESCRIPTION = """\
 Run Python code that calls tools as functions. The functions below exist only inside this code.
@@ -73,7 +71,8 @@ Run Python code that calls tools as functions. The functions below exist only in
 independent calls together with `await asyncio.gather(a(), b())`. `gather` takes no keyword arguments, and \
 `asyncio` has no tasks, timeouts or semaphores.
 - The result is what the code prints, followed by the value of its last expression. Print or return \
-only what you need to read.
+only what you need to read. Of more than 50,000 characters you get the start and the end, and the path of \
+a file that holds them all.
 - Every run starts a new interpreter: no variables carry over from earlier calls.
 - The code is type-checked against the signatures before it runs. When the check fails, nothing is executed.
 - A tool call that fails raises `RuntimeError` with the tool's error text. When the code fails, the calls \
@@ -81,13 +80,19 @@ it already made are not undone; the result lists them. To let one call of a `gat
 `async def` that catches the error.
 - Await every call. A call still pending when the code ends is cancelled.
 - The interpreter is a sandboxed subset of Python with no file, network or process access and no \
-third-party packages, so all of that goes through the functions. Standard modules such as `json`, `re`, \
-`math`, `datetime`, `collections` and `itertools` can be imported.
+third-party packages: the code reaches nothing outside it except through the functions. Standard modules \
+such as `json`, `re`, `math`, `datetime`, `collections` and `itertools` can be imported.
 """
 
 _MODULES_DESCRIPTION = """\
 Modules. Import one to call its functions, for example `from {example} import <function>`. Their signatures \
-are not listed: get them from `search_tools` first.
+are not listed: get them from the search_tools tool before you write the code.
+"""
+
+_SEARCH_DESCRIPTION = """\
+Find functions in the modules of the python tool by words in their names and descriptions. Returns the \
+signatures of the best matches, each under the line that imports it. An empty query lists the modules, or \
+the functions of `module` with a one-line description.\
 """
 
 
@@ -100,8 +105,8 @@ are not listed: get them from `search_tools` first.
 class ToolModule:
     """Tools that the code imports as one Python module.
 
-    Their signatures are not shown to the model up front; it finds them with
-    ``search_tools``.
+    Their signatures are not shown to the model up front; it gets them from
+    the ``search_tools`` tool.
     """
 
     # The Python module name.
@@ -430,10 +435,14 @@ def _search_tools(modules: Mapping[str, _Module], query: str, module: str | None
     if not terms:
         if module is None:
             return "\n".join(f"{m.name}: {m.description} ({len(m.functions)} functions)" for m in searched)
-        return "\n".join(
-            f"{function.name}: {_first_line(function.spec.description)}"
-            for function in modules[module].functions.values()
-        )
+        functions = list(modules[module].functions.values())
+        lines = [
+            _brief_text(f"{function.name}: {_first_line(function.spec.description)}", _LISTED_LINE_LIMIT)
+            for function in functions[:_LISTED_FUNCTIONS]
+        ]
+        if (more := len(functions) - _LISTED_FUNCTIONS) > 0:
+            lines.append(f"{more} more functions not listed; search the module with words.")
+        return "\n".join(lines)
 
     scored: list[tuple[int, str, _Module, _Function]] = []
     for candidate in searched:
@@ -475,11 +484,13 @@ class _Call:
 class _Run:
     """The state of one ``python`` call."""
 
-    ctx: ToolContext[Any]
+    ctx: ToolContext[CliDeps]
     # Printed text, bounded as it arrives.
     head: str = ""
     tail: str = ""
     omitted: int = 0
+    # The file that holds all of the printed text, once head and tail no longer do.
+    full_output: Path | None = None
     calls: list[_Call] = field(default_factory=list)
     # Calls made after the recorded ones, by status.
     unrecorded: dict[str, int] = field(default_factory=dict)
@@ -490,6 +501,13 @@ class _Run:
     closed: bool = False
 
     def write(self, text: str) -> None:
+        if self.full_output is None and len(self.head) + len(self.tail) + len(text) > _OUTPUT_LIMIT:
+            self.full_output = self.ctx.deps.tool_output_dir / f"python-{uuid4().hex}.txt"
+            self.full_output.parent.mkdir(parents=True, exist_ok=True)
+            self.full_output.write_text(self.head + self.tail, encoding="utf-8")
+        if self.full_output is not None:
+            with self.full_output.open("a", encoding="utf-8") as file:
+                file.write(text)
         half = _OUTPUT_LIMIT // 2
         room = half - len(self.head)
         if room > 0:
@@ -525,7 +543,8 @@ class _Run:
     def printed(self) -> str:
         if not self.omitted:
             return self.head + self.tail
-        return f"{self.head}\n[... {self.omitted} characters of output omitted ...]\n{self.tail}"
+        notice = f"[... {self.omitted} characters of output omitted. Full output: {self.full_output} ...]"
+        return f"{self.head}\n{notice}\n{self.tail}"
 
     def host_function(self, function: _Function) -> Callable[..., Any]:
         async def call(*args: Any, **kwargs: Any) -> Any:
@@ -680,39 +699,45 @@ def _brief(value: Any, limit: int) -> str:
 
 
 # ---------------------------------------------------------------------------
-# The tool
+# The tools
 # ---------------------------------------------------------------------------
 
 
-def python_tool(
+def python_tools(
     tools: Sequence[ToolSpec], modules: Sequence[ToolModule] = (), *, stubs: Mapping[str, str] | None = None
-) -> ToolSpec:
-    """Build the ``python`` tool, which runs code that calls other tools as functions.
+) -> list[ToolSpec]:
+    """Build the tools the model is given for code mode: ``python``, and with ``modules`` ``search_tools``.
 
-    Each of ``tools`` becomes a global function named after the tool, with its
-    signature in the tool description. ``stubs`` maps such a function's name
-    to Python source that replaces its generated signature, for what a JSON
-    schema cannot say; an entry for a tool that is not given is unused. Each
-    of ``modules`` becomes an importable module, listed in the description by
-    name only; the code finds its functions with ``search_tools``. The
-    description depends only on the arguments, so it stays the same for as
-    long as they do.
+    ``python`` runs code that calls other tools as functions. Each of
+    ``tools`` becomes a global function named after the tool, with its
+    signature in the description of ``python``. ``stubs`` maps such a
+    function's name to Python source that replaces its generated signature,
+    for what a JSON schema cannot say; an entry for a tool that is not given
+    is unused. Each of ``modules`` becomes an importable module, listed in
+    the description by name only; the model gets the signatures of its
+    functions from ``search_tools``. The descriptions depend only on the
+    arguments, so they stay the same for as long as those do.
 
     Hooks and UIs tell the tools apart by name, so the names must be distinct.
     """
 
-    names = ["python", *(spec.name for spec in tools), *(spec.name for m in modules for spec in m.tools.values())]
+    names = [
+        "python",
+        "search_tools",
+        *(spec.name for spec in tools),
+        *(spec.name for m in modules for spec in m.tools.values()),
+    ]
     if len(set(names)) != len(names):
         raise ValueError(f"duplicate tool name in specs: {names}")
 
     global_names: set[str] = set()
     functions: dict[str, _Function] = {}
     for spec in tools:
-        if not _is_identifier(spec.name) or spec.name == "search_tools":
+        if not _is_identifier(spec.name):
             raise ValueError(f"tool name {spec.name!r} cannot be a function name in the code")
         functions[spec.name] = _function(spec.name, spec, global_names, (stubs or {}).get(spec.name))
 
-    reserved = {"search_tools", *functions}
+    reserved = set(functions)
     known: dict[str, _Module] = {}
     for module in modules:
         if module.name in reserved:
@@ -727,24 +752,18 @@ def python_tool(
             functions={name: _function(name, spec, module_names) for name, spec in module.tools.items()},
         )
 
-    shown = [function.stub for function in functions.values()]
-    checked = [function.check for function in functions.values()]
-    if known:
-        shown.append(_SEARCH_TOOLS_STUB)
-        checked.append(_SEARCH_TOOLS_STUB)
-    check_stubs = _STUB_IMPORTS + "\n".join(checked)
+    check_stubs = _STUB_IMPORTS + "\n".join(function.check for function in functions.values())
     description = _DESCRIPTION
-    if shown:
-        description += "\nFunctions:\n\n```python\n" + "\n".join(shown) + "```\n"
+    if functions:
+        shown = "\n".join(function.stub for function in functions.values())
+        description += f"\nFunctions:\n\n```python\n{shown}```\n"
     if known:
         description += "\n" + _MODULES_DESCRIPTION.format(example=next(iter(known)))
         description += "".join(f"- `{module.name}`: {module.description}\n" for module in known.values())
 
-    async def python(ctx: ToolContext[Any], description: str, code: str) -> ToolExecutionResult:
+    async def python(ctx: ToolContext[CliDeps], description: str, code: str) -> ToolExecutionResult:
         run = _Run(ctx)
         lookup: dict[str, Callable[..., Any]] = {name: run.host_function(f) for name, f in functions.items()}
-        if known:
-            lookup["search_tools"] = lambda query, module=None: _search_tools(known, query, module)
 
         def loader(module: _Module) -> Callable[[], Awaitable[ExternalModule]]:
             async def load() -> ExternalModule:
@@ -806,7 +825,7 @@ def python_tool(
         run.write_value(value)
         return run.result(run.report("Calls cancelled because the code did not await them:", only="cancelled"))
 
-    return tool(
+    python_tool = tool(
         python,
         name="python",
         description=description,
@@ -816,6 +835,22 @@ def python_tool(
         },
         streams_output=True,
     )
+    if not known:
+        return [python_tool]
+
+    def search_tools(query: str, module: str | None = None) -> str:
+        return _search_tools(known, query, module)
+
+    search_tool = tool(
+        search_tools,
+        description=_SEARCH_DESCRIPTION,
+        parameters={
+            "query": "Words to look for, separated by spaces. Empty to list.",
+            "module": "The module to search or list. All modules when omitted.",
+        },
+        parallel_safe=True,
+    )
+    return [python_tool, search_tool]
 
 
-__all__ = ["ToolModule", "python_tool"]
+__all__ = ["ToolModule", "python_tools"]

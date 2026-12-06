@@ -52,6 +52,7 @@ _TOOL_SUMMARIES = {
     "webfetch": ("WebFetch", "url"),
     "websearch": ("WebSearch", "query"),
     "python": ("Python", "description"),
+    "search_tools": ("SearchTools", "query"),
 }
 
 _DESCRIPTION = (

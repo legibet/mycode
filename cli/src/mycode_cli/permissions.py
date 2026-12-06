@@ -35,6 +35,7 @@ _LEVEL_RANK: dict[PermissionLevel, int] = {"readonly": 0, "safe": 1, "standard":
 # the tier of its server; other tools are ``yolo``.
 _TOOL_LOWEST_LEVEL: dict[str, PermissionLevel] = {
     "python": "readonly",
+    "search_tools": "readonly",
     "read": "readonly",
     "bash": "readonly",
     "write": "safe",
@@ -196,6 +197,9 @@ def classify_tool(
     if name == "python":
         # Running code has no effect of its own; each call the code makes is checked.
         return PermissionCheck("readonly", str(ctx.tool_input.get("description") or "").strip())
+
+    if name == "search_tools":
+        return PermissionCheck("readonly", str(ctx.tool_input.get("query") or "").strip())
 
     if _mcp_server(ctx.tool_name) is not None:
         # The hook context holds the input as read-only mappings, which are not JSON objects to ``json``.

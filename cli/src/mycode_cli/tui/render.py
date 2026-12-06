@@ -80,6 +80,7 @@ _BUILTIN_TOOLS: dict[str, tuple[str, str]] = {
     "websearch": ("WebSearch", "query"),
     "agent": ("Agent", "description"),
     "python": ("Python", "description"),
+    "search_tools": ("SearchTools", "query"),
 }
 # MCP tools are named ``mcp__<server>__<tool>``.
 _MCP_PREFIX = "mcp__"

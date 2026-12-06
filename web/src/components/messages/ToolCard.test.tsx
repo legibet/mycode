@@ -351,6 +351,18 @@ describe("ToolCard python", () => {
   });
 });
 
+describe("ToolCard search_tools", () => {
+  it("previews the query and the module it searched", () => {
+    render(
+      <ToolCard id="call-1" name="search_tools" args={{ query: "issue", module: "mcp_github" }} />,
+    );
+
+    expect(
+      screen.getByRole("button", { name: "search_toolsmcp_github: issue" }),
+    ).toBeInTheDocument();
+  });
+});
+
 describe("ToolCard MCP tools", () => {
   it("names the server and the tool", () => {
     render(<ToolCard id="call-1" name="mcp__github__list_issues" args={{ repo: "a/b" }} />);

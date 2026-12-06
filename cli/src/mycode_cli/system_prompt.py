@@ -56,7 +56,7 @@ You are mycode, a coding agent working in the user's workspace.
 """
 
 _DIRECT_CALLS = "- Issue independent tool calls together in one response."
-# In code mode bash, read, edit and write are functions in the code given to the python tool.
+# In full code mode bash, read, edit and write are functions in the code given to the python tool.
 _CODE_CALLS = """\
 - These tools are functions in the code you give the python tool. Put the steps that belong together in one \
 piece of code, and run independent calls together with asyncio.gather.\
@@ -68,13 +68,13 @@ piece of code, and run independent calls together with asyncio.gather.\
 # ---------------------------------------------------------------------
 
 
-def build_system_prompt(cwd: str, skills: list[Skill], *, codemode: bool = False) -> str:
+def build_system_prompt(cwd: str, skills: list[Skill], *, full_codemode: bool = False) -> str:
     """Build the full runtime system prompt for the workspace ``cwd`` and its discovered ``skills``.
 
-    With ``codemode`` it tells the model that its tools are called from code.
+    With ``full_codemode`` it tells the model that the tools it names are called from code.
     """
 
-    parts = [_BASE_PROMPT.format(calls=_CODE_CALLS if codemode else _DIRECT_CALLS)]
+    parts = [_BASE_PROMPT.format(calls=_CODE_CALLS if full_codemode else _DIRECT_CALLS)]
 
     instructions_prompt = load_instructions_prompt(cwd)
     if instructions_prompt:
