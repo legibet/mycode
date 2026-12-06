@@ -260,10 +260,6 @@ describe("ToolCard python", () => {
   const args = {
     description: "Fix the typo",
     code: "await edit(path='a.py', edits=edits)\nprint('done')",
-    inputs: [
-      { name: "note", value: "short" },
-      { name: "content", value: "line one\nline two\nline three" },
-    ],
   };
   const child = (id: string, name: string, input: Record<string, unknown>, pending = false) => ({
     type: "tool_use" as const,
@@ -286,7 +282,7 @@ describe("ToolCard python", () => {
     child("py/4", "bash", { command: "make" }, true),
   ];
 
-  it("titles the row with its description and opens to code, inputs, calls and output", async () => {
+  it("titles the row with its description and opens to code, calls and output", async () => {
     const user = userEvent.setup();
     render(
       <ToolCard
@@ -307,13 +303,6 @@ describe("ToolCard python", () => {
 
     // Highlighting splits the code into tokens.
     expect(document.body).toHaveTextContent("print('done')");
-    expect(screen.getByText("short")).toBeInTheDocument();
-    // A long input shows its first line until opened.
-    expect(screen.getByText("line one")).toBeInTheDocument();
-    expect(screen.getByText("3 lines")).toBeInTheDocument();
-    expect(screen.queryByText(/line three/)).not.toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: /content/ }));
-    expect(screen.getByText(/line three/)).toBeInTheDocument();
 
     for (const path of ["a.py", "b.py", "c.py"]) {
       expect(screen.getByRole("button", { name: `read${path}` })).toBeInTheDocument();

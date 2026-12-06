@@ -316,12 +316,12 @@ async def test_code_calls_tools_and_returns_prints_and_the_last_expression(tmp_p
         "import asyncio\n"
         'a, b = await asyncio.gather(load("a"), load(name="b"))\n'
         "print(a)\n"
-        'await save("c", text)\n'
+        'await save("c", "hi")\n'
         "[a, b]"
     )
     agent = _agent(tmp_path, [load, save])
 
-    events = await _chat(agent, _python(code, inputs=[{"name": "text", "value": 'say "hi"\\n'}]))
+    events = await _chat(agent, _python(code))
 
     nested = [event for event in events if getattr(event, "parent_tool_use_id", None) == "call_1"]
     assert [event.tool_call["name"] for event in nested if isinstance(event, ToolStartEvent)] == [
@@ -339,7 +339,7 @@ async def test_code_calls_tools_and_returns_prints_and_the_last_expression(tmp_p
             {"name": "load", "input": {"name": "b"}, "output": "note b", "is_error": False, "metadata": None},
             {
                 "name": "save",
-                "input": {"name": "c", "text": 'say "hi"\\n'},
+                "input": {"name": "c", "text": "hi"},
                 "output": "saved c",
                 "is_error": False,
                 "metadata": None,
@@ -351,6 +351,12 @@ async def test_code_calls_tools_and_returns_prints_and_the_last_expression(tmp_p
     }
 
 
+async def test_asyncio_needs_no_import() -> None:
+    result = await _run([load], 'await asyncio.gather(load("a"), load("b"))')
+
+    assert result.output == '["note a", "note b"]'
+
+
 async def test_code_that_fails_the_check_does_not_run() -> None:
     result = await _run([load, save], 'await save("a", "text")\nawait load(1)')
 
@@ -359,6 +365,61 @@ async def test_code_that_fails_the_check_does_not_run() -> None:
     assert result.metadata is not None
     assert result.metadata["calls"] == []
     assert result.metadata["error"].startswith("main.py:2:")
+
+
+_PATCH = replace(
+    _spec(
+        "patch",
+        {
+            "type": "object",
+            "properties": {
+                "changes": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {"old": {"type": "string"}, "new": {"type": "string"}},
+                        "required": ["old", "new"],
+                    },
+                },
+                "mode": {"enum": ["fast", "safe"]},
+            },
+            "required": ["changes"],
+        },
+    ),
+    output_schema={"type": "object", "properties": {"applied": {"type": "integer"}}, "required": ["applied"]},
+)
+
+
+async def test_the_check_takes_arguments_that_went_through_variables() -> None:
+    # The checker infers list[dict[str, str]] here, which is not the list of TypedDicts shown.
+    code = (
+        'changes = [{"old": old, "new": new} for old, new in [("a", "b")]]\n'
+        'for mode in ["safe"]:\n'
+        "    await patch(changes, mode=mode)\n"
+    )
+
+    result = await _run([_PATCH], code)
+
+    assert "changes: list[PatchChanges]" in python_tool([_PATCH]).description
+    assert result.metadata is not None
+    assert result.metadata["calls"][0]["input"] == {"changes": [{"old": "a", "new": "b"}], "mode": "safe"}
+
+
+@pytest.mark.parametrize(
+    "code",
+    ['await patch("ab")', 'await patch([], mode="quick")', 'await patch([], style="safe")', "await patch()"],
+)
+async def test_the_check_still_refuses_a_call_the_signature_cannot_take(code: str) -> None:
+    result = await _run([_PATCH], code)
+
+    assert result.output.startswith("The code did not pass the check and nothing was executed.")
+
+
+async def test_the_check_holds_a_result_to_its_exact_type() -> None:
+    result = await _run([_PATCH], '(await patch([]))["count"]')
+
+    assert result.output.startswith("The code did not pass the check and nothing was executed.")
+    assert '"count"' in result.output
 
 
 async def test_a_failed_call_raises_and_an_uncaught_failure_lists_the_calls_made() -> None:

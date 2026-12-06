@@ -32,7 +32,6 @@ import {
   getJobOutput,
   getPreview,
   getReadHint,
-  getScriptInputs,
   getWriteHint,
   type ToolArgs,
   type ToolMeta,
@@ -407,8 +406,8 @@ const PYTHON_LIVE_CALLS = 3;
 
 /**
  * A `python` call, titled by the description the model gave it. It opens to
- * the code, its inputs, the calls the code made as rows of their own, and
- * what the code printed; while it runs, to its latest calls and live output.
+ * the code, the calls the code made as rows of their own, and what the code
+ * printed; while it runs, to its latest calls and live output.
  */
 function PythonCard({
   args,
@@ -420,7 +419,6 @@ function PythonCard({
   omittedCalls = 0,
 }: Omit<ToolCardProps, "id" | "name">) {
   const code = asString(args?.["code"]);
-  const inputs = getScriptInputs(args);
   const display = typeof finalOutput === "string" ? finalOutput : (output ?? "");
   const total = calls.length + omittedCalls;
   const shownCalls = pending ? calls.slice(-PYTHON_LIVE_CALLS) : calls;
@@ -444,13 +442,6 @@ function PythonCard({
       <div className="flex flex-col gap-2">
         {showCode && code && (
           <ToolSurface head={<HighlightedCode code={code} language="python" />} />
-        )}
-        {showCode && inputs.length > 0 && (
-          <ToolSurface
-            head={inputs.map((input) => (
-              <ScriptInput key={input.name} name={input.name} value={input.value} />
-            ))}
-          />
         )}
         {shownCalls.length > 0 && (
           <div className="flex flex-col gap-2">
@@ -477,50 +468,6 @@ function PythonCard({
         {display && <ToolSurface body={display} followTail={pending} />}
       </div>
     </ToolRow>
-  );
-}
-
-// A longer input, or one of several lines, shows its first line until opened.
-const INPUT_PREVIEW_CHARS = 80;
-
-/** One of a script's inputs: `name = value`. */
-function ScriptInput({ name, value }: { name: string; value: string }) {
-  const [open, setOpen] = useState(false);
-  const lines = value.split("\n").length;
-  const label = (
-    <span className="shrink-0 whitespace-pre">
-      <span className="text-primary/80">{name}</span>
-      <span className="text-muted-foreground/60"> = </span>
-    </span>
-  );
-
-  if (lines === 1 && value.length <= INPUT_PREVIEW_CHARS) {
-    return (
-      <div className="flex min-w-0">
-        {label}
-        <span className="min-w-0 break-all whitespace-pre-wrap text-foreground/75">{value}</span>
-      </div>
-    );
-  }
-
-  return (
-    <div>
-      <button
-        type="button"
-        aria-expanded={open}
-        onClick={() => setOpen(!open)}
-        className="flex w-full min-w-0 cursor-pointer items-baseline rounded-sm text-left focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none focus-visible:ring-inset"
-      >
-        {label}
-        {!open && (
-          <span className="min-w-0 truncate text-foreground/75">{value.split("\n", 1)[0]}</span>
-        )}
-        <span className="ml-2 shrink-0 text-xs text-muted-foreground/60 tabular-nums">
-          {lines > 1 ? `${lines} lines` : `${value.length} chars`}
-        </span>
-      </button>
-      {open && <div className="break-all whitespace-pre-wrap text-foreground/75">{value}</div>}
-    </div>
   );
 }
 

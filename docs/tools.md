@@ -12,18 +12,20 @@ With `codemode: true` (`docs/config.md`) the model is given `python` and `agent`
 - Each MCP server is a module `mcp_<server>`, listed there by name and description. The code gets a function's signature from `search_tools(query, module=None)` and imports it. An empty query lists the modules, or the functions of `module`.
 - Each call the code makes is a nested call (`docs/sdk.md`, Nested calls): the permission policy checks it with its real arguments, and the TUI and web UI show it as a row under the `python` call.
 
-`python` takes `description`, which UIs show as the call's title, `code`, and `inputs`: `{name, value}` strings bound as variables, so long text needs no escaping in the code.
+`python` takes `description`, which UIs show as the call's title, and `code`.
 
 `python_tool(tools, modules, stubs=...)` in `codemode.py` builds the tool. `runtime._new_agent` gives it the local tools and one `ToolModule` per MCP server. Tool names must be distinct, because hooks, permissions and UIs identify a tool by name.
 
 **Signatures.** A signature is generated from the tool's `input_schema`: required parameters first, objects as `TypedDict` classes, `enum` as `Literal`, additional properties as `**kwargs`. The return type is `str`, or the type of the tool's `output_schema`. A stub replaces the generated signature with Python source, for what a schema cannot say: `TOOL_STUBS` in `tools.py` gives `bash` a pair of `@overload` signatures, because its return type depends on `background`. A stub must define only `async def <name>`, with the parameters of the input schema.
+
+**What the check requires.** The type checker holds a result to the signature the model reads, and an argument to less: any mapping for an object and any sequence for an array. A dict that reaches a call through a variable is inferred as `dict[str, str]`, which is not a `TypedDict`, so the exact types would refuse code that runs. What is in the dict is then checked only when the call is made, after the calls before it: a local tool validates its input, and an MCP tool's input goes to its server as it is. A stub is checked as written.
 
 **What code receives.** A call returns the result's `value` when it has one, otherwise its `output`. A failed result without a value raises `RuntimeError(output)`.
 
 **A run.**
 
 - The code is type-checked against the signatures first. When the check fails, nothing is executed and the diagnostics are the result.
-- Each run starts a new interpreter: Monty (`pydantic-monty`), a sandboxed Python with no file, network or process access.
+- Each run starts a new interpreter: Monty (`pydantic-monty`), a sandboxed Python with no file, network or process access. `asyncio` is imported before the code runs. Monty's `asyncio` has `gather` without keyword arguments, `sleep` and `run`, and no tasks, timeouts or semaphores.
 - Limits: 30 seconds of the code's own running time, not counting the time spent waiting for calls, 256 MiB of memory, and 50,000 characters of printed text, kept as the first and last half.
 - The calls end with the code. A call the code never awaited, or one still running when the code fails, is cancelled.
 

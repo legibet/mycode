@@ -21,7 +21,6 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from pydantic import BaseModel
 from pydantic_monty import (
     AsyncMonty,
     ExternalModule,
@@ -53,7 +52,10 @@ _RECORDS_LIMIT = 100_000
 _MAX_IMAGES = 8
 _SEARCH_RESULTS = 8
 
-_STUB_IMPORTS = "from typing import Any, Literal, NotRequired, TypedDict, overload\n\n"
+_STUB_IMPORTS = (
+    "from collections.abc import Mapping, Sequence\n"
+    "from typing import Any, Literal, NotRequired, TypedDict, overload\n\n"
+)
 
 _SEARCH_TOOLS_STUB = '''\
 def search_tools(query: str, module: str | None = None) -> str:
@@ -67,20 +69,20 @@ def search_tools(query: str, module: str | None = None) -> str:
 _DESCRIPTION = """\
 Run Python code that calls tools as functions. The functions below exist only inside this code.
 
-- The code is an async script: use `await` at the top level. Run independent calls together with \
-`asyncio.gather` (after `import asyncio`).
+- The code is an async script: use `await` at the top level. `asyncio` is already imported: run \
+independent calls together with `await asyncio.gather(a(), b())`. `gather` takes no keyword arguments, and \
+`asyncio` has no tasks, timeouts or semaphores.
 - The result is what the code prints, followed by the value of its last expression. Print or return \
 only what you need to read.
 - Every run starts a new interpreter: no variables carry over from earlier calls.
 - The code is type-checked against the signatures before it runs. When the check fails, nothing is executed.
 - A tool call that fails raises `RuntimeError` with the tool's error text. When the code fails, the calls \
-it already made are not undone; the result lists them.
+it already made are not undone; the result lists them. To let one call of a `gather` fail, wrap it in an \
+`async def` that catches the error.
 - Await every call. A call still pending when the code ends is cancelled.
 - The interpreter is a sandboxed subset of Python with no file, network or process access and no \
-third-party packages, so all of that goes through the functions. Standard modules such as `asyncio`, \
-`json`, `re`, `math`, `datetime`, `collections` and `itertools` can be imported.
-- Pass long or multi-line text, such as file content, in `inputs` instead of writing it as a string \
-literal. Each input is a `str` variable in the code and needs no escaping.
+third-party packages, so all of that goes through the functions. Standard modules such as `json`, `re`, \
+`math`, `datetime`, `collections` and `itertools` can be imported.
 """
 
 _MODULES_DESCRIPTION = """\
@@ -116,8 +118,10 @@ class _Function:
 
     name: str
     spec: ToolSpec
-    # Its signature and docstring, with the TypedDicts they use: for the model and the type checker.
+    # Its signature and docstring, with the TypedDicts they use: what the model reads.
     stub: str
+    # Its signature for the type checker, with looser parameter types than ``stub`` shows (``_Types``).
+    check: str
     # Parameter names a script may pass by position, in order.
     positional: tuple[str, ...]
     # Python parameter name -> property of the tool's input schema.
@@ -148,11 +152,19 @@ class _Types:
     Object schemas become TypedDict classes, collected in ``classes``. Their
     names start with ``prefix`` and stay out of ``taken``, the names already
     used in the namespace the function lives in.
+
+    With ``loose`` the types are those the type checker requires of an
+    argument: any mapping for an object and any sequence for an array. A dict
+    that reaches a call through a variable is inferred as ``dict[str, str]``,
+    which is no TypedDict, so the exact types would refuse code that runs.
+    What is in the dict is then checked only when the call is made: by the
+    tool, or for an MCP tool by its server.
     """
 
-    def __init__(self, prefix: str, taken: set[str]) -> None:
+    def __init__(self, prefix: str, taken: set[str], *, loose: bool = False) -> None:
         self.prefix = prefix
         self.taken = taken
+        self.loose = loose
         self.classes: list[str] = []
         self._refs: dict[tuple[int, str], tuple[str, ...]] = {}
 
@@ -194,9 +206,10 @@ class _Types:
             case "null":
                 return ("None",)
             case "array":
-                return (f"list[{_union(self.of(schema.get('items'), name, root, refs))}]",)
+                items = _union(self.of(schema.get("items"), name, root, refs))
+                return (f"Sequence[{items}]" if self.loose else f"list[{items}]",)
             case "object":
-                return (self._object(schema, name, root, refs),)
+                return ("Mapping[str, Any]" if self.loose else self._object(schema, name, root, refs),)
         return ("Any",)
 
     def _object(self, schema: Mapping[str, Any], name: str, root: Mapping[str, Any], refs: tuple[str, ...]) -> str:
@@ -329,13 +342,16 @@ def _function(name: str, spec: ToolSpec, taken: set[str], stub: str | None = Non
             ]
         )
         positional = tuple(arg.arg for arg in definitions[0].args.args)
-        return _Function(name, spec, source.strip() + "\n", positional, same)
+        source = source.strip() + "\n"
+        return _Function(name, spec, source, source, positional, same)
 
-    types = _Types(_camel(name), taken)
+    types, loose = _Types(_camel(name), taken), _Types(_camel(name), taken, loose=True)
     required = set(inputs.get("required") or ())
     properties: dict[str, str] = {}
     unset_by_none: set[str] = set()
-    parameters: list[str] = []
+    # The parameters as the model reads them and as the type checker holds a call to them.
+    shown: list[str] = []
+    checked: list[str] = []
     # Required parameters first, as Python needs.
     for prop in sorted(schemas, key=lambda prop: prop not in required):
         parameter = re.sub(r"\W", "_", prop)
@@ -348,31 +364,48 @@ def _function(name: str, spec: ToolSpec, taken: set[str], stub: str | None = Non
         schema = schemas[prop]
         members = types.of(schema, prop, root)
         default = schema.get("default") if isinstance(schema, Mapping) else None
-        if prop in required:
-            parameters.append(f"{parameter}: {_union(members)}")
-        elif isinstance(default, (str, int, float, bool)):
-            parameters.append(f"{parameter}: {_union(members)} = {_constant(default)}")
-        else:
-            if not {"Any", "None"} & set(members):
-                unset_by_none.add(parameter)
-            parameters.append(f"{parameter}: {_union([*members, 'None'])} = None")
+        # What an optional parameter adds to its type and to its declaration.
+        none: tuple[str, ...] = ()
+        value = ""
+        if prop not in required:
+            if isinstance(default, (str, int, float, bool)):
+                value = f" = {_constant(default)}"
+            else:
+                if not {"Any", "None"} & set(members):
+                    unset_by_none.add(parameter)
+                none, value = ("None",), " = None"
+        shown.append(f"{parameter}: {_union([*members, *none])}{value}")
+        checked.append(f"{parameter}: {_union([*loose.of(schema, prop, root), *none])}{value}")
     extra = inputs.get("additionalProperties")
     open_ = extra not in (None, False)
     if open_:
         rest = "kwargs"
         while rest in properties:
             rest += "_"
-        parameters.append(f"**{rest}: {'Any' if extra is True else _union(types.of(extra, rest, root))}")
+        shown.append(f"**{rest}: {'Any' if extra is True else _union(types.of(extra, rest, root))}")
+        checked.append(f"**{rest}: {'Any' if extra is True else _union(loose.of(extra, rest, root))}")
 
     result = "str"
     if spec.output_schema is not None:
         result = _union(types.of(spec.output_schema, "result", spec.output_schema))
-    signature = f"async def {name}({', '.join(parameters)}) -> {result}:"
-    if len(signature) > 100:
-        signature = f"async def {name}(\n" + "".join(f"    {p},\n" for p in parameters) + f") -> {result}:"
+
+    def signature(parameters: list[str]) -> str:
+        line = f"async def {name}({', '.join(parameters)}) -> {result}:"
+        if len(line) > 100:
+            line = f"async def {name}(\n" + "".join(f"    {p},\n" for p in parameters) + f") -> {result}:"
+        return line
+
     docstring = textwrap.indent(_docstring(spec.description, schemas, properties), "    ")
-    source = "\n".join([*types.classes, signature, docstring])
-    return _Function(name, spec, source + "\n", tuple(properties), properties, frozenset(unset_by_none), open_)
+    return _Function(
+        name,
+        spec,
+        stub="\n".join([*types.classes, signature(shown), docstring]) + "\n",
+        check="\n".join([*types.classes, signature(checked) + " ..."]) + "\n",
+        positional=tuple(properties),
+        properties=properties,
+        unset_by_none=frozenset(unset_by_none),
+        open=open_,
+    )
 
 
 @dataclass(frozen=True)
@@ -382,8 +415,10 @@ class _Module:
     functions: Mapping[str, _Function]
 
     @property
-    def stubs(self) -> str:
-        return _STUB_IMPORTS + "\n".join(function.stub for function in self.functions.values())
+    def check(self) -> str:
+        """The module as the type checker sees it."""
+
+        return _STUB_IMPORTS + "\n".join(function.check for function in self.functions.values())
 
 
 def _search_tools(modules: Mapping[str, _Module], query: str, module: str | None = None) -> str:
@@ -649,13 +684,6 @@ def _brief(value: Any, limit: int) -> str:
 # ---------------------------------------------------------------------------
 
 
-class ScriptInput(BaseModel):
-    """One string made available to the code as a variable."""
-
-    name: str
-    value: str
-
-
 def python_tool(
     tools: Sequence[ToolSpec], modules: Sequence[ToolModule] = (), *, stubs: Mapping[str, str] | None = None
 ) -> ToolSpec:
@@ -699,23 +727,20 @@ def python_tool(
             functions={name: _function(name, spec, module_names) for name, spec in module.tools.items()},
         )
 
-    global_stubs = [function.stub for function in functions.values()]
+    shown = [function.stub for function in functions.values()]
+    checked = [function.check for function in functions.values()]
     if known:
-        global_stubs.append(_SEARCH_TOOLS_STUB)
+        shown.append(_SEARCH_TOOLS_STUB)
+        checked.append(_SEARCH_TOOLS_STUB)
+    check_stubs = _STUB_IMPORTS + "\n".join(checked)
     description = _DESCRIPTION
-    if global_stubs:
-        description += "\nFunctions:\n\n```python\n" + "\n".join(global_stubs) + "```\n"
+    if shown:
+        description += "\nFunctions:\n\n```python\n" + "\n".join(shown) + "```\n"
     if known:
         description += "\n" + _MODULES_DESCRIPTION.format(example=next(iter(known)))
         description += "".join(f"- `{module.name}`: {module.description}\n" for module in known.values())
 
-    async def python(
-        ctx: ToolContext[Any], description: str, code: str, inputs: list[ScriptInput] | None = None
-    ) -> ToolExecutionResult:
-        variables = {item.name: item.value for item in inputs or ()}
-        if invalid := [name for name in variables if not _is_identifier(name) or name in reserved]:
-            return ToolExecutionResult(output=f"error: {invalid[0]!r} cannot be the name of an input", is_error=True)
-
+    async def python(ctx: ToolContext[Any], description: str, code: str) -> ToolExecutionResult:
         run = _Run(ctx)
         lookup: dict[str, Callable[..., Any]] = {name: run.host_function(f) for name, f in functions.items()}
         if known:
@@ -726,12 +751,11 @@ def python_tool(
                 # Runs when the code imports the module, also while it is only being type-checked.
                 return ExternalModule(
                     {name: run.host_function(function) for name, function in module.functions.items()},
-                    stubs=module.stubs,
+                    stubs=module.check,
                 )
 
             return load
 
-        check_stubs = _STUB_IMPORTS + "\n".join(global_stubs) + "".join(f"{name}: str\n" for name in variables)
         value = failure = None
         cancelled = False
         try:
@@ -745,7 +769,9 @@ def python_tool(
                     external_modules={name: loader(module) for name, module in known.items()},
                 ) as session,
             ):
-                value = await session.feed_run(code, inputs=variables, external_lookup=lookup, print_callback=run.print)
+                # Fed on its own, so that the lines of the code keep their numbers.
+                await session.feed_run("import asyncio")
+                value = await session.feed_run(code, external_lookup=lookup, print_callback=run.print)
         except MontyTypingError as exc:
             diagnostics = exc.display().strip()
             return run.result(
@@ -787,7 +813,6 @@ def python_tool(
         parameters={
             "description": "What this run does, in a few words. The user sees it as the title of the call.",
             "code": "The Python code to run.",
-            "inputs": "Strings to bind to variables in the code: `name` is the variable, `value` its text.",
         },
         streams_output=True,
     )
