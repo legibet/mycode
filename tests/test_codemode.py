@@ -501,15 +501,45 @@ async def test_modules_are_searched_by_the_model_and_imported_by_the_code() -> N
         return (await search.execute(ToolContext(deps=None), args)).output
 
     assert await found(query="") == "notes_archive: Old notes (2 functions)"
-    assert await found(query="", module="notes_archive") == "find: Load a note.\nstore: Save a note."
     signatures = await found(query="save")
     assert signatures.startswith("# from notes_archive import store\nasync def store(name: str, text: str) -> str:")
     assert "async def find" not in signatures
+    # A module with few functions is listed with their signatures.
+    listing = await found(query="", module="notes_archive")
+    assert listing.startswith("# from notes_archive import find\nasync def find(name: str) -> str:")
+    assert "# from notes_archive import store\nasync def store(name: str, text: str) -> str:" in listing
 
     used = await _run([], 'from notes_archive import find\nawait find("a")', [module])
     assert used.output == "note a"
     assert used.metadata is not None
     assert used.metadata["calls"][0]["name"] == "load"
+
+
+async def test_search_ranks_functions_by_the_words_of_the_query() -> None:
+    def module(name: str, functions: dict[str, str]) -> ToolModule:
+        specs = {
+            function: replace(load, name=f"{name}_{function}", description=description)
+            for function, description in functions.items()
+        }
+        return ToolModule(name, "", specs)
+
+    browser = module("mcp_browser", {"handoff": "Hand a tab to the user.", "screenshot": "Capture the tab."})
+    github = module("mcp_github", {"listIssues": "List what is open.", "get_commit": "Get a commit."})
+    linear = module("mcp_linear", {"list_issues": "List the tickets."})
+    search = python_tools([], [browser, github, linear])[1]
+
+    async def found(query: str) -> list[str]:
+        output = (await search.execute(ToolContext(deps=None), {"query": query})).output
+        return [line.removeprefix("# from ") for line in output.split("\n") if line.startswith("# from ")]
+
+    # Whole words count, not letters inside one: "a" and "of" are in "handoff".
+    assert (await found("take a screenshot of the page"))[0] == "mcp_browser import screenshot"
+    # A name is searched by the words it is made of, and a word by its start.
+    assert await found("issue") == ["mcp_github import listIssues", "mcp_linear import list_issues"]
+    assert await found("iss") == []
+    # A word of the module's name tells its functions from those of another module.
+    assert (await found("linear issues"))[0] == "mcp_linear import list_issues"
+    assert (await found("github issues"))[0] == "mcp_github import listIssues"
 
 
 async def test_the_listing_of_a_large_module_is_bounded() -> None:

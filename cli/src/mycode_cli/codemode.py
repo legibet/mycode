@@ -16,6 +16,7 @@ import asyncio
 import functools
 import json
 import keyword
+import math
 import re
 import textwrap
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
@@ -55,7 +56,7 @@ _RECORD_STRING_LIMIT = 2_000
 _RECORDS_LIMIT = 100_000
 _MAX_IMAGES = 8
 _SEARCH_RESULTS = 8
-# Bounds on a module's listing: the functions listed, and the characters of one line.
+# Bounds on the listing of a module with more functions than that: the functions listed, and the characters of one line.
 _LISTED_FUNCTIONS = 100
 _LISTED_LINE_LIMIT = 120
 
@@ -95,7 +96,7 @@ Import a module with `from {example} import <function>`. Signatures are not list
 _SEARCH_DESCRIPTION = """\
 Find functions in the modules of the `python` tool by words in their names and descriptions. It returns the \
 signatures of the best matches, each under its import line. Pass an empty query to list all modules, or pass \
-an empty query with `module` to list that module's functions.\
+an empty query with `module` to list that module's functions, with their signatures when there are few.\
 """
 
 
@@ -433,36 +434,66 @@ def _search_tools(modules: Mapping[str, _Module], query: str, module: str | None
     if module is not None and module not in modules:
         return f"No module named {module!r}. Modules: {', '.join(modules)}"
     searched = [modules[module]] if module is not None else list(modules.values())
-    terms = query.lower().split()
+    functions = [(found, function) for found in searched for function in found.functions.values()]
 
-    if not terms:
-        if module is None:
-            return "\n".join(f"{m.name}: {m.description} ({len(m.functions)} functions)" for m in searched)
-        functions = list(modules[module].functions.values())
+    terms = sorted(_words(query))
+    if terms:
+        functions = _ranked(functions, terms)
+        if not functions:
+            return f"No function matches {query!r}. Use fewer or other words, or list a module with an empty query."
+    elif module is None:
+        return "\n".join(f"{m.name}: {m.description} ({len(m.functions)} functions)" for m in searched)
+    elif len(functions) > _SEARCH_RESULTS:
+        # More functions than a search returns: one line each.
         lines = [
             _brief_text(f"{function.name}: {_first_line(function.spec.description)}", _LISTED_LINE_LIMIT)
-            for function in functions[:_LISTED_FUNCTIONS]
+            for _, function in functions[:_LISTED_FUNCTIONS]
         ]
         if (more := len(functions) - _LISTED_FUNCTIONS) > 0:
             lines.append(f"{more} more functions not listed; search the module with words.")
         return "\n".join(lines)
 
-    scored: list[tuple[int, str, _Module, _Function]] = []
-    for candidate in searched:
-        for function in candidate.functions.values():
-            name, description = function.name.lower(), function.spec.description.lower()
-            # A word in the name counts more than one in the description.
-            score = sum(2 * (term in name) + (term in description) for term in terms)
-            if score:
-                scored.append((score, function.name, candidate, function))
-    if not scored:
-        return f"No function matches {query!r}. Use fewer or other words, or list a module with an empty query."
-    scored.sort(key=lambda item: (-item[0], item[1]))
-    parts = [f"# from {found.name} import {function.name}\n{function.stub}" for _, _, found, function in scored]
-    more = len(parts) - _SEARCH_RESULTS
-    if more > 0:
+    # The matches, or every function of a module that has few, with their signatures.
+    parts = [f"# from {found.name} import {function.name}\n{function.stub}" for found, function in functions]
+    if (more := len(parts) - _SEARCH_RESULTS) > 0:
         parts[_SEARCH_RESULTS:] = [f"# {more} more matches not shown; use more specific words."]
     return "\n".join(parts)
+
+
+def _words(text: str) -> set[str]:
+    """The words of ``text`` in lower case; a name in snake or camel case gives the words it is made of."""
+
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text).lower()
+    # A letter outside ASCII is a word of its own: Chinese has no spaces between words.
+    return set(re.findall(r"[a-z0-9]+|[^\W\x00-\x7f]", spaced))
+
+
+def _ranked(functions: list[tuple[_Module, _Function]], terms: list[str]) -> list[tuple[_Module, _Function]]:
+    """Those of ``functions`` that a term is found in, best first.
+
+    A term is found in a text that has it as a word, or that has a longer word
+    starting with it when the term has four letters or more ("issue" finds
+    "issues"). A term in the function's name counts twice, one in its
+    description or in the name of its module once.
+    """
+
+    def has(words: set[str], term: str) -> bool:
+        return term in words or (len(term) >= 4 and any(word.startswith(term) for word in words))
+
+    texts = [
+        (_words(function.name), _words(function.spec.description) | _words(module.name))
+        for module, function in functions
+    ]
+    scores = [0.0] * len(functions)
+    for term in terms:
+        counts = [2 * has(name, term) + has(rest, term) for name, rest in texts]
+        found = sum(count > 0 for count in counts)
+        # A term found in few functions tells them apart, one found in most does not: the IDF of BM25.
+        weight = math.log(1 + (len(functions) - found + 0.5) / (found + 0.5))
+        for index, count in enumerate(counts):
+            scores[index] += count * weight
+    order = sorted(range(len(functions)), key=lambda index: (-scores[index], functions[index][1].name))
+    return [functions[index] for index in order if scores[index]]
 
 
 # ---------------------------------------------------------------------------
