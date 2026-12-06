@@ -134,6 +134,8 @@ async def test_fetch_truncates_the_head_and_saves_the_full_content(
     assert result.output.startswith(content[:10])
     assert f"[Output truncated: Showing the first {limit}. Full output: {spill}." in result.output
     assert spill.read_text(encoding="utf-8") == content
+    # Code that made the call gets the content itself.
+    assert result.value == content
 
 
 @pytest.mark.asyncio

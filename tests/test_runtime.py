@@ -89,6 +89,8 @@ def test_code_mode_declares_python_and_agent_and_makes_the_rest_functions(tmp_pa
         "async def webfetch(",
     ):
         assert signature in description
+    # Code reads a file whole: read has no default limit there.
+    assert "async def read(path: str, offset: int = 1, limit: int | None = None) -> str:" in description
     # bash takes its signature from the CLI's stub, which tells what a call returns.
     assert "class BashResult(TypedDict):" in description
     assert "- `mcp_github`: github issues\n- `mcp_linear`: linear issues\n" in description

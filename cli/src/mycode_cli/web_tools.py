@@ -409,7 +409,8 @@ def _format_fetch_result(
             f"[Output truncated: Showing the first {limit}. Full output: {path}. " + "Use read to inspect the rest.]"
         )
     output = "\n\n".join(part for part in (visible, *notes) if part)
-    return ToolExecutionResult(output=output)
+    # Code gets the content itself: whole, and without the notices.
+    return ToolExecutionResult(output=output, value=content)
 
 
 def truncate_head(text: str) -> tuple[str, str | None]:

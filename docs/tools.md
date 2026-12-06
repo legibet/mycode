@@ -14,7 +14,7 @@ With `codemode: true` (`docs/config.md`) the model is given `python` and `agent`
 
 `python` takes `description`, which UIs show as the call's title, and `code`.
 
-`python_tool(tools, modules, stubs=...)` in `codemode.py` builds the tool. `runtime._new_agent` gives it the local tools and one `ToolModule` per MCP server. Tool names must be distinct, because hooks, permissions and UIs identify a tool by name.
+`python_tool(tools, modules, stubs=...)` in `codemode.py` builds the tool. `runtime._new_agent` gives it the local tools, with those of `CODE_TOOLS` in place of the ones they are named after, and one `ToolModule` per MCP server. Tool names must be distinct, because hooks, permissions and UIs identify a tool by name.
 
 **Signatures.** A signature is generated from the tool's `input_schema`: required parameters first, objects as `TypedDict` classes, `enum` as `Literal`, additional properties as `**kwargs`. The return type is `str`, or the type of the tool's `output_schema`. A stub replaces the generated signature with Python source, for what a schema cannot say: `TOOL_STUBS` in `tools.py` gives `bash` a pair of `@overload` signatures, because its return type depends on `background`. A stub must define only `async def <name>`, with the parameters of the input schema.
 
@@ -52,6 +52,7 @@ Reads a UTF-8 text file or an image.
 - Lines longer than 2000 chars are shortened with `... [line truncated]`; a trailing notice cites the first shortened line and gives byte-range bash commands for inspecting it.
 - A PNG, JPEG, GIF or WebP file returns a text summary plus an image block. An image of at most 2000px per side and 5MB of base64 is returned as it is; a larger one is scaled down to fit and re-encoded as JPEG.
 - An image file over 20MB or one that cannot be decoded is an error, and so is any image when the model does not accept image input.
+- **In code** (Code mode): the code calls another tool of the same name, `CODE_TOOLS["read"]` in `tools.py`, whose `limit` has no default. It returns the text of the lines asked for as it is in the file, all of them to the end without a `limit`: no line is shortened and no notice is added, and a line ending is `\n`. More than 5,000,000 characters is an error and not a part of the text. An image is read as above. The call's `output`, which UIs show, is the same as without code mode.
 
 ## write
 
@@ -108,6 +109,7 @@ Reads one HTTP or HTTPS URL using the implementation selected by `web.fetch`: lo
 - Every HTTP response is streamed with a 5MB decoded-body cap. Responses over the limit return `error: response too large (over 5MB)`.
 - Output keeps the first 2000 lines or 50KB. When truncated, the complete converted content is written to `<tool_output_dir>/webfetch-<id>.md`, named by a generated id; the result ends with `[Output truncated: ...]` naming the path and telling the model to use `read`.
 - A redirect appends `[Redirected to <final_url>]`. Provider failures and HTTP failures use lowercase `error:` results with `is_error=true`. Implementations never fall back to another provider.
+- **In code** (Code mode): the call returns the complete converted content, without the notices.
 
 The local converter removes non-rendering HTML tags and data-URI images, then converts the full body to Markdown. It does not select an article or remove navigation, headers, or footers.
 

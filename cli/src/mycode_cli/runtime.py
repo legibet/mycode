@@ -27,7 +27,7 @@ from mycode_cli.permissions import (
 )
 from mycode_cli.sessions import SessionStore
 from mycode_cli.system_prompt import Skill, build_system_prompt, discover_skills
-from mycode_cli.tools import DEFAULT_TOOLS, TOOL_STUBS
+from mycode_cli.tools import CODE_TOOLS, DEFAULT_TOOLS, TOOL_STUBS
 from mycode_cli.web_tools import build_web_tools
 from mycode_cli.workspace import AgentHost, ChildOutcome, ChildTurn, CliDeps, OnChildComplete
 
@@ -189,13 +189,15 @@ def _new_agent(
 
     In code mode the model is given the python tool in their place and calls
     them from the code it runs, each server as a module; ``agent`` it still
-    calls itself.
+    calls itself. A tool in ``CODE_TOOLS`` is what the code calls in place of
+    the tool it is named after.
     """
 
     if settings.codemode:
         from mycode_cli.codemode import python_tool
 
-        declared = [python_tool(tools, [server.module() for server in mcp], stubs=TOOL_STUBS)]
+        functions = [CODE_TOOLS.get(spec.name, spec) for spec in tools]
+        declared = [python_tool(functions, [server.module() for server in mcp], stubs=TOOL_STUBS)]
     else:
         declared = [*tools, *(spec for server in mcp for spec in server.tools)]
     if agent is not None:
