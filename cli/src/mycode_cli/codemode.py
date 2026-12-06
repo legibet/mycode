@@ -785,7 +785,7 @@ def python_tools(
 
                 return load
 
-            value = failure = None
+            value = failure = error = None
             cancelled = False
             try:
                 async with (
@@ -809,6 +809,8 @@ def python_tools(
                 )
             except MontyError as exc:
                 failure = (exc.display() if isinstance(exc, MontyRuntimeError) else str(exc)).strip()
+                # The message can have more lines: that of a failed call is the tool's whole output.
+                error = _first_line(str(exc))
                 if len(failure) > _TRACEBACK_LIMIT:
                     # The end names the error; the start may be a long chain of frames.
                     failure = "[...]\n" + failure[-_TRACEBACK_LIMIT:]
@@ -828,12 +830,7 @@ def python_tools(
                     error="cancelled",
                 )
             if failure is not None:
-                # The last line of a traceback names the error.
-                return run.result(
-                    failure,
-                    run.report("Calls made before the failure (not undone):"),
-                    error=failure.rpartition("\n")[2].strip(),
-                )
+                return run.result(failure, run.report("Calls made before the failure (not undone):"), error=error)
             run.write_value(value)
             return run.result(run.report("Calls cancelled because the code did not await them:", only="cancelled"))
         finally:

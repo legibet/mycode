@@ -464,6 +464,20 @@ async def test_a_failed_call_raises_and_an_uncaught_failure_lists_the_calls_made
     ]
 
 
+async def test_a_failure_is_named_by_the_first_line_of_its_error() -> None:
+    @tool
+    def goto(url: str) -> ToolExecutionResult:
+        """Open a page."""
+        return ToolExecutionResult(output="tab: 7\n\nTimeoutError: no element\n\nPage: 1 navigation", is_error=True)
+
+    result = await _run([goto], 'await goto("u")')
+
+    assert result.metadata is not None
+    assert result.metadata["error"] == "RuntimeError: tab: 7"
+    # The model still gets the whole error.
+    assert "TimeoutError: no element\n\nPage: 1 navigation" in result.output
+
+
 async def test_a_call_with_a_value_returns_it_also_when_it_failed() -> None:
     @tool
     def check(ok: bool) -> ToolExecutionResult:

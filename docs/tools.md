@@ -49,7 +49,7 @@ Calls made before the failure (not undone):
 
 A user stop returns the same report with `error: cancelled`. Images in the results of nested calls, at most 8, are added to the result's `content`.
 
-`metadata`, for UIs, is `{"printed": n, "error": text, "calls": [{"name", "input", "output", "is_error", "metadata"}], "omitted": n}`. The first `printed` characters of `output` are what the code printed and returned. `error` is one line naming a failed run, and `null` for a successful one. `calls` are the nested calls in order, bounded in number and size, and `omitted` counts the calls left out.
+`metadata`, for UIs, is `{"printed": n, "error": text, "calls": [{"name", "input", "output", "is_error", "metadata"}], "omitted": n}`. The first `printed` characters of `output` are what the code printed and returned. `error` is one line naming a failed run, the first line of the error that ended it, and `null` for a successful one. `calls` are the nested calls in order, bounded in number and size, and `omitted` counts the calls left out.
 
 ## read
 
