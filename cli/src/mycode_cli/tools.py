@@ -18,10 +18,10 @@ import shutil
 import signal
 from base64 import b64encode
 from contextlib import suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from difflib import SequenceMatcher, unified_diff
-from io import BytesIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from typing import BinaryIO, Literal, TextIO
 from uuid import uuid4
@@ -43,7 +43,7 @@ DEFAULT_MAX_LINES = 2000
 DEFAULT_MAX_BYTES = 50 * 1024
 READ_MAX_LINE_CHARS = 2000
 _READ_SKIP_CHUNK_CHARS = 64 * 1024
-# The most text one read returns to code, which gets it whole or not at all.
+# The most text ``Path.read_text()`` returns to code, which gets a file whole or not at all.
 CODE_READ_MAX_CHARS = 5_000_000
 # An image or PDF file larger than this does not enter the context.
 MAX_MEDIA_BYTES = 20 * 1024 * 1024
@@ -204,30 +204,26 @@ def fit_image(data: bytes) -> tuple[bytes, str]:
     return output.getvalue(), "image/jpeg"
 
 
-def _read_lines(file: TextIO, offset: int, limit: int | None) -> str | None:
-    """Return ``limit`` lines from 1-indexed ``offset`` as they are in the file, or all of them to its end.
+@tool(
+    name="read",
+    description=("Read a UTF-8 text file or an image. Use offset and limit to read large text files in sections."),
+    parameters={
+        "path": "File path, relative to the working directory or absolute.",
+        "offset": "1-indexed starting line. Defaults to 1.",
+        "limit": "Maximum number of lines to return. Defaults to 2000.",
+    },
+    parallel_safe=True,
+)
+def read_tool(
+    ctx: ToolContext[CliDeps],
+    path: str,
+    offset: int = 1,
+    limit: int = DEFAULT_MAX_LINES,
+) -> ToolExecutionResult:
+    """Read a UTF-8 text file or a supported image file.
 
-    ``None`` when that is more than ``CODE_READ_MAX_CHARS``, which is also the most held at once.
+    Offset is 1-indexed. Limit caps the number of lines returned.
     """
-
-    for _ in range(offset - 1):
-        _skip_line(file)
-    lines: list[str] = []
-    size = 0
-    while limit is None or len(lines) < limit:
-        # One char more than there is room for tells a line that does not fit from one that does.
-        line = file.readline(CODE_READ_MAX_CHARS - size + 1)
-        if not line:
-            break
-        size += len(line)
-        if size > CODE_READ_MAX_CHARS:
-            return None
-        lines.append(line)
-    return "".join(lines)
-
-
-def _read(ctx: ToolContext[CliDeps], path: str, offset: int, limit: int) -> ToolExecutionResult:
-    """Read an image, or the lines of a text file that fit a model's context, with notices of what was left out."""
 
     file_path = resolve_path(path, cwd=ctx.deps.cwd)
 
@@ -280,73 +276,31 @@ def _read(ctx: ToolContext[CliDeps], path: str, offset: int, limit: int) -> Tool
 
 @tool(
     name="read",
-    description=("Read a UTF-8 text file or an image. Use offset and limit to read large text files in sections."),
-    parameters={
-        "path": "File path, relative to the working directory or absolute.",
-        "offset": "1-indexed starting line. Defaults to 1.",
-        "limit": "Maximum number of lines to return. Defaults to 2000.",
-    },
+    description="Read a UTF-8 text file whole.",
+    parameters={"path": "File path, relative to the working directory or absolute."},
     parallel_safe=True,
 )
-def read_tool(
-    ctx: ToolContext[CliDeps],
-    path: str,
-    offset: int = 1,
-    limit: int = DEFAULT_MAX_LINES,
-) -> ToolExecutionResult:
-    """Read a UTF-8 text file or a supported image file.
+def read_text_tool(ctx: ToolContext[CliDeps], path: str) -> ToolExecutionResult:
+    """What ``Path.read_text()`` calls in the code of the python tool: the value is the whole text.
 
-    Offset is 1-indexed. Limit caps the number of lines returned.
+    The model is never given this tool. Hooks and UIs take a call to it for a
+    ``read``, so the output is the text as ``read_tool`` shows it.
     """
 
-    return _read(ctx, path, offset, limit)
-
-
-@tool(
-    name="read",
-    description=(
-        "Read a UTF-8 text file or an image. Returns the text as it is in the file: all of it, or limit lines "
-        f"from offset. More than {CODE_READ_MAX_CHARS:,} characters is an error; read such a file in sections."
-    ),
-    parameters={
-        "path": "File path, relative to the working directory or absolute.",
-        "offset": "1-indexed starting line. Defaults to 1.",
-        "limit": "Number of lines to return. Defaults to all of them, to the end of the file.",
-    },
-    parallel_safe=True,
-)
-def code_read_tool(
-    ctx: ToolContext[CliDeps],
-    path: str,
-    offset: int = 1,
-    limit: int | None = None,
-) -> ToolExecutionResult:
-    """``read`` as code calls it: the value is the text itself, complete or an error.
-
-    ``read_tool`` cuts the text to fit a model's context and adds notices to
-    it, which code would take for the file's content. The output, for UIs, is
-    still what ``read_tool`` shows.
-    """
-
-    if limit is not None and limit <= 0:
-        limit = None
-    shown = _read(ctx, path, offset, limit or DEFAULT_MAX_LINES)
-    if shown.is_error or shown.content is not None:
-        return shown
+    file_path = resolve_path(path, cwd=ctx.deps.cwd)
     try:
-        with resolve_path(path, cwd=ctx.deps.cwd).open("r", encoding="utf-8") as f:
-            text = _read_lines(f, max(offset, 1), limit)
+        with file_path.open("r", encoding="utf-8") as f:
+            # One char more than there is room for tells a file that does not fit from one that does.
+            text = f.read(CODE_READ_MAX_CHARS + 1)
     except UnicodeDecodeError:
         return ToolExecutionResult(output=f"error: file is not valid utf-8 text: {path}", is_error=True)
     except OSError as exc:
         return ToolExecutionResult(output=f"error: failed to read file: {exc}", is_error=True)
-    if text is None:
+    if len(text) > CODE_READ_MAX_CHARS:
         return ToolExecutionResult(
-            output=f"error: more than {CODE_READ_MAX_CHARS:,} characters to return; "
-            + "read the file in sections with offset and limit",
-            is_error=True,
+            output=f"error: file has more than {CODE_READ_MAX_CHARS:,} characters: {path}", is_error=True
         )
-    return replace(shown, value=text)
+    return ToolExecutionResult(output=read_text_window(StringIO(text)).render(file_path), value=text)
 
 
 # ---------------------------------------------------------------------------
@@ -838,31 +792,6 @@ def _kill_proc_tree(proc: asyncio.subprocess.Process) -> None:
             proc.kill()
 
 
-# bash as a function in code mode: what a call returns depends on ``background``, which a
-# JSON schema cannot say. The tool sets ``ToolExecutionResult.value`` to match.
-_BASH_STUB = f"""\
-class BashResult(TypedDict):
-    # Combined stdout and stderr; only the end of it when truncated.
-    output: str
-    # A non-zero exit code does not raise.
-    exit_code: int
-    truncated: bool
-    # The file holding the complete output when it was truncated.
-    log_path: str | None
-
-class BashJob(TypedDict):
-    job_id: str
-    pid: int
-    # The file the command's output is written to.
-    log_path: str
-
-@overload
-async def bash(command: str, *, timeout: int = {BASH_TIMEOUT_SECONDS}, background: Literal[False] = False) -> BashResult: ...
-@overload
-async def bash(command: str, *, timeout: int = {BASH_TIMEOUT_SECONDS}, background: Literal[True]) -> BashJob: ...
-"""
-
-
 @tool(
     name="bash",
     description=(
@@ -951,7 +880,6 @@ async def bash_tool(
     )
     return ToolExecutionResult(
         output=f"Started in background (pid {proc.pid}): {label}\nLog: {log_path}",
-        value={"job_id": job_id, "pid": proc.pid, "log_path": str(log_path)},
         metadata={"background": True, "pid": proc.pid, "log": str(log_path), "job_id": job_id},
     )
 
@@ -1006,12 +934,6 @@ async def _run_foreground(
             result += f"\n\n[exit code: {exit_code}]"
         return ToolExecutionResult(
             output=result,
-            value={
-                "output": snapshot.content,
-                "exit_code": exit_code,
-                "truncated": snapshot.truncation.truncated_by is not None,
-                "log_path": str(snapshot.full_output_path) if snapshot.full_output_path is not None else None,
-            },
             is_error=bool(exit_code),
         )
 
@@ -1095,7 +1017,3 @@ async def _finish_background(
 
 
 DEFAULT_TOOLS: tuple[ToolSpec, ...] = (read_tool, write_tool, edit_tool, bash_tool)
-# Tool name -> its Python signature in code mode, where the one generated from the schemas is not enough.
-TOOL_STUBS: dict[str, str] = {bash_tool.name: _BASH_STUB}
-# Tool name -> the tool that code calls in its place in code mode.
-CODE_TOOLS: dict[str, ToolSpec] = {read_tool.name: code_read_tool}

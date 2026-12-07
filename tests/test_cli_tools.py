@@ -18,12 +18,12 @@ from PIL import Image
 from mycode.tools import ToolContext, ToolExecutionResult
 from mycode_cli.config import WebConfig
 from mycode_cli.tools import (
-    CODE_TOOLS,
     DEFAULT_MAX_BYTES,
     DEFAULT_TOOLS,
     MAX_IMAGE_SIDE,
     READ_MAX_LINE_CHARS,
     _atomic_write_text,
+    read_text_tool,
 )
 from mycode_cli.workspace import CliDeps
 
@@ -535,11 +535,11 @@ class TestEdit:
             ]
 
 
-class TestReadInCode:
-    """``read`` as code mode's code calls it: ``value`` is what the code gets."""
+class TestReadForCode:
+    """What ``Path.read_text()`` calls in the python tool's code: ``value`` is what the code gets."""
 
-    def _read(self, tmpdir: str, **args: Any) -> ToolExecutionResult:
-        return asyncio.run(CODE_TOOLS["read"].execute(_ctx(tmpdir, supports_image_input=True), args))
+    def _read(self, tmpdir: str, path: str) -> ToolExecutionResult:
+        return asyncio.run(read_text_tool.execute(_ctx(tmpdir), {"path": path}))
 
     def test_the_value_is_the_whole_text_and_the_output_what_the_model_would_see(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -547,41 +547,34 @@ class TestReadInCode:
             text = "x" * (READ_MAX_LINE_CHARS + 50) + "\n" + "".join(f"line {i}\n" for i in range(3000))
             (Path(tmpdir) / "large.txt").write_text(text)
 
-            result = self._read(tmpdir, path="large.txt")
+            result = self._read(tmpdir, "large.txt")
 
             assert result.value == text
             assert "... [line truncated]" in result.output
             assert "Use read with offset=2001 to continue.]" in result.output
 
-    def test_offset_and_limit_select_whole_lines(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            (Path(tmpdir) / "notes.txt").write_text("one\ntwo\nthree\nfour")
-
-            assert self._read(tmpdir, path="notes.txt", offset=2, limit=2).value == "two\nthree\n"
-            assert self._read(tmpdir, path="notes.txt", offset=3).value == "three\nfour"
-            beyond = self._read(tmpdir, path="notes.txt", offset=5)
-            assert beyond.output == "error: offset 5 beyond end of file (4 lines)"
-
     def test_text_over_the_limit_is_an_error_not_a_part_of_it(self, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setattr("mycode_cli.tools.CODE_READ_MAX_CHARS", 10)
         with tempfile.TemporaryDirectory() as tmpdir:
-            (Path(tmpdir) / "notes.txt").write_text("12345\n12345\n")
+            (Path(tmpdir) / "fits.txt").write_text("12345\n1234")
+            (Path(tmpdir) / "long.txt").write_text("12345\n12345")
 
-            assert self._read(tmpdir, path="notes.txt", limit=1).value == "12345\n"
-            whole = self._read(tmpdir, path="notes.txt")
-            assert whole.is_error
-            assert whole.value is None
-            assert "read the file in sections with offset and limit" in whole.output
+            assert self._read(tmpdir, "fits.txt").value == "12345\n1234"
+            long = self._read(tmpdir, "long.txt")
+            assert long.is_error
+            assert long.value is None
+            assert long.output == "error: file has more than 10 characters: long.txt"
 
-    def test_an_image_is_read_as_the_model_reads_it(self):
+    def test_a_file_that_is_not_text_or_not_there_is_an_error(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             (Path(tmpdir) / "pixel.png").write_bytes(_PNG_1X1)
 
-            result = self._read(tmpdir, path="pixel.png")
+            image = self._read(tmpdir, "pixel.png")
+            missing = self._read(tmpdir, "missing.txt")
 
-            assert result.value is None
-            assert result.content is not None
-            assert [block["type"] for block in result.content] == ["text", "image"]
+            assert image.output == "error: file is not valid utf-8 text: pixel.png"
+            assert missing.is_error
+            assert "No such file or directory" in missing.output
 
 
 def test_read_accepts_absolute_path():

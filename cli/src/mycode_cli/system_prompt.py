@@ -44,16 +44,14 @@ _BUILTIN_SLASH_NAMES = (
 )
 _RESERVED_SLASH_NAMES = frozenset(name[:length] for name in _BUILTIN_SLASH_NAMES for length in range(1, len(name) + 1))
 
-_BASE_PROMPT = "You are mycode, a coding agent working in the user's workspace. {calls}"
+_BASE_PROMPT = "You are mycode, a coding agent working in the user's workspace. Run independent tool calls in parallel."
 
 _SUBAGENT_PROMPT = (
     "You are a subagent in mycode, started by another agent to carry out the task in the first message. "
     "Your final message is returned to that agent and is not shown to the user, so make it self-contained "
-    "and concise. Include the result and the facts the agent needs to use it. {calls}"
+    "and concise. Include the result and the facts the agent needs to use it. "
+    "Run independent tool calls in parallel."
 )
-
-_DIRECT_CALLS = "Run independent tool calls in parallel."
-_FULL_CODE_CALLS = "Combine related steps into one `python` call."
 
 
 # ---------------------------------------------------------------------
@@ -65,20 +63,16 @@ def build_system_prompt(
     cwd: str,
     skills: list[Skill],
     *,
-    full_codemode: bool = False,
     subagent: bool = False,
     role: str = "",
 ) -> str:
     """Build the runtime system prompt for the workspace ``cwd`` and its discovered ``skills``.
 
-    With ``full_codemode`` it tells the model that workspace tools live inside ``python``.
     With ``subagent`` it frames the prompt for a child agent and places ``role`` ahead of
     project context.
     """
 
-    calls = _FULL_CODE_CALLS if full_codemode else _DIRECT_CALLS
-    template = _SUBAGENT_PROMPT if subagent else _BASE_PROMPT
-    parts = [template.format(calls=calls)]
+    parts = [_SUBAGENT_PROMPT if subagent else _BASE_PROMPT]
 
     if role.strip():
         parts.append(role.strip())

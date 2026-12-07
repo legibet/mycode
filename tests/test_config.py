@@ -342,12 +342,10 @@ class TestGetSettings:
         with pytest.raises(ValueError, match="subagent"):
             get_settings(str(workspace.resolve()))
 
-    def test_loads_full_codemode_and_mcp_servers(self, workspace: Path, config_home: Path) -> None:
-        assert get_settings(str(workspace.resolve())).full_codemode is False
+    def test_loads_mcp_servers(self, workspace: Path, config_home: Path) -> None:
         write_json(
             config_home / "config.json",
             {
-                "full_codemode": True,
                 "mcp": {
                     "servers": {
                         "github": {
@@ -364,15 +362,11 @@ class TestGetSettings:
         )
         write_json(
             workspace / ".mycode" / "config.json",
-            {
-                "full_codemode": False,
-                "mcp": {"servers": {"linear": {"url": "https://example.com/mcp", "description": "Linear issues"}}},
-            },
+            {"mcp": {"servers": {"linear": {"url": "https://example.com/mcp", "description": "Linear issues"}}}},
         )
 
         settings = get_settings(str(workspace.resolve()))
 
-        assert settings.full_codemode is False
         assert settings.mcp.servers == {
             "github": McpServerConfig(
                 command="npx",
@@ -388,7 +382,6 @@ class TestGetSettings:
     @pytest.mark.parametrize(
         ("config", "message"),
         [
-            ({"full_codemode": "yes"}, "full_codemode must be a boolean"),
             ({"mcp": {"servers": []}}, "mcp.servers must be an object"),
             ({"mcp": {"servers": {"a": {}}}}, "exactly one of 'command' and 'url'"),
             ({"mcp": {"servers": {"a": {"command": "x", "url": "https://x"}}}}, "exactly one of"),
@@ -407,7 +400,7 @@ class TestGetSettings:
             ({"mcp": {"servers": {"a": {"command": "x", "direct": "yes"}}}}, "mcp.servers.a.direct must be a boolean"),
         ],
     )
-    def test_rejects_invalid_full_codemode_and_mcp_config(
+    def test_rejects_invalid_mcp_config(
         self, workspace: Path, config_home: Path, config: dict[str, object], message: str
     ) -> None:
         write_json(config_home / "config.json", config)
@@ -422,16 +415,10 @@ class TestGetSettings:
         with pytest.raises(ValueError, match="both become Python module 'mcp_my_tools'"):
             get_settings(str(workspace.resolve()))
 
-    def test_global_config_writes_keep_full_codemode_and_mcp(self) -> None:
-        config = {
-            "full_codemode": True,
-            "mcp": {"servers": {"docs": {"url": "https://docs.example/mcp", "headers": {}}}},
-        }
+    def test_global_config_writes_keep_mcp(self) -> None:
+        config = {"mcp": {"servers": {"docs": {"url": "https://docs.example/mcp", "headers": {}}}}}
 
-        assert validate_global_config(config) == {
-            "full_codemode": True,
-            "mcp": {"servers": {"docs": {"url": "https://docs.example/mcp"}}},
-        }
+        assert validate_global_config(config) == {"mcp": {"servers": {"docs": {"url": "https://docs.example/mcp"}}}}
 
     def test_resolve_env_refs_reads_references(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("TEST_MCP_TOKEN", "secret")

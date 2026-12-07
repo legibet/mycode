@@ -1,17 +1,17 @@
 """Code mode: the ``python`` and ``search_tools`` tools.
 
-In code mode the model is given ``python`` in place of other tools and reaches
-them by writing code that calls them as functions. The code runs in Monty, a
-sandboxed Python interpreter with no file, network or process access of its
-own, and every function call in it is a nested tool call made through
+The model calls the tools of an MCP server from code: the code it gives
+``python`` imports the server as a module and calls its tools as functions.
+The code runs in Monty, a sandboxed Python interpreter with no network or
+process access. Every function call in it is a nested tool call made through
 ``ToolContext.start_call``: it passes the agent's hooks, has its own events,
-and ends with the code that made it. ``search_tools`` gives the model the
-signatures of the functions that ``python`` does not list.
+and ends with the code that made it. So is every file the code reads or writes
+with ``pathlib``, which is how data moves between the functions and the
+workspace. ``search_tools`` gives the model the signatures of the functions.
 """
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import functools
 import json
@@ -36,6 +36,7 @@ from pydantic_monty import (
 
 from mycode.messages import ImageBlock, text_block
 from mycode.tools import ToolContext, ToolExecutionResult, ToolSpec, tool
+from mycode_cli.tools import read_text_tool, write_tool
 from mycode_cli.workspace import CliDeps
 
 _LIMITS: ResourceLimits = {
@@ -61,37 +62,50 @@ _LISTED_FUNCTIONS = 100
 _LISTED_LINE_LIMIT = 120
 
 _STUB_IMPORTS = (
-    "from collections.abc import Mapping, Sequence\n"
-    "from typing import Any, Literal, NotRequired, TypedDict, overload\n\n"
+    "from collections.abc import Mapping, Sequence\nfrom typing import Any, Literal, NotRequired, TypedDict\n\n"
 )
+# Run before the code, on its own so that the lines of the code keep their numbers.
+_PRELUDE = "import asyncio\nfrom pathlib import Path"
 
 _DESCRIPTION = """\
-Run Python code that calls the tools listed below as functions. Only those tools are callable inside the code. \
-Call every other tool directly.
+Run Python code that calls the functions of the modules listed below. Only those functions are callable inside \
+the code. Call every other tool directly.
 
 - Combine related steps into one run. Use `await` at the top level, and run independent calls together with \
-`await asyncio.gather(a(), b())`. `asyncio` is already imported. `gather` takes no keyword arguments, and \
-`asyncio` has no tasks, timeouts, or semaphores.
-- Await every call. Any call still pending when the code ends is cancelled.
-- Every run starts a new interpreter. No variables carry over from earlier calls.
-- The interpreter is a sandboxed subset of Python with no file, network, or process access and no \
-third-party packages. Standard modules such as `json`, `re`, `math`, `datetime`, `collections`, and \
-`itertools` can be imported.
-- The code is type-checked against the signatures before it runs. When the check fails, nothing is executed.
-- A tool call that fails raises `RuntimeError` with the tool's error text. When the code fails, calls that \
-already ran are not undone and are listed in the result. To let one call in a `gather` fail, wrap it in an \
-`async def` that catches the error.
-- The result is what the code prints, followed by the value of its last expression. Print or return only what \
-you need to read. If the output exceeds 50,000 characters, you get the start and end along with the path to \
-a file containing the full output.
-"""
+`await asyncio.gather(a(), b())`. `asyncio.gather()` takes no keyword arguments, and `asyncio` has no tasks, \
+timeouts, or semaphores.
+- Await every function call. Any call still pending when the code ends is cancelled.
+- Every run starts a new interpreter. No variables carry over from earlier runs.
+- The interpreter runs a sandboxed subset of Python with no network or process access and no third-party \
+packages. `import asyncio` and `from pathlib import Path` have already run. Standard library modules such as \
+`json`, `re`, `math`, `datetime`, `collections`, and `itertools` can be imported.
+- The code reads and writes files only with `Path(path).read_text()` and `Path(path).write_text(text)`. Both \
+use UTF-8 and take no other arguments, and a relative path is resolved against the working directory. \
+`write_text()` creates missing parent directories, so never call `mkdir()`. There is no `open()` and no other \
+file operation, such as listing or deleting. Use `read_text()` and `write_text()` to move data between the \
+functions and files: write a large result to a file instead of printing it, or read a file to pass its \
+content to a function. Change existing files with the `edit` tool.
+- The code is type-checked against the function signatures before it runs. When the check fails, nothing is \
+executed.
+- A function call that fails raises `RuntimeError` with its error text, and a `read_text()` or `write_text()` \
+that fails raises `OSError`. When the code fails, calls that already ran are not undone and are listed in the \
+result. To keep one failing call from ending an `asyncio.gather()`, wrap that call in an `async def` that \
+catches the error.
+- The result is what the code prints, followed by the value of its last expression. Keep both to what you \
+need to read. If the result exceeds 50,000 characters, you get its start and end along with the path to a \
+file containing the full text.
 
-_MODULES_DESCRIPTION = """\
 Modules:
 
-Import a module with `from {example} import <function>`. Signatures are not listed here. Look them up with \
+Import a function with `from {example} import <function>`. Signatures are not listed here. Look them up with \
 `search_tools` before you write the code.
-"""
+{modules}"""
+
+_NO_FILE_OPERATION = (
+    "{name} is not available in this code. "
+    "Read a file with Path(path).read_text() and write one with Path(path).write_text(text), "
+    "which creates missing parent directories."
+)
 
 _SEARCH_DESCRIPTION = """\
 Find functions in the modules of the `python` tool by words in their names and descriptions. It returns the \
@@ -308,51 +322,13 @@ def _docstring(description: str, schemas: Mapping[str, Any], properties: Mapping
     return f'"""{body}\n"""' if "\n" in body else f'"""{body}"""'
 
 
-def _function(name: str, spec: ToolSpec, taken: set[str], stub: str | None = None) -> _Function:
-    """Build the function ``name`` for ``spec``; ``taken`` holds the class names of its namespace.
-
-    ``stub`` is Python source that replaces the generated signature.
-    """
+def _function(name: str, spec: ToolSpec, taken: set[str]) -> _Function:
+    """Build the function ``name`` for ``spec``; ``taken`` holds the class names of its module."""
 
     root = inputs = spec.input_schema
     if isinstance(ref := root.get("$ref"), str) and isinstance(target := _resolve_ref(root, ref), Mapping):
         inputs = target
     schemas: Mapping[str, Any] = inputs.get("properties") or {}
-
-    if stub is not None:
-        definitions = [
-            node for node in ast.parse(stub).body if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
-        ]
-        # A stub that drifts from the schema would show the model a different tool than the one that runs.
-        if not definitions or any(
-            not isinstance(definition, ast.AsyncFunctionDef) or definition.name != name for definition in definitions
-        ):
-            raise ValueError(f"stub of {name!r} must define only 'async def {name}'")
-        if any(d.args.posonlyargs or d.args.vararg or d.args.kwarg for d in definitions):
-            raise ValueError(f"stub of {name!r} can only take plain and keyword-only parameters")
-        declared = {arg.arg for d in definitions for arg in (*d.args.args, *d.args.kwonlyargs)}
-        if declared != set(schemas):
-            raise ValueError(f"stub of {name!r} does not declare the parameters of the tool's input schema")
-        # A positional argument is bound before the overload is known.
-        if len({tuple(arg.arg for arg in definition.args.args) for definition in definitions}) > 1:
-            raise ValueError(f"overloads in the stub of {name!r} must take the same positional parameters")
-
-        # The stub gives the signatures; the docstring still comes from the tool, on the last definition.
-        same = {prop: prop for prop in schemas}
-        last, body = definitions[-1], definitions[-1].body[0]
-        lines = stub.splitlines()
-        signature_end = lines[body.lineno - 1].encode()[: body.col_offset].decode().rstrip()
-        source = "\n".join(
-            [
-                *lines[: body.lineno - 1],
-                *([signature_end] if signature_end else []),
-                textwrap.indent(_docstring(spec.description, schemas, same), " " * (last.col_offset + 4)),
-                *lines[body.end_lineno or body.lineno :],
-            ]
-        )
-        positional = tuple(arg.arg for arg in definitions[0].args.args)
-        source = source.strip() + "\n"
-        return _Function(name, spec, source, source, positional, same)
 
     types, loose = _Types(_camel(name), taken), _Types(_camel(name), taken, loose=True)
     required = set(inputs.get("required") or ())
@@ -581,26 +557,54 @@ class _Run:
         notice = f"[... {self.omitted} characters of output omitted. Full output: {self.full_output} ...]"
         return f"{self.head}\n{notice}\n{self.tail}"
 
+    async def call(self, spec: ToolSpec, arguments: dict[str, Any]) -> ToolExecutionResult:
+        """Make a nested call to ``spec`` and record it."""
+
+        if self.closed:
+            raise RuntimeError("the code has ended")
+        record = None
+        if len(self.calls) < _RECORDED_CALLS:
+            record = _Call(spec.name, _shortened(arguments), spec.parallel_safe)
+            self.calls.append(record)
+        task = self.ctx.start_call(spec, arguments)
+        self.tasks.add(task)
+        task.add_done_callback(functools.partial(self._settle, record))
+        return await task
+
     def host_function(self, function: _Function) -> Callable[..., Any]:
         async def call(*args: Any, **kwargs: Any) -> Any:
-            if self.closed:
-                raise RuntimeError("the code has ended")
-            arguments = function.arguments(args, kwargs)
-            record = None
-            if len(self.calls) < _RECORDED_CALLS:
-                record = _Call(function.spec.name, _shortened(arguments), function.spec.parallel_safe)
-                self.calls.append(record)
-            task = self.ctx.start_call(function.spec, arguments)
-            self.tasks.add(task)
-            task.add_done_callback(functools.partial(self._settle, record))
-            result = await task
-            if result.value is not None:
-                return result.value
+            result = await self.call(function.spec, function.arguments(args, kwargs))
             if result.is_error:
                 raise RuntimeError(result.output)
-            return result.output
+            return result.output if result.value is None else result.value
 
         return call
+
+    async def file_operation(self, *, name: str, args: tuple[Any, ...], **_: Any) -> Any:
+        """Answer a file operation of the code (Monty's ``OsHandler``): a read or a write, as a nested call."""
+
+        match name, args:
+            case "Path.read_text", (path,):
+                result = await self.call(read_text_tool, {"path": self._relative(path)})
+                answer = result.value
+            case "Path.write_text", (path, str() as text):
+                result = await self.call(write_tool, {"path": self._relative(path), "content": text})
+                answer = len(text)
+            case _:
+                # Not an ``OSError``, which ``Path.glob()`` takes for a directory it cannot read.
+                raise NotImplementedError(_NO_FILE_OPERATION.format(name=name))
+        if result.is_error:
+            raise OSError(result.output)
+        return answer
+
+    def _relative(self, path: Any) -> str:
+        """A path Monty made absolute, as hooks and UIs show it: relative to the working directory when inside it.
+
+        The tools take a leading ``~`` for the home directory, so ``Path("~/notes")`` is a file there.
+        """
+
+        absolute, cwd = Path(str(path)), self.ctx.deps.cwd
+        return str(absolute.relative_to(cwd) if absolute.is_relative_to(cwd) else absolute)
 
     def _settle(self, record: _Call | None, task: asyncio.Future[ToolExecutionResult]) -> None:
         """Record how a nested call ended."""
@@ -743,68 +747,50 @@ def _brief(value: Any, limit: int) -> str:
 # ---------------------------------------------------------------------------
 
 
-def python_tools(
-    tools: Sequence[ToolSpec], modules: Sequence[ToolModule] = (), *, stubs: Mapping[str, str] | None = None
-) -> list[ToolSpec]:
-    """Build the tools the model is given for code mode: ``python``, and with ``modules`` ``search_tools``.
+def python_tools(modules: Sequence[ToolModule]) -> list[ToolSpec]:
+    """Build ``python`` and ``search_tools`` for ``modules``, of which there is at least one.
 
-    ``python`` runs code that calls other tools as functions. Each of
-    ``tools`` becomes a global function named after the tool, with its
-    signature in the description of ``python``. ``stubs`` maps such a
-    function's name to Python source that replaces its generated signature,
-    for what a JSON schema cannot say; an entry for a tool that is not given
-    is unused. Each of ``modules`` becomes an importable module, listed in
-    the description by name only; the model gets the signatures of its
-    functions from ``search_tools``. The descriptions depend only on the
-    arguments, so they stay the same for as long as those do.
+    ``python`` runs code that imports each of ``modules`` and calls its tools
+    as functions. Its description lists the modules by name only; the model
+    gets the signatures of their functions from ``search_tools``. The
+    descriptions depend only on ``modules``, so they stay the same for as long
+    as those do.
 
-    Hooks and UIs tell the tools apart by name, so the names must be distinct.
+    Hooks and UIs tell tools apart by name, so the names must be distinct,
+    also from those of the tools that read and write a file for the code.
     """
 
     names = [
         "python",
         "search_tools",
-        *(spec.name for spec in tools),
-        *(spec.name for m in modules for spec in m.tools.values()),
+        read_text_tool.name,
+        write_tool.name,
+        *(spec.name for module in modules for spec in module.tools.values()),
     ]
     if len(set(names)) != len(names):
         raise ValueError(f"duplicate tool name in specs: {names}")
 
-    global_names: set[str] = set()
-    functions: dict[str, _Function] = {}
-    for spec in tools:
-        if not _is_identifier(spec.name):
-            raise ValueError(f"tool name {spec.name!r} cannot be a function name in the code")
-        functions[spec.name] = _function(spec.name, spec, global_names, (stubs or {}).get(spec.name))
-
-    reserved = set(functions)
     known: dict[str, _Module] = {}
     for module in modules:
-        if module.name in reserved:
-            raise ValueError(f"tools and tool modules must have distinct names: {module.name!r} is taken")
-        reserved.add(module.name)
+        if module.name in known:
+            raise ValueError(f"tool modules must have distinct names: {module.name!r} is taken")
         if invalid := [name for name in (module.name, *module.tools) if not _is_identifier(name)]:
             raise ValueError(f"tool module {module.name!r} has a name that is not a Python identifier: {invalid[0]!r}")
-        module_names: set[str] = set()
+        taken: set[str] = set()
         known[module.name] = _Module(
             name=module.name,
             description=" ".join(module.description.split()),
-            functions={name: _function(name, spec, module_names) for name, spec in module.tools.items()},
+            functions={name: _function(name, spec, taken) for name, spec in module.tools.items()},
         )
 
-    check_stubs = _STUB_IMPORTS + "\n".join(function.check for function in functions.values())
-    description = _DESCRIPTION
-    if functions:
-        shown = "\n".join(function.stub for function in functions.values())
-        description += f"\nFunctions:\n\n```python\n{shown}```\n"
-    if known:
-        description += "\n" + _MODULES_DESCRIPTION.format(example=next(iter(known)))
-        description += "".join(f"- `{module.name}`: {module.description}\n" for module in known.values())
+    description = _DESCRIPTION.format(
+        example=next(iter(known)),
+        modules="".join(f"- `{module.name}`: {module.description}\n" for module in known.values()),
+    )
 
     async def python(ctx: ToolContext[CliDeps], description: str, code: str) -> ToolExecutionResult:
         run = _Run(ctx)
         try:
-            lookup: dict[str, Callable[..., Any]] = {name: run.host_function(f) for name, f in functions.items()}
 
             def loader(module: _Module) -> Callable[[], Awaitable[ExternalModule]]:
                 async def load() -> ExternalModule:
@@ -823,15 +809,15 @@ def python_tools(
                     AsyncMonty() as pool,
                     pool.checkout(
                         type_check=True,
-                        type_check_stubs=check_stubs,
                         type_check_format="concise",
                         limits=_LIMITS,
                         external_modules={name: loader(module) for name, module in known.items()},
                     ) as session,
                 ):
-                    # Fed on its own, so that the lines of the code keep their numbers.
-                    await session.feed_run("import asyncio")
-                    value = await session.feed_run(code, external_lookup=lookup, print_callback=run.print)
+                    await session.feed_run(_PRELUDE)
+                    value = await session.feed_run(
+                        code, print_callback=run.print, os=run.file_operation, cwd=str(ctx.deps.cwd)
+                    )
             except MontyTypingError as exc:
                 diagnostics = exc.display().strip()
                 return run.result(
@@ -877,8 +863,6 @@ def python_tools(
         },
         streams_output=True,
     )
-    if not known:
-        return [python_tool]
 
     def search_tools(query: str, module: str | None = None) -> str:
         return _search_tools(known, query, module)

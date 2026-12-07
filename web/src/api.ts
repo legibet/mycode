@@ -84,7 +84,6 @@ export interface GlobalConfig {
     exa?: WebProviderEntry;
   };
   subagent?: { models?: string[] };
-  full_codemode?: boolean;
 }
 
 /** `GET /api/settings` and `PUT /api/settings`. */

@@ -6,35 +6,35 @@ The CLI always registers `read`, `write`, `edit`, `bash`, and `webfetch`. It reg
 
 ## Code mode
 
-The model calls a tool itself or from the code it passes to the `python` tool, never both. Which one depends on the tool and on two settings (`docs/config.md`): `full_codemode` and a server's `direct`.
+The tools of an MCP server are the functions of a Python module, `mcp_<server>`, and the model calls them from the code it passes to the `python` tool. The code can also read and write files, to move data between those functions and files. The model calls every other tool itself: `read`, `write`, `edit`, `bash`, `webfetch`, `websearch`, `agent`, and the tools of a server with `direct: true` (`docs/config.md`). No tool is called both ways.
 
-| Tool | By default | With `full_codemode: true` |
-| --- | --- | --- |
-| `read`, `write`, `edit`, `bash`, `webfetch`, `websearch` | called by the model | a global function in the code |
-| A tool of an MCP server | a function of the module `mcp_<server>` | the same |
-| A tool of an MCP server with `direct: true` | called by the model | a function of the module `mcp_<server>` |
-| `agent` | called by the model | called by the model |
+The model has `python` and `search_tools` when a connected server without `direct` has tools. Subagents follow the same rule.
 
-The model has `python` when there is anything to call from code, and `search_tools` when the code has a module. Subagents follow the same settings.
-
-- A global function has its signature in the `python` tool description.
-- A module is listed there by name and description only. The model gets the signatures of its functions from `search_tools` and imports them in its code.
+- A module is listed in the `python` tool description by name and description only. The model gets the signatures of its functions from `search_tools` and imports them in its code.
 - Each call the code makes is a nested call (`docs/sdk.md`, Nested calls): the permission policy checks it with its real arguments, and the TUI and web UI show it as a row under the `python` call.
 
 `python` takes `description`, which UIs show as the call's title, and `code`. `search_tools` takes `query` and an optional `module`. It returns the signatures of the best eight matches, each under a `# from <module> import <function>` line. A function matches by the words of the query that its name, its description or the name of its module has, a word of four letters or more also as the start of a longer one (`issue` finds `issues`); a word in the function's name counts twice, and a word that few functions have counts more than one that most have. An empty query lists the modules, or the functions of `module`: with their signatures when there are at most eight, otherwise with one line each, the first hundred of them.
 
-`python_tools(tools, modules, stubs=...)` in `codemode.py` builds both tools. `runtime._new_agent` gives it one `ToolModule` per server called from code and, with `full_codemode`, the local tools, with those of `CODE_TOOLS` in place of the ones they are named after. Tool names must be distinct, because hooks, permissions and UIs identify a tool by name.
+`python_tools(modules)` in `codemode.py` builds both tools. `runtime._new_agent` gives it one `ToolModule` per server called from code. Tool names must be distinct, because hooks, permissions and UIs identify a tool by name.
 
-**Signatures.** A signature is generated from the tool's `input_schema`: required parameters first, objects as `TypedDict` classes, `enum` as `Literal`, additional properties as `**kwargs`. The return type is `str`, or the type of the tool's `output_schema`. A stub replaces the generated signature with Python source, for what a schema cannot say: `TOOL_STUBS` in `tools.py` gives `bash` a pair of `@overload` signatures, because its return type depends on `background`. A stub must define only `async def <name>`, with the parameters of the input schema.
+**Signatures.** A signature is generated from the tool's `input_schema`: required parameters first, objects as `TypedDict` classes, `enum` as `Literal`, additional properties as `**kwargs`. The return type is `str`, or the type of the tool's `output_schema`.
 
-**What the check requires.** The type checker holds a result to the signature the model reads, and an argument to less: any mapping for an object and any sequence for an array. A dict that reaches a call through a variable is inferred as `dict[str, str]`, which is not a `TypedDict`, so the exact types would refuse code that runs. What is in the dict is then checked only when the call is made, after the calls before it: a local tool validates its input, and an MCP tool's input goes to its server as it is. A stub is checked as written.
+**What the check requires.** The type checker holds a result to the signature the model reads, and an argument to less: any mapping for an object and any sequence for an array. A dict that reaches a call through a variable is inferred as `dict[str, str]`, which is not a `TypedDict`, so the exact types would refuse code that runs. What is in the dict is then checked only when the call is made, after the calls before it: an MCP tool's input goes to its server as it is.
 
-**What code receives.** A call returns the result's `value` when it has one, otherwise its `output`. A failed result without a value raises `RuntimeError(output)`.
+**What code receives.** A call returns the result's `value` when it has one, otherwise its `output`. A failed result raises `RuntimeError(output)`.
+
+**Files.** The code reads a file with `Path(path).read_text()` and writes one with `Path(path).write_text(text)`. Neither takes another argument. A relative path is in the working directory, and a leading `~` is the home directory, as for the tools.
+
+- Each is a nested call named `read` or `write`, with `path` relative to the working directory when the file is inside it, so the permission policy and UIs take it for a call of that tool.
+- A read returns the whole text, line endings as `\n`. A file that is not UTF-8 text, or has more than 5,000,000 characters, is an error and not a part of the text. The call's `output`, which UIs show, is what `read` shows for the file.
+- A write does what the `write` tool does, which creates missing parent directories, and returns the number of characters in `text`.
+- A failed read or write raises `OSError` with the tool's error text.
+- Any other file operation raises `NotImplementedError` naming the two that exist: `open()`, the other methods of `Path` such as `mkdir` and `glob`, `os.environ`.
 
 **A run.**
 
 - The code is type-checked against the signatures first. When the check fails, nothing is executed and the diagnostics are the result.
-- Each run starts a new interpreter: Monty (`pydantic-monty`), a sandboxed Python with no file, network or process access. `asyncio` is imported before the code runs. Monty's `asyncio` has `gather` without keyword arguments, `sleep` and `run`, and no tasks, timeouts or semaphores.
+- Each run starts a new interpreter: Monty (`pydantic-monty`), a sandboxed Python with no network or process access, and no file access except the above. `asyncio` and `Path` are imported before the code runs. Monty's `asyncio` has `gather` without keyword arguments, `sleep` and `run`, and no tasks, timeouts or semaphores.
 - Limits: 30 seconds of the code's own running time, not counting the time spent waiting for calls, 256 MiB of memory, and 50,000 characters of printed text, kept as the first and last half. Longer text is also written whole to `<tool_output_dir>/python-<id>.txt`, and the notice between the two halves names that file, so a result too long to read can still be handled as a file.
 - The calls end with the code. A call the code never awaited, or one still running when the code fails, is cancelled.
 
@@ -42,9 +42,9 @@ The model has `python` when there is anything to call from code, and `search_too
 
 ```text
 Calls made before the failure (not undone):
-  1-2. read (2 calls)
+  1-2. mcp__github__get_issue (2 calls)
   3. write(path="notes.md", content="…")
-  4. read(path="missing.md") -> failed: error: file not found: missing.md
+  4. read(path="missing.md") -> failed: error: failed to read file: [Errno 2] No such file or directory: '/repo/missing.md'
 ```
 
 A user stop returns the same report with `error: cancelled`. Images in the results of nested calls, at most 8, are added to the result's `content`.
@@ -61,7 +61,6 @@ Reads a UTF-8 text file or an image.
 - Lines longer than 2000 chars are shortened with `... [line truncated]`; a trailing notice cites the first shortened line and gives byte-range bash commands for inspecting it.
 - A PNG, JPEG, GIF or WebP file returns a text summary plus an image block. An image of at most 2000px per side and 5MB of base64 is returned as it is; a larger one is scaled down to fit and re-encoded as JPEG.
 - An image file over 20MB or one that cannot be decoded is an error, and so is any image when the model does not accept image input.
-- **In code** (Code mode): the code calls another tool of the same name, `CODE_TOOLS["read"]` in `tools.py`, whose `limit` has no default. It returns the text of the lines asked for as it is in the file, all of them to the end without a `limit`: no line is shortened and no notice is added, and a line ending is `\n`. More than 5,000,000 characters is an error and not a part of the text. An image is read as above. The call's `output`, which UIs show, is the same as without code mode.
 
 ## write
 
@@ -86,7 +85,6 @@ Runs `bash -c <command>` in the CLI workspace (`CliDeps.cwd`), using the first `
 - **Cancellation**: bash handles task cancellation itself — it kills the process group, drains remaining output, and returns the captured tail plus `error: cancelled` with `is_error=true`.
 - **Exit code**: non-zero exit appends `[exit code: N]` and sets `is_error=true`. Empty output renders as `(empty)`.
 - **Missing bash**: if no `bash` is on `PATH`, the result is `error: bash not found on PATH` with `is_error=true`.
-- **In code** (Code mode): a finished command returns `{"output", "exit_code", "truncated", "log_path"}`, and a non-zero exit code does not raise. `bash(..., background=True)` returns `{"job_id", "pid", "log_path"}`. A timeout, a cancellation and a command that cannot start raise `RuntimeError`.
 
 ### Background commands
 
@@ -118,7 +116,6 @@ Reads one HTTP or HTTPS URL using the implementation selected by `web.fetch`: lo
 - Every HTTP response is streamed with a 5MB decoded-body cap. Responses over the limit return `error: response too large (over 5MB)`.
 - Output keeps the first 2000 lines or 50KB. When truncated, the complete converted content is written to `<tool_output_dir>/webfetch-<id>.md`, named by a generated id; the result ends with `[Output truncated: ...]` naming the path and telling the model to use `read`.
 - A redirect appends `[Redirected to <final_url>]`. Provider failures and HTTP failures use lowercase `error:` results with `is_error=true`. Implementations never fall back to another provider.
-- **In code** (Code mode): the call returns the complete converted content, without the notices.
 
 The local converter removes non-rendering HTML tags and data-URI images, then converts the full body to Markdown. It does not select an article or remove navigation, headers, or footers.
 
@@ -134,7 +131,7 @@ Searches with the configured Tavily or Exa provider and returns matching pages w
 
 ## MCP tools
 
-Each tool of a connected MCP server (`docs/config.md`, MCP Servers) is a tool named `mcp__<server>__<tool>`, with the server's description and input schema. The model calls it by that name when the server is `direct` and `full_codemode` is off, and otherwise as a function in code (Code mode); a nested call carries the same name.
+Each tool of a connected MCP server (`docs/config.md`, MCP Servers) is a tool named `mcp__<server>__<tool>`, with the server's description and input schema. The model calls it as a function in code (Code mode), where the nested call carries that name, or by that name itself when the server is `direct`.
 
 - **Result**: the tool's text content, or its structured content as JSON when it has no text. Text over 2000 lines or 50 KB is cut and saved in full under the session's tool output directory. Images are returned when the model takes image input. A result with `isError`, a call that exceeds the server's `timeout`, and a lost connection are `is_error=true`.
 - **In code** (Code mode): a tool that declares an output schema returns its structured content, typed by that schema; any other tool returns the text. An error result raises `RuntimeError`.

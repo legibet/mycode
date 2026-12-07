@@ -36,13 +36,7 @@ _SERVERS = [_mcp_server("github"), _mcp_server("linear")]
 _LOCAL = ["read", "write", "edit", "bash", "webfetch"]
 
 
-def _settings(
-    tmp_path: Path,
-    *,
-    full_codemode: bool = False,
-    direct: tuple[str, ...] = (),
-    permission: PermissionConfig | None = None,
-) -> Settings:
+def _settings(tmp_path: Path, *, direct: tuple[str, ...] = (), permission: PermissionConfig | None = None) -> Settings:
     """Settings with the two servers, those named in ``direct`` as direct ones."""
 
     return Settings(
@@ -50,7 +44,6 @@ def _settings(
         cwd=str(tmp_path),
         project=str(tmp_path),
         permission=permission or PermissionConfig(),
-        full_codemode=full_codemode,
         mcp=McpConfig(
             servers={
                 "github": McpServerConfig(command="github-mcp", permission="standard", direct="github" in direct),
@@ -75,10 +68,8 @@ def test_the_model_calls_local_tools_itself_and_mcp_tools_from_code(tmp_path: Pa
     assert list(agent.tools) == [*_LOCAL, "python", "search_tools", "agent"]
     description = agent.tools["python"].description
     assert "- `mcp_github`: github issues\n- `mcp_linear`: linear issues\n" in description
+    # The signatures come from search_tools.
     assert "get_issue" not in description
-    # A tool is called one way: the code has no local tools.
-    assert "async def read(" not in description
-    assert "Run independent tool calls in parallel." in agent.system
 
 
 def test_the_model_calls_the_tools_of_a_direct_server_itself(tmp_path: Path) -> None:
@@ -92,28 +83,6 @@ def test_the_model_calls_the_tools_of_a_direct_server_itself(tmp_path: Path) -> 
     # With nothing left to call from code there is no python tool.
     every = _parent(tmp_path, direct=("github", "linear"))
     assert list(every.tools) == [*_LOCAL, "mcp__github__get_issue", "mcp__linear__get_issue", "agent"]
-
-
-def test_full_code_mode_makes_every_tool_but_agent_a_function(tmp_path: Path) -> None:
-    # A direct server is a module too.
-    agent = _parent(tmp_path, full_codemode=True, direct=("github",))
-
-    assert list(agent.tools) == ["python", "search_tools", "agent"]
-    description = agent.tools["python"].description
-    for signature in (
-        "async def write(",
-        "async def edit(",
-        "async def bash(",
-        "async def webfetch(",
-    ):
-        assert signature in description
-    # Code reads a file whole: read has no default limit there.
-    assert "async def read(path: str, offset: int = 1, limit: int | None = None) -> str:" in description
-    # bash takes its signature from the CLI's stub, which tells what a call returns.
-    assert "class BashResult(TypedDict):" in description
-    assert "- `mcp_github`: github issues\n- `mcp_linear`: linear issues\n" in description
-    assert "async def agent(" not in description
-    assert "Combine related steps into one `python` call." in agent.system
 
 
 def test_a_child_in_deny_mode_gets_the_servers_its_level_allows(tmp_path: Path) -> None:
@@ -140,7 +109,6 @@ def test_a_child_in_deny_mode_gets_the_servers_its_level_allows(tmp_path: Path) 
     # linear needs yolo, so the child has neither its tools nor its module.
     assert list(child(direct=("github", "linear")).tools) == [*_LOCAL, "mcp__github__get_issue"]
 
-    for agent in (child(), child(full_codemode=True)):
-        description = agent.tools["python"].description
-        assert "`mcp_github`" in description
-        assert "`mcp_linear`" not in description
+    description = child().tools["python"].description
+    assert "`mcp_github`" in description
+    assert "`mcp_linear`" not in description

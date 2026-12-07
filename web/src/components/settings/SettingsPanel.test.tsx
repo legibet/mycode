@@ -69,17 +69,6 @@ describe("SettingsPanel", () => {
     });
   });
 
-  it("turns full code mode on and saves it", async () => {
-    const user = userEvent.setup();
-    const { fetchMock } = renderSettings();
-
-    await user.click(screen.getByRole("checkbox", { name: /^Full code mode/ }));
-    await saveSettings(user);
-
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
-    expect(savedConfig(fetchMock).full_codemode).toBe(true);
-  });
-
   it("names each control by its row label", async () => {
     const user = userEvent.setup();
     renderSettings();

@@ -38,7 +38,6 @@ file and adapts it for the UI.
   "subagent": {
     "models": ["deepseek/deepseek-v4-flash", "claude-sonnet-5-5"]
   },
-  "full_codemode": false,
   "mcp": {
     "servers": {
       "github": {
@@ -85,7 +84,6 @@ file and adapts it for the UI.
 - `web.search` — `off`, `tavily`, or `exa`; default `off`. `websearch` is registered only when a provider is selected. Use explicit `off` in a project config to override a provider inherited from the global config.
 - `web.tavily.api_key` / `web.exa.api_key` — literal value or `${ENV_NAME}` reference, shared by fetch and search for that provider
 - `subagent.models` — model references (`docs/cli.md`, Model selection) the model may choose from for a new subagent; the first usable one is the subagents' default model (`docs/subagents.md`). Default `[]`: subagents run on the session's model and the model has no choice. A later layer replaces the list. The web settings panel keeps it but does not edit it
-- `full_codemode` — `true` makes the local tools functions the model calls from the code it gives the `python` tool, as it calls the tools of MCP servers (`docs/tools.md`, Code mode). Default `false`: the model calls the local tools itself
 - `mcp.servers.<name>` — an MCP server (see MCP Servers). The name starts with a letter or digit, has only letters, digits, `_` and `-`, and no `__`; two names that differ only in `-` versus `_` are rejected because they make the same Python module. A later layer replaces a server of the same name as a whole
 - `mcp.servers.<name>.command` / `.args` / `.env` — a local server spoken to over stdio: the command, its argument list, and environment variables added to the child's minimal environment (`HOME`, `LOGNAME`, `PATH`, `SHELL`, `TERM`, `USER`)
 - `mcp.servers.<name>.url` / `.headers` — a Streamable HTTP server: its `http://` or `https://` endpoint and the HTTP headers sent with every request. Exactly one of `command` and `url` is set
@@ -93,7 +91,7 @@ file and adapts it for the UI.
 - `mcp.servers.<name>.permission` — the permission level a call of any of the server's tools needs: `readonly` · `safe` · `standard` · `yolo`; default `yolo`
 - `mcp.servers.<name>.description` — one line telling the model what the server is for; default: the description, title or name the server reports
 - `mcp.servers.<name>.timeout` — seconds one tool call may take; positive integer; default `300`
-- `mcp.servers.<name>.direct` — `true` gives the model each of the server's tools with its full definition in every request, to call itself, in place of a Python module whose functions it looks up. Meant for a server with a few tools used often. `full_codemode` overrides it. Default `false`
+- `mcp.servers.<name>.direct` — `true` gives the model each of the server's tools with its full definition in every request, to call itself, in place of a Python module whose functions it looks up and calls from code (`docs/tools.md`, Code mode). Meant for a server with a few tools used often. Default `false`
 - `providers.<name>` — a provider name must not contain `/`, which separates provider and model in a `provider/model` reference (`docs/cli.md`, Model selection)
 - `providers.<name>.type` — internal adapter id (see `docs/providers.md`). Required for custom aliases. Built-in providers can omit `type` when the key matches their adapter id.
 - `providers.<name>.models` — model map. Keys are model ids shown in UI. Values can override the bundled model metadata for that exact model.

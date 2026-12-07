@@ -48,17 +48,31 @@ class _Provider:
         yield MessageDone(build_message("assistant", [block], meta={"stop_reason": "tool_use"}))
 
 
-def _python_tool(
-    tools: Sequence[ToolSpec], modules: Sequence[ToolModule] = (), *, stubs: Mapping[str, str] | None = None
-) -> ToolSpec:
-    return python_tools(tools, modules, stubs=stubs)[0]
+def _notes(tools: Sequence[ToolSpec] | Mapping[str, ToolSpec]) -> ToolModule:
+    """The module ``notes`` the test code imports: each tool as a function of its own name, or of its key."""
+
+    functions = tools if isinstance(tools, Mapping) else {spec.name: spec for spec in tools}
+    return ToolModule("notes", "Notes to load and save", functions)
 
 
-def _agent(tmp_path: Path, functions: list[ToolSpec], **options: Any) -> Agent:
-    """An agent whose one tool is the python tool, with ``functions`` callable from its code."""
+def _python_tool(tools: Sequence[ToolSpec] | Mapping[str, ToolSpec]) -> ToolSpec:
+    return python_tools([_notes(tools)])[0]
+
+
+def _deps(cwd: Path) -> CliDeps:
+    return CliDeps(cwd=cwd, tool_output_dir=cwd, web=WebConfig())
+
+
+def _agent(tmp_path: Path, tools: list[ToolSpec], **options: Any) -> Agent:
+    """An agent whose one tool is the python tool, with ``tools`` in the module its code imports."""
 
     return Agent(
-        model="gpt-5.5", session_dir=tmp_path, session_id="session", tools=[_python_tool(functions)], **options
+        model="gpt-5.5",
+        session_dir=tmp_path,
+        session_id="session",
+        tools=[_python_tool(tools)],
+        deps=_deps(tmp_path),
+        **options,
     )
 
 
@@ -73,6 +87,17 @@ def _python(code: str, **extra: Any) -> tuple[str, dict[str, Any]]:
 
 def _done(events: list[Event], tool_use_id: str = "call_1") -> ToolDoneEvent:
     return next(event for event in events if isinstance(event, ToolDoneEvent) and event.tool_use_id == tool_use_id)
+
+
+async def _search(modules: Sequence[ToolModule], **args: Any) -> str:
+    search = python_tools(modules)[1]
+    return (await search.execute(ToolContext(deps=None), args)).output
+
+
+async def _signature(spec: ToolSpec) -> str:
+    """What search_tools shows of ``spec`` when it is the one function of its module."""
+
+    return await _search([_notes([spec])], query="", module="notes")
 
 
 @tool(parallel_safe=True)
@@ -96,28 +121,36 @@ def save(name: str, text: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Function signatures
+# Modules and function signatures
 # ---------------------------------------------------------------------------
 
 
-def test_description_lists_global_functions_and_names_modules() -> None:
-    module = ToolModule("notes_archive", "Old  notes,\nby year", {"find": replace(load, name="find_old_note")})
+def test_the_description_names_the_modules_and_search_tools_gives_the_signatures() -> None:
+    archive = ToolModule("notes_archive", "Old  notes,\nby year", {"find": load})
 
-    description = _python_tool([load, save], [module]).description
+    python, search = python_tools([_notes([save]), archive])
 
-    assert (
-        'async def load(name: str) -> str:\n    """Load a note.\n\n    Args:\n        name: Which note.\n    """\n'
-    ) in description
-    assert 'async def save(name: str, text: str) -> str:\n    """Save a note."""\n' in description
-    assert "- `notes_archive`: Old notes, by year\n" in description
-    assert "def find(" not in description
-    # The signatures of a module's functions come from search_tools, a tool there is only with modules.
-    assert [spec.name for spec in python_tools([load, save], [module])] == ["python", "search_tools"]
-    assert [spec.name for spec in python_tools([load, save])] == ["python"]
-    assert "search_tools" not in _python_tool([load]).description
+    assert "- `notes`: Notes to load and save\n- `notes_archive`: Old notes, by year\n" in python.description
+    assert "def find(" not in python.description
+    assert "def save(" not in python.description
+    assert search.name == "search_tools"
 
 
-def test_signatures_follow_the_json_schema() -> None:
+async def test_search_lists_a_small_module_with_its_signatures_and_docstrings() -> None:
+    listing = await _search([_notes([load, save])], query="", module="notes")
+
+    assert listing == (
+        "# from notes import load\n"
+        "async def load(name: str) -> str:\n"
+        '    """Load a note.\n\n    Args:\n        name: Which note.\n    """\n'
+        "\n"
+        "# from notes import save\n"
+        "async def save(name: str, text: str) -> str:\n"
+        '    """Save a note."""\n'
+    )
+
+
+async def test_signatures_follow_the_json_schema() -> None:
     spec = ToolSpec(
         name="create_issue",
         description="Create an issue.",
@@ -147,8 +180,6 @@ def test_signatures_follow_the_json_schema() -> None:
         runner=lambda ctx, args: ToolExecutionResult(output=""),
     )
 
-    description = _python_tool([spec]).description
-
     assert (
         "class CreateIssueLabel(TypedDict):\n"
         "    # Label name\n"
@@ -167,7 +198,7 @@ def test_signatures_follow_the_json_schema() -> None:
         "    extra: dict[str, Any] | None = None,\n"
         ") -> CreateIssueResult:\n"
         '    """Create an issue."""\n'
-    ) in description
+    ) in await _signature(spec)
 
 
 def _spec(name: str, input_schema: dict[str, Any]) -> ToolSpec:
@@ -201,13 +232,13 @@ _QUERY = _spec(
 )
 
 
-def test_an_empty_schema_for_additional_properties_takes_any() -> None:
+async def test_an_empty_schema_for_additional_properties_takes_any() -> None:
     record = _spec("record", {"type": "object", "properties": {}, "additionalProperties": {}})
 
-    assert "async def record(**kwargs: Any) -> str:" in _python_tool([record]).description
+    assert "async def record(**kwargs: Any) -> str:" in await _signature(record)
 
 
-def test_signatures_cover_a_referenced_root_and_open_objects() -> None:
+async def test_signatures_cover_a_referenced_root_and_open_objects() -> None:
     assert (
         "async def query(\n"
         "    table: str,\n"
@@ -215,85 +246,29 @@ def test_signatures_cover_a_referenced_root_and_open_objects() -> None:
         "    options: dict[str, Any] | None = None,\n"
         "    **kwargs: int,\n"
         ") -> str:\n"
-    ) in _python_tool([_QUERY]).description
+    ) in await _signature(_QUERY)
 
 
 async def test_a_call_sends_extra_keywords_and_an_allowed_null() -> None:
-    result = await _run([_QUERY], 'await query("notes", color=None, options=None, page=2)')
+    result = await _run([_QUERY], 'from notes import query\nawait query("notes", color=None, options=None, page=2)')
 
     assert result.output == "{'table': 'notes', 'color': None, 'page': 2}"
 
 
-_FETCH_STUB = """\
-class Page(TypedDict):
-    status: int
-
-@overload
-async def fetch(url: str, *, raw: Literal[False] = False) -> Page: ...
-@overload
-async def fetch(url: str, *, raw: Literal[True]) -> str: ...
-"""
-
-
-@tool
-def fetch(url: str, raw: bool = False) -> ToolExecutionResult:
-    """Fetch a page.
-
-    Args:
-        url: Where from.
-    """
-
-    return ToolExecutionResult(output="<html>", value=None if raw else {"status": 200})
-
-
-def test_a_stub_replaces_the_signature_and_keeps_the_tool_docstring() -> None:
-    description = _python_tool([fetch], stubs={"fetch": _FETCH_STUB}).description
-
-    assert (
-        "@overload\n"
-        "async def fetch(url: str, *, raw: Literal[False] = False) -> Page: ...\n"
-        "@overload\n"
-        "async def fetch(url: str, *, raw: Literal[True]) -> str:\n"
-        '    """Fetch a page.\n'
-        "\n"
-        "    Args:\n"
-        "        url: Where from.\n"
-        '    """\n'
-    ) in description
-
-
-@pytest.mark.parametrize(
-    "stub",
-    [
-        "async def other(url: str, raw: bool = False) -> str: ...",
-        "async def fetch(url: str) -> str: ...",
-        "async def fetch(url: str, raw: bool, more: int) -> str: ...",
-        "def fetch(url: str, raw: bool = False) -> str: ...",
-        "class Fetcher:\n    async def fetch(self, url: str, raw: bool = False) -> str: ...",
-        "async def fetch(url: str, /, raw: bool = False) -> str: ...",
-        "@overload\nasync def fetch(url: str, *, raw: bool) -> str: ...\n"
-        "@overload\nasync def fetch(raw: bool, *, url: str) -> str: ...",
-    ],
-)
-def test_a_stub_must_declare_the_tool_and_its_parameters(stub: str) -> None:
-    with pytest.raises(ValueError, match="stub of 'fetch'"):
-        _python_tool([fetch], stubs={"fetch": stub})
-
-
-def test_script_tool_names_must_be_python_names() -> None:
+def test_module_and_function_names_must_be_python_names() -> None:
     with pytest.raises(ValueError, match="not a Python identifier"):
-        _python_tool([], [ToolModule("bad-name", "x", {"find": load})])
+        python_tools([ToolModule("bad-name", "x", {"find": load})])
+    with pytest.raises(ValueError, match="not a Python identifier"):
+        _python_tool({"find-note": load})
     with pytest.raises(ValueError, match="distinct names"):
-        _python_tool([load], [ToolModule("load", "x", {"find": save})])
-    with pytest.raises(ValueError, match="distinct names"):
-        _python_tool([], [ToolModule("archive", "x", {"find": load}), ToolModule("archive", "y", {"keep": save})])
+        python_tools([ToolModule("archive", "x", {"find": load}), ToolModule("archive", "y", {"keep": save})])
 
 
-def test_tool_names_must_be_distinct_across_functions_and_modules() -> None:
+@pytest.mark.parametrize("name", ["load", "python", "search_tools", "read", "write"])
+def test_tool_names_must_be_distinct_also_from_the_tools_of_the_code(name: str) -> None:
+    # Hooks and UIs tell nested calls apart by tool name, and the code's file reads and writes are `read` and `write`.
     with pytest.raises(ValueError, match="duplicate tool name"):
-        _python_tool([load], [ToolModule("archive", "x", {"find": load})])
-    with pytest.raises(ValueError, match="duplicate tool name"):
-        _python_tool([replace(load, name="python")])
+        _python_tool({"find": load, "keep": replace(save, name=name)})
 
 
 # ---------------------------------------------------------------------------
@@ -302,19 +277,12 @@ def test_tool_names_must_be_distinct_across_functions_and_modules() -> None:
 
 
 async def _run(
-    tools: list[ToolSpec],
-    code: str,
-    modules: Sequence[ToolModule] = (),
-    *,
-    stubs: Mapping[str, str] | None = None,
-    output_dir: Path = Path("unused"),
+    tools: Sequence[ToolSpec] | Mapping[str, ToolSpec], code: str, *, cwd: Path | None = None
 ) -> ToolExecutionResult:
     """Run the python tool by hand: nested calls run directly, without an agent."""
 
-    spec = _python_tool(tools, modules, stubs=stubs)
-    deps = CliDeps(cwd=Path.cwd(), tool_output_dir=output_dir, web=WebConfig())
-    ctx = ToolContext(deps=deps, supports_image_input=True)
-    return await spec.execute(ctx, {"description": "test", "code": code})
+    ctx = ToolContext(deps=_deps(cwd or Path.cwd()), supports_image_input=True)
+    return await _python_tool(tools).execute(ctx, {"description": "test", "code": code})
 
 
 async def test_functions_of_the_python_tool_are_unknown_to_the_model(tmp_path: Path) -> None:
@@ -327,7 +295,7 @@ async def test_functions_of_the_python_tool_are_unknown_to_the_model(tmp_path: P
 
 async def test_code_calls_tools_and_returns_prints_and_the_last_expression(tmp_path: Path) -> None:
     code = (
-        "import asyncio\n"
+        "from notes import load, save\n"
         'a, b = await asyncio.gather(load("a"), load(name="b"))\n'
         "print(a)\n"
         'await save("c", "hi")\n'
@@ -343,7 +311,6 @@ async def test_code_calls_tools_and_returns_prints_and_the_last_expression(tmp_p
         "load",
         "save",
     ]
-    assert next(event for event in nested if isinstance(event, ToolStartEvent) and event.tool_call["name"] == "save")
     done = _done(events)
     assert not done.is_error
     assert done.output == 'note a\n["note a", "note b"]'
@@ -365,20 +332,30 @@ async def test_code_calls_tools_and_returns_prints_and_the_last_expression(tmp_p
     }
 
 
-async def test_asyncio_needs_no_import() -> None:
-    result = await _run([load], 'await asyncio.gather(load("a"), load("b"))')
+async def test_a_function_is_imported_by_its_name_in_the_module_and_called_as_its_tool() -> None:
+    result = await _run({"find": load}, 'from notes import find\nawait find("a")')
 
-    assert result.output == '["note a", "note b"]'
+    assert result.output == "note a"
+    assert result.metadata is not None
+    assert result.metadata["calls"][0]["name"] == "load"
+
+
+async def test_asyncio_and_path_need_no_import() -> None:
+    code = 'from notes import load\n[await asyncio.gather(load("a"), load("b")), Path("a.txt").name]'
+
+    result = await _run([load], code)
+
+    assert result.output == '[["note a", "note b"], "a.txt"]'
 
 
 async def test_code_that_fails_the_check_does_not_run() -> None:
-    result = await _run([load, save], 'await save("a", "text")\nawait load(1)')
+    result = await _run([load, save], 'from notes import load, save\nawait save("a", "text")\nawait load(1)')
 
     assert result.is_error
-    assert result.output.startswith("The code did not pass the check and nothing was executed.\n\nmain.py:2:")
+    assert result.output.startswith("The code did not pass the check and nothing was executed.\n\nmain.py:3:")
     assert result.metadata is not None
     assert result.metadata["calls"] == []
-    assert result.metadata["error"].startswith("main.py:2:")
+    assert result.metadata["error"].startswith("main.py:3:")
 
 
 _PATCH = replace(
@@ -407,6 +384,7 @@ _PATCH = replace(
 async def test_the_check_takes_arguments_that_went_through_variables() -> None:
     # The checker infers list[dict[str, str]] here, which is not the list of TypedDicts shown.
     code = (
+        "from notes import patch\n"
         'changes = [{"old": old, "new": new} for old, new in [("a", "b")]]\n'
         'for mode in ["safe"]:\n'
         "    await patch(changes, mode=mode)\n"
@@ -414,23 +392,23 @@ async def test_the_check_takes_arguments_that_went_through_variables() -> None:
 
     result = await _run([_PATCH], code)
 
-    assert "changes: list[PatchChanges]" in _python_tool([_PATCH]).description
+    assert "changes: list[PatchChanges]" in await _signature(_PATCH)
     assert result.metadata is not None
     assert result.metadata["calls"][0]["input"] == {"changes": [{"old": "a", "new": "b"}], "mode": "safe"}
 
 
 @pytest.mark.parametrize(
-    "code",
+    "call",
     ['await patch("ab")', 'await patch([], mode="quick")', 'await patch([], style="safe")', "await patch()"],
 )
-async def test_the_check_still_refuses_a_call_the_signature_cannot_take(code: str) -> None:
-    result = await _run([_PATCH], code)
+async def test_the_check_still_refuses_a_call_the_signature_cannot_take(call: str) -> None:
+    result = await _run([_PATCH], f"from notes import patch\n{call}")
 
     assert result.output.startswith("The code did not pass the check and nothing was executed.")
 
 
 async def test_the_check_holds_a_result_to_its_exact_type() -> None:
-    result = await _run([_PATCH], '(await patch([]))["count"]')
+    result = await _run([_PATCH], 'from notes import patch\n(await patch([]))["count"]')
 
     assert result.output.startswith("The code did not pass the check and nothing was executed.")
     assert '"count"' in result.output
@@ -438,6 +416,7 @@ async def test_the_check_holds_a_result_to_its_exact_type() -> None:
 
 async def test_a_failed_call_raises_and_an_uncaught_failure_lists_the_calls_made() -> None:
     code = (
+        "from notes import load, save\n"
         "try:\n"
         '    await load("missing")\n'
         "except RuntimeError as exc:\n"
@@ -470,7 +449,7 @@ async def test_a_failure_is_named_by_the_first_line_of_its_error() -> None:
         """Open a page."""
         return ToolExecutionResult(output="tab: 7\n\nTimeoutError: no element\n\nPage: 1 navigation", is_error=True)
 
-    result = await _run([goto], 'await goto("u")')
+    result = await _run([goto], 'from notes import goto\nawait goto("u")')
 
     assert result.metadata is not None
     assert result.metadata["error"] == "RuntimeError: tab: 7"
@@ -478,41 +457,14 @@ async def test_a_failure_is_named_by_the_first_line_of_its_error() -> None:
     assert "TimeoutError: no element\n\nPage: 1 navigation" in result.output
 
 
-async def test_a_call_with_a_value_returns_it_also_when_it_failed() -> None:
-    @tool
-    def check(ok: bool) -> ToolExecutionResult:
-        """Report a status."""
-        return ToolExecutionResult(output="text for the model", value={"ok": ok}, is_error=not ok)
+async def test_search_finds_functions_and_lists_modules() -> None:
+    module = _notes({"find": load, "store": save})
 
-    schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}
-    code = '[(await check(False))["ok"], (await fetch("u"))["status"], await fetch("u", raw=True)]'
-
-    result = await _run([replace(check, output_schema=schema), fetch], code, stubs={"fetch": _FETCH_STUB})
-
-    assert not result.is_error
-    assert result.output == '[false, 200, "<html>"]'
-
-
-async def test_modules_are_searched_by_the_model_and_imported_by_the_code() -> None:
-    module = ToolModule("notes_archive", "Old notes", {"find": load, "store": save})
-    search = python_tools([], [module])[1]
-
-    async def found(**args: Any) -> str:
-        return (await search.execute(ToolContext(deps=None), args)).output
-
-    assert await found(query="") == "notes_archive: Old notes (2 functions)"
-    signatures = await found(query="save")
-    assert signatures.startswith("# from notes_archive import store\nasync def store(name: str, text: str) -> str:")
+    assert await _search([module], query="") == "notes: Notes to load and save (2 functions)"
+    signatures = await _search([module], query="save")
+    assert signatures.startswith("# from notes import store\nasync def store(name: str, text: str) -> str:")
     assert "async def find" not in signatures
-    # A module with few functions is listed with their signatures.
-    listing = await found(query="", module="notes_archive")
-    assert listing.startswith("# from notes_archive import find\nasync def find(name: str) -> str:")
-    assert "# from notes_archive import store\nasync def store(name: str, text: str) -> str:" in listing
-
-    used = await _run([], 'from notes_archive import find\nawait find("a")', [module])
-    assert used.output == "note a"
-    assert used.metadata is not None
-    assert used.metadata["calls"][0]["name"] == "load"
+    assert await _search([module], query="", module="other") == "No module named 'other'. Modules: notes"
 
 
 async def test_search_ranks_functions_by_the_words_of_the_query() -> None:
@@ -526,10 +478,9 @@ async def test_search_ranks_functions_by_the_words_of_the_query() -> None:
     browser = module("mcp_browser", {"handoff": "Hand a tab to the user.", "screenshot": "Capture the tab."})
     github = module("mcp_github", {"listIssues": "List what is open.", "get_commit": "Get a commit."})
     linear = module("mcp_linear", {"list_issues": "List the tickets."})
-    search = python_tools([], [browser, github, linear])[1]
 
     async def found(query: str) -> list[str]:
-        output = (await search.execute(ToolContext(deps=None), {"query": query})).output
+        output = await _search([browser, github, linear], query=query)
         return [line.removeprefix("# from ") for line in output.split("\n") if line.startswith("# from ")]
 
     # Whole words count, not letters inside one: "a" and "of" are in "handoff".
@@ -546,10 +497,8 @@ async def test_the_listing_of_a_large_module_is_bounded() -> None:
     functions = {
         f"find_{index}": replace(load, name=f"load_{index}", description="Load a note. " * 100) for index in range(130)
     }
-    search = python_tools([], [ToolModule("notes_archive", "Old notes", functions)])[1]
 
-    result = await search.execute(ToolContext(deps=None), {"query": "", "module": "notes_archive"})
-    listing = result.output.split("\n")
+    listing = (await _search([_notes(functions)], query="", module="notes")).split("\n")
 
     assert len(listing) == 101
     assert listing[0].startswith("find_0: Load a note.")
@@ -570,7 +519,7 @@ async def test_a_call_that_was_not_awaited_is_cancelled_and_reported() -> None:
             raise
         return name
 
-    result = await _run([slow], 'pending = slow("a")\n"finished"')
+    result = await _run([slow], 'from notes import slow\npending = slow("a")\n"finished"')
 
     assert cancelled.is_set()
     assert not result.is_error
@@ -580,7 +529,7 @@ async def test_a_call_that_was_not_awaited_is_cancelled_and_reported() -> None:
 
 
 async def test_long_output_keeps_its_start_and_end_and_is_saved_whole(tmp_path: Path) -> None:
-    result = await _run([], 'print("a" * 30000)\nprint("b" * 30000)\n"c" * 30000', output_dir=tmp_path)
+    result = await _run([], 'print("a" * 30000)\nprint("b" * 30000)\n"c" * 30000', cwd=tmp_path)
     [saved] = tmp_path.glob("python-*.txt")
 
     assert len(result.output) < 51_000
@@ -598,7 +547,7 @@ async def test_images_returned_by_calls_are_attached_after_the_text() -> None:
         """Look at an image."""
         return ToolExecutionResult(output=f"image {name}", content=[text_block(f"image {name}"), image])
 
-    result = await _run([view], 'await view("a")')
+    result = await _run([view], 'from notes import view\nawait view("a")')
 
     assert result.content == [text_block("image a"), image]
 
@@ -617,7 +566,8 @@ async def test_denying_a_nested_call_stops_the_run_and_keeps_the_refusal(tmp_pat
         agent.cancel()
         return ToolExecutionResult(output="error: permission denied by user", is_error=True)
 
-    events = await _chat(agent, _python('print(await load("a"))\nawait save("b", "text")\nprint("not reached")'))
+    code = 'from notes import load, save\nprint(await load("a"))\nawait save("b", "text")\nprint("not reached")'
+    events = await _chat(agent, _python(code))
 
     assert events[-1].type == "cancelled"
     assert _done(events, "call_1/2").output == "error: permission denied by user"
@@ -650,7 +600,7 @@ async def test_cancelling_the_run_ends_the_code_and_its_calls(tmp_path: Path) ->
 
     stopper = asyncio.create_task(stop())
     async with asyncio.timeout(10):
-        events = await _chat(agent, _python('print("before")\nawait wait_forever()'))
+        events = await _chat(agent, _python('from notes import wait_forever\nprint("before")\nawait wait_forever()'))
     await stopper
 
     assert events[-1].type == "cancelled"
@@ -680,13 +630,14 @@ async def test_giving_up_a_nested_python_call_ends_the_calls_of_its_code(tmp_pat
     @tool
     async def impatient(ctx: ToolContext[None]) -> str:
         """Run code and give it up."""
-        run = ctx.start_call(python, {"description": "wait", "code": "await wait_forever()"})
+        code = "from notes import wait_forever\nawait wait_forever()"
+        run = ctx.start_call(python, {"description": "wait", "code": code})
         await started.wait()
         run.cancel()
         await asyncio.wait([run])
         return "gave up" if run.cancelled() else "finished"
 
-    agent = Agent(model="gpt-5.5", session_dir=tmp_path, session_id="session", tools=[impatient])
+    agent = Agent(model="gpt-5.5", session_dir=tmp_path, session_id="session", tools=[impatient], deps=_deps(tmp_path))
     async with asyncio.timeout(5):
         events = await _chat(agent, ("impatient", {}))
 
@@ -704,7 +655,7 @@ async def test_a_call_that_finished_keeps_its_result_when_the_code_ends_first(tm
         return "applied"
 
     agent = _agent(tmp_path, [mark])
-    code = 'import asyncio\npending = mark()\nawait asyncio.sleep(0.05)\n"finished"'
+    code = 'from notes import mark\npending = mark()\nawait asyncio.sleep(0.05)\n"finished"'
     events: list[Event] = []
     with patch("mycode.agent.get_provider_adapter", return_value=_Provider(_python(code))):
         async for event in agent.achat("go"):
@@ -754,7 +705,12 @@ async def test_stopping_the_run_while_failed_code_winds_down_keeps_its_report(tm
         release.set()
 
     stopper = asyncio.create_task(stop())
-    code = 'pending = slow_to_stop()\nprint(await started())\nraise ValueError("broken")'
+    code = (
+        "from notes import slow_to_stop, started\n"
+        "pending = slow_to_stop()\n"
+        "print(await started())\n"
+        'raise ValueError("broken")'
+    )
     async with asyncio.timeout(5):
         events = await _chat(agent, _python(code))
     await stopper
@@ -769,3 +725,62 @@ async def test_stopping_the_run_while_failed_code_winds_down_keeps_its_report(tm
         "  1. slow_to_stop() -> cancelled\n"
         "  2. started()"
     )
+
+
+# ---------------------------------------------------------------------------
+# Files
+# ---------------------------------------------------------------------------
+
+
+async def test_code_reads_and_writes_files_in_the_working_directory(tmp_path: Path) -> None:
+    (tmp_path / "in.txt").write_text("hello", encoding="utf-8")
+
+    result = await _run([], 'Path("out/copy.txt").write_text(Path("in.txt").read_text().upper())', cwd=tmp_path)
+
+    assert result.output == "5"
+    assert (tmp_path / "out" / "copy.txt").read_text(encoding="utf-8") == "HELLO"
+    assert result.metadata is not None
+    # Each read and write is a nested call to a tool the hooks know, with the path as the model wrote it.
+    assert [(call["name"], call["input"]) for call in result.metadata["calls"]] == [
+        ("read", {"path": "in.txt"}),
+        ("write", {"path": "out/copy.txt", "content": "HELLO"}),
+    ]
+
+
+async def test_reading_a_missing_file_raises_an_os_error(tmp_path: Path) -> None:
+    code = 'try:\n    Path("missing.txt").read_text()\nexcept OSError as exc:\n    print("caught:", exc)'
+
+    result = await _run([], code, cwd=tmp_path)
+
+    assert not result.is_error
+    assert result.output.startswith("caught: error: failed to read file:")
+
+
+# A glob that found nothing would read as a directory without files.
+@pytest.mark.parametrize(("code", "name"), [('open("in.txt")', "open"), ('list(Path(".").glob("*.txt"))', "Path.scan")])
+async def test_other_file_operations_name_the_ones_there_are(tmp_path: Path, code: str, name: str) -> None:
+    (tmp_path / "in.txt").write_text("hello", encoding="utf-8")
+
+    result = await _run([], code, cwd=tmp_path)
+
+    assert result.is_error
+    assert f"NotImplementedError: {name} is not available" in result.output
+    assert "Path(path).read_text()" in result.output
+    assert result.metadata is not None
+    assert result.metadata["calls"] == []
+
+
+async def test_a_write_refused_by_a_hook_raises_and_writes_nothing(tmp_path: Path) -> None:
+    hooks = Hooks()
+
+    @hooks.before_tool
+    async def review(ctx: ToolHookContext[None]) -> ToolExecutionResult | None:
+        if ctx.tool_name == "write":
+            return ToolExecutionResult(output="error: permission denied", is_error=True)
+        return None
+
+    code = 'try:\n    Path("out.txt").write_text("text")\nexcept OSError as exc:\n    print("refused:", exc)'
+    events = await _chat(_agent(tmp_path, [], hooks=hooks), _python(code))
+
+    assert _done(events).output == "refused: error: permission denied"
+    assert not (tmp_path / "out.txt").exists()

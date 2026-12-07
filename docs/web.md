@@ -144,7 +144,7 @@ The Web UI persists to `localStorage`: the selected provider, model and workspac
 
 The desktop sidebar owns its width: it is saved when a drag, arrow key or reset changes it, and the shown width is clamped to 40% of the window without overwriting the saved value. The mobile drawer has the fixed default width.
 
-The effort selector reads `providers[name].reasoning_efforts[model]` and renders only when the model has values. `SettingsPanel` keeps its form draft inside the dialog content, so each opening starts from the loaded settings and a background refetch does not overwrite unsaved edits. The draft keeps the keys the panel does not edit, so a save does not drop them. `full_codemode` is a checkbox, sent only when on; `mcp` is not editable here (`docs/api.md`). A save updates the SWR cache and revalidates `GET /api/config`.
+The effort selector reads `providers[name].reasoning_efforts[model]` and renders only when the model has values. `SettingsPanel` keeps its form draft inside the dialog content, so each opening starts from the loaded settings and a background refetch does not overwrite unsaved edits. The draft keeps the keys the panel does not edit, so a save does not drop them. `mcp` is not editable here (`docs/api.md`). A save updates the SWR cache and revalidates `GET /api/config`.
 
 ## Development
 

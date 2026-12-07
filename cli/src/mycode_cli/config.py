@@ -116,7 +116,7 @@ class McpServerConfig:
     description: str | None = None
     # Seconds one tool call may take.
     timeout: int = 300
-    # The model calls the server's tools itself, not from code. ``Settings.full_codemode`` overrides it.
+    # The model calls the server's tools itself, not from code.
     direct: bool = False
 
 
@@ -134,9 +134,6 @@ class Settings:
     permission: PermissionConfig = field(default_factory=PermissionConfig)
     web: WebConfig = field(default_factory=WebConfig)
     subagent: SubagentConfig = field(default_factory=SubagentConfig)
-    # The model calls every tool but agent from the code it gives the python tool. When off, it calls
-    # only the tools of MCP servers that are not ``direct`` from code.
-    full_codemode: bool = False
     mcp: McpConfig = field(default_factory=McpConfig)
     config_paths: list[str] = field(default_factory=list)
 
@@ -382,12 +379,6 @@ def _clean_config_layer(data: Any) -> dict[str, Any]:
 
     if data.get("subagent") is not None:
         out["subagent"] = _validate_subagent_config(data["subagent"])
-
-    full_codemode = data.get("full_codemode")
-    if full_codemode is not None:
-        if not isinstance(full_codemode, bool):
-            raise ValueError("full_codemode must be a boolean")
-        out["full_codemode"] = full_codemode
 
     if data.get("mcp") is not None:
         out["mcp"] = _validate_mcp_config(data["mcp"])
@@ -647,7 +638,6 @@ def get_settings(cwd: str | None = None) -> Settings:
     permission = PermissionConfig()
     raw_web: dict[str, Any] = {}
     subagent = SubagentConfig()
-    full_codemode = False
     raw_mcp_servers: dict[str, dict[str, Any]] = {}
     config_paths: list[str] = []
 
@@ -684,9 +674,6 @@ def get_settings(cwd: str | None = None) -> Settings:
         if "models" in data.get("subagent", {}):
             subagent = SubagentConfig(models=tuple(data["subagent"]["models"]))
 
-        if "full_codemode" in data:
-            full_codemode = data["full_codemode"]
-
         # A later layer replaces a server of the same name as a whole.
         raw_mcp_servers |= data.get("mcp", {}).get("servers", {})
 
@@ -701,7 +688,6 @@ def get_settings(cwd: str | None = None) -> Settings:
         permission=permission,
         web=WebConfig(**raw_web),
         subagent=subagent,
-        full_codemode=full_codemode,
         mcp=McpConfig(servers=mcp_servers),
         cwd=resolved_cwd,
         project=resolved_project,

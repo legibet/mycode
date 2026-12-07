@@ -51,7 +51,7 @@ The child's permission is the parent's, narrowed by the definition's: it takes t
 
 The child has no job registry, so its `bash` cannot run in the background. There is no limit on running children and no timeout.
 
-The child uses the parent's MCP connections and follows the `full_codemode` and `direct` settings (`docs/tools.md`, Code mode).
+The child uses the parent's MCP connections, and calls a server's tools the way the parent does (`docs/tools.md`, Code mode).
 
 ## Calls and results
 

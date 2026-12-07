@@ -31,7 +31,6 @@ import {
 } from "@/components/settings/settingsDraft";
 import { useTheme } from "@/components/ThemeProvider";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { ResponsiveDialog } from "@/components/ui/responsive-dialog";
@@ -347,29 +346,6 @@ function SettingsContent({
                     }
                     className="font-mono"
                   />
-                )}
-              </Field>
-            </Section>
-
-            <Section title="Tools">
-              {/* The checkbox's own label carries the field name, so the row label names nothing. */}
-              <Field
-                label="Full code mode"
-                hint="The model calls the built-in tools from Python code too, not only the tools of MCP servers. Applies from the next message."
-                group
-              >
-                {() => (
-                  <label className="flex h-9 w-fit items-center gap-2.5 px-2 select-none">
-                    <Checkbox
-                      checked={draft.full_codemode}
-                      onCheckedChange={(checked) =>
-                        setDraft((prev) => ({ ...prev, full_codemode: checked }))
-                      }
-                    />
-                    <span className="text-ui text-foreground/90">
-                      <span className="sr-only">Full code mode </span>Enabled
-                    </span>
-                  </label>
                 )}
               </Field>
             </Section>
