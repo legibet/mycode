@@ -8,8 +8,7 @@ import logging
 import os
 import string
 import threading
-from collections.abc import AsyncIterator, Callable
-from contextlib import suppress
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,20 +16,18 @@ from typing import Any, cast
 
 import pytest
 
-from mycode import Agent, ToolDoneEvent, ToolOutputEvent, ToolStartEvent
+from mycode import Agent, ToolDoneEvent, ToolOutputEvent
 from mycode.messages import (
     ContentBlock,
     MessageMeta,
     build_message,
     flatten_message_text,
     text_block,
-    tool_use_block,
 )
 from mycode.models import resolve_model_metadata
 from mycode.providers.base import MessageDone, ProviderRequest, ProviderStreamEvent, TextDelta
-from mycode.tools import ToolContext, ToolExecutionResult, ToolOutputCallback
+from mycode.tools import ToolContext, ToolExecutionResult, ToolOutputCallback, ToolSpec
 from mycode.usage import Usage
-from mycode_cli.agent_tool import _Summary
 from mycode_cli.background import BackgroundJob, BackgroundJobs
 from mycode_cli.config import (
     ModelConfig,
@@ -41,10 +38,11 @@ from mycode_cli.config import (
     Settings,
     SubagentConfig,
 )
-from mycode_cli.permissions import PERMISSION_DENIED_OUTPUT, ToolReviewDecision, ToolReviewRequest
+from mycode_cli.mcp import McpServer
+from mycode_cli.permissions import ToolReviewDecision, ToolReviewRequest
 from mycode_cli.runtime import LocalAgentHost, build_agent
 from mycode_cli.sessions import SessionLockedError, SessionStore
-from mycode_cli.workspace import ChildOutcome, CliDeps
+from mycode_cli.workspace import CliDeps
 
 # A list of events, or a function streaming them for the request.
 Turn = list[ProviderStreamEvent] | Callable[[ProviderRequest], AsyncIterator[ProviderStreamEvent]]
@@ -122,7 +120,7 @@ def provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Provider:
 
 @pytest.fixture(autouse=True)
 def child_ids(monkeypatch: pytest.MonkeyPatch) -> None:
-    """New children are named child_a, child_b, ... in start order, never after their call."""
+    """Deterministic ids for ``agent_tool.uuid4`` (child session ids and background job ids)."""
 
     names = (f"child_{letter}" for letter in string.ascii_lowercase)
     monkeypatch.setattr("mycode_cli.agent_tool.uuid4", lambda: SimpleNamespace(hex=next(names)))
@@ -153,12 +151,13 @@ def _parent(
     jobs: BackgroundJobs | None = None,
     permission: PermissionConfig | None = None,
     review: Callable[[ToolReviewRequest], Any] | None = None,
+    mcp: Sequence[McpServer] = (),
 ) -> Agent:
     store = SessionStore(data_dir=tmp_path / "sessions")
     settings = _settings(tmp_path, permission=permission, providers={})
     resolved = _resolved()
     host = LocalAgentHost(
-        store=store, settings=settings, resolved_provider=resolved, session_id="parent", review=review
+        store=store, settings=settings, resolved_provider=resolved, session_id="parent", review=review, mcp=mcp
     )
     return build_agent(
         store=store,
@@ -168,6 +167,7 @@ def _parent(
         review=review,
         jobs=jobs,
         agents=host,
+        mcp=mcp,
     )
 
 
@@ -233,6 +233,7 @@ class TestBlocking:
         self, tmp_path: Path, provider: _Provider
     ) -> None:
         parent = _parent(tmp_path)
+        (tmp_path / "work" / "AGENTS.md").write_text("Follow repo rules.\n")
         (tmp_path / "work" / "notes.txt").write_text("hello\n")
         args = {"description": "Read the notes", "prompt": "summarize notes.txt"}
         provider.script("parent", _call("call_a", "agent", args), _text("ok"))
@@ -265,7 +266,10 @@ class TestBlocking:
         [first, _] = provider.requests_for("child_a")
         _date_notice, prompt = first.messages[0]["content"]
         assert prompt == text_block("summarize notes.txt")
-        assert "You are a subagent in mycode" in first.system
+        assert first.system.index("You are a subagent in mycode") < first.system.index("Follow repo rules.")
+        assert first.system.index("Follow repo rules.") < first.system.index(
+            f"Current working directory: {tmp_path / 'work'}"
+        )
         assert "agent" not in {tool["name"] for tool in first.tools}
 
         assert _children(parent) == ["child_a"]
@@ -309,16 +313,32 @@ class TestBlocking:
 
         assert lines[:3] == [f"Read {Path('src') / 'a.py'}\n", f"Read {tmp_path / 'b.py'}\n", f"Bash ls {work}\n"]
 
-    def test_summary_lines_put_calls_made_by_code_under_the_python_call(self, tmp_path: Path) -> None:
+    async def test_summary_lines_put_calls_made_by_code_under_the_python_call(
+        self, tmp_path: Path, provider: _Provider
+    ) -> None:
+        stub = ToolSpec(
+            name="mcp__notes__ping",
+            description="Ping.",
+            input_schema={"type": "object", "properties": {}},
+            runner=lambda _ctx, _args: ToolExecutionResult(output="pong"),
+        )
+        parent = _parent(tmp_path, mcp=(McpServer(name="notes", description="Notes", tools=(stub,)),))
+        (tmp_path / "work" / "a.py").write_text("x = 1\n", encoding="utf-8")
+        provider.script(
+            "child_a",
+            _call("c1", "python", {"description": "Count the notes", "code": 'Path("a.py").read_text()'}),
+            _text("done"),
+        )
         lines: list[str] = []
-        summary = _Summary(lambda output="", /, *, metadata=None: lines.append(output), tmp_path)
 
-        python = tool_use_block(tool_id="c1", name="python", input={"description": "Count the notes", "code": "..."})
-        read = tool_use_block(tool_id="c1/1", name="read", input={"path": str(tmp_path / "a.py")})
-        summary.add(ToolStartEvent(tool_call=python))
-        summary.add(ToolStartEvent(tool_call=read, parent_tool_use_id="c1"))
+        def emit(output: str = "", /, *, metadata: dict[str, Any] | None = None) -> None:
+            if output:
+                lines.append(output)
 
-        assert lines == ["Python Count the notes\n", "  Read a.py\n"]
+        result = await _call_tool(parent, "call_a", emit=emit)
+
+        assert result.is_error is False
+        assert lines == ["Python Count the notes\n", "  Read a.py\n", "done\n"]
 
     async def test_parent_cancel_stops_the_child_and_returns_its_partial_text(
         self, tmp_path: Path, provider: _Provider
@@ -482,9 +502,7 @@ class TestBackground:
         assert reviewed == []
         result = _host(parent).children.load_messages_sync("child_a")[2]["content"][0]
         assert result["type"] == "tool_result"
-        assert result["output"] == (
-            f"{PERMISSION_DENIED_OUTPUT}: bash call needs level standard, this agent allows safe"
-        )
+        assert result["output"] == "error: permission denied: bash call needs level standard, this agent allows safe"
 
     async def test_stopped_child_delivers_how_to_continue_it(self, tmp_path: Path, provider: _Provider) -> None:
         jobs = BackgroundJobs()
@@ -535,6 +553,8 @@ class TestBackground:
         host = _host(parent)
         assert not host.locks["child_a"].locked()
         host.children.lock("child_a", "test").release()
+        assert provider.requests == []
+        assert _info(parent, "child_a")["last"]["status"] == "cancelled"
         assert jobs.pending == []
         assert jobs.jobs == []
 
@@ -879,9 +899,9 @@ class TestChildSetup:
         assert result.output.startswith("nothing changed")
         results = _host(parent).children.load_messages_sync("child_a")[2]["content"]
         outputs = [block["output"] for block in results if block["type"] == "tool_result"]
-        assert outputs[0] == f"{PERMISSION_DENIED_OUTPUT}: write call needs level safe, this agent allows readonly"
-        assert outputs[1] == f"{PERMISSION_DENIED_OUTPUT}: bash call needs level standard, this agent allows readonly"
-        assert not outputs[2].startswith(PERMISSION_DENIED_OUTPUT)
+        assert outputs[0] == "error: permission denied: write call needs level safe, this agent allows readonly"
+        assert outputs[1] == "error: permission denied: bash call needs level standard, this agent allows readonly"
+        assert not outputs[2].startswith("error: permission denied")
         assert not (tmp_path / "work" / "made.txt").exists()
 
     async def test_a_level_above_the_parents_is_lowered_to_it(self, tmp_path: Path, provider: _Provider) -> None:
@@ -931,24 +951,24 @@ class TestChildSetup:
     async def test_a_prompt_steered_before_the_run_starts_reaches_the_turn(
         self, tmp_path: Path, provider: _Provider
     ) -> None:
-        parent = _parent(tmp_path)
-        host = _host(parent)
-        child, _, _ = host.build(session_id="child_a", description="d", background=True)
+        jobs = BackgroundJobs()
+        parent = _parent(tmp_path, jobs=jobs)
         provider.script("child_a", _text("first"), _text("second"))
 
-        async def on_complete(_outcome: ChildOutcome) -> None:
-            pass
+        await _call_tool(parent, "call_b", background=True)
+        result = await _call_tool(parent, "call_r", resume="child_a", prompt="also this")
+        assert provider.requests == []
+        await _finish_jobs(jobs)
 
-        turn = host.start_turn(child, "go", session_id="child_a", description="d", on_complete=on_complete)
-        assert turn.steer("also this")
-        async with asyncio.timeout(5):
-            [_ async for _ in turn.events]
-
-        assert turn.outcome is not None
-        assert (turn.outcome.status, turn.outcome.text) == ("completed", "second")
+        assert result == ToolExecutionResult(
+            output="Message delivered to running agent child_a",
+            metadata={"session_id": "child_a", "steered": True},
+        )
         steered = provider.requests_for("child_a")[1].messages[-1]
         assert steered["meta"].get("steer") is True
         assert flatten_message_text(steered) == "also this"
+        [block] = jobs.pending
+        assert block["text"] == "Agent finished: Find things\n\nsecond"
 
     async def test_a_call_stopped_during_setup_leaves_the_child_free(
         self, tmp_path: Path, provider: _Provider, monkeypatch: pytest.MonkeyPatch
@@ -965,36 +985,14 @@ class TestChildSetup:
 
         monkeypatch.setattr(host, "build", slow_build)
         call = asyncio.create_task(_call_tool(parent, "call_a"))
-        await asyncio.to_thread(building.wait, 5)
+        assert await asyncio.to_thread(building.wait, 5)
         call.cancel()
         proceed.set()
         async with asyncio.timeout(5):
-            with suppress(asyncio.CancelledError):
+            with pytest.raises(asyncio.CancelledError):
                 await call
-            while host.locks["child_a"].locked():  # noqa: ASYNC110
-                await asyncio.sleep(0.01)
+        async with asyncio.timeout(2), host.locks["child_a"]:
+            pass
 
         host.children.lock("child_a", "test").release()
         assert provider.requests == []
-
-    async def test_cancel_before_the_turn_starts_ends_it_without_a_request(
-        self, tmp_path: Path, provider: _Provider
-    ) -> None:
-        parent = _parent(tmp_path)
-        host = _host(parent)
-        child, _, _ = host.build(session_id="child_a", description="d", background=False)
-        outcomes: list[ChildOutcome] = []
-
-        async def on_complete(outcome: ChildOutcome) -> None:
-            outcomes.append(outcome)
-
-        turn = host.start_turn(child, "go", session_id="child_a", description="d", on_complete=on_complete)
-        turn.cancel()
-        events = [event async for event in turn.events]
-
-        assert turn.task.done()
-        assert events == []
-        assert provider.requests == []
-        assert outcomes == [turn.outcome]
-        assert turn.outcome is not None
-        assert (turn.outcome.status, turn.outcome.error) == ("cancelled", "cancelled")

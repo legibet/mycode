@@ -49,17 +49,10 @@ async def _call(
     return await spec.execute(ctx, args)
 
 
-@pytest.mark.asyncio
-async def test_local_fetch_converts_html_and_rejects_binary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        if request.url.path == "/image":
-            return httpx2.Response(200, headers={"content-type": "image/png"}, content=b"png")
-        if request.url.path == "/large":
-            return httpx2.Response(
-                200,
-                headers={"content-type": "text/plain", "content-length": str(5 * 1024 * 1024 + 1)},
-            )
-        return httpx2.Response(
+async def test_local_fetch_converts_html_to_markdown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _use_transport(
+        monkeypatch,
+        lambda _request: httpx2.Response(
             200,
             headers={"content-type": "text/html; charset=utf-8"},
             text=(
@@ -67,23 +60,45 @@ async def test_local_fetch_converts_html_and_rejects_binary(tmp_path: Path, monk
                 '<p>Read <a href="/docs">the docs</a>.</p>'
                 '<img src="data:image/png;base64,AAAA"></body></html>'
             ),
-        )
-
-    _use_transport(monkeypatch, handler)
-
-    page = await _call(tmp_path, WebConfig(), "webfetch", {"url": "https://example.test/page"})
-    image = await _call(tmp_path, WebConfig(), "webfetch", {"url": "https://example.test/image"})
-    large = await _call(tmp_path, WebConfig(), "webfetch", {"url": "https://example.test/large"})
-
-    assert page.output == "# Guide\n\nRead [the docs](/docs)."
-    assert image == ToolExecutionResult(
-        output="error: unsupported content type: image/png",
-        is_error=True,
+        ),
     )
-    assert large == ToolExecutionResult(output="error: response too large (over 5MB)", is_error=True)
+
+    result = await _call(tmp_path, WebConfig(), "webfetch", {"url": "https://example.test/page"})
+
+    assert result == ToolExecutionResult(output="# Guide\n\nRead [the docs](/docs).")
 
 
-@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("headers", "content", "expected"),
+    [
+        pytest.param(
+            {"content-type": "image/png"},
+            b"png",
+            "error: unsupported content type: image/png",
+            id="binary-content-type",
+        ),
+        pytest.param(
+            {"content-type": "text/plain", "content-length": str(5 * 1024 * 1024 + 1)},
+            b"",
+            "error: response too large (over 5MB)",
+            id="content-length-over-5mb",
+        ),
+    ],
+)
+async def test_local_fetch_rejects_unsupported_and_oversized_responses(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    headers: dict[str, str],
+    content: bytes,
+    expected: str,
+) -> None:
+    _use_transport(monkeypatch, lambda _request: httpx2.Response(200, headers=headers, content=content))
+
+    result = await _call(tmp_path, WebConfig(), "webfetch", {"url": "https://example.test/resource"})
+
+    assert result == ToolExecutionResult(output=expected, is_error=True)
+
+
 async def test_local_fetch_retries_403_and_preserves_markdown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     user_agents: list[str] = []
 
@@ -105,7 +120,6 @@ async def test_local_fetch_retries_403_and_preserves_markdown(tmp_path: Path, mo
     assert user_agents[1].startswith("Mozilla/")
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("content", "limit"),
     [
@@ -136,16 +150,17 @@ async def test_fetch_truncates_the_head_and_saves_the_full_content(
     assert spill.read_text(encoding="utf-8") == content
 
 
-@pytest.mark.asyncio
 async def test_fetch_timeout_is_a_whole_call_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    chunks_sent = 0
+
     class SlowStream(httpx2.AsyncByteStream):
         @override
         async def __aiter__(self):
-            yield b"first"
-            await asyncio.sleep(0.6)
-            yield b"second"
-            await asyncio.sleep(0.6)
-            yield b"third"
+            nonlocal chunks_sent
+            for chunk in (b"first", b"second", b"third", b"fourth"):
+                yield chunk
+                chunks_sent += 1
+                await asyncio.sleep(0.35)
 
     _use_transport(
         monkeypatch,
@@ -156,28 +171,28 @@ async def test_fetch_timeout_is_a_whole_call_budget(tmp_path: Path, monkeypatch:
         ),
     )
 
-    result = await _call(
-        tmp_path,
-        WebConfig(),
-        "webfetch",
-        {"url": "https://example.test", "timeout": 1},
-    )
+    async with asyncio.timeout(5):
+        result = await _call(
+            tmp_path,
+            WebConfig(),
+            "webfetch",
+            {"url": "https://example.test", "timeout": 1},
+        )
 
+    assert 1 <= chunks_sent < 4
     assert result == ToolExecutionResult(
-        output=("error: request timed out after 1s; retry with a larger timeout (max 120) if the site is slow"),
+        output="error: request timed out after 1s; retry with a larger timeout (max 120) if the site is slow",
         is_error=True,
     )
 
 
-@pytest.mark.asyncio
 async def test_tavily_search_maps_request_and_returns_bounded_results(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    seen: dict[str, object] = {}
+    requests: list[httpx2.Request] = []
 
     def handler(request: httpx2.Request) -> httpx2.Response:
-        seen.update(json.loads(request.content))
-        assert request.headers["x-tavily-access-mode"] == "keyless"
+        requests.append(request)
         return httpx2.Response(
             200,
             json={
@@ -205,21 +220,22 @@ async def test_tavily_search_maps_request_and_returns_bounded_results(
         },
     )
 
-    assert seen["max_results"] == 10
-    assert seen["search_depth"] == "advanced"
-    assert seen["time_range"] == "week"
-    assert seen["include_domains"] == ["python.org"]
+    [request] = requests
+    body = json.loads(request.content)
+    assert request.headers["x-tavily-access-mode"] == "keyless"
+    assert body["max_results"] == 10
+    assert body["search_depth"] == "advanced"
+    assert body["time_range"] == "week"
+    assert body["include_domains"] == ["python.org"]
     assert result.metadata == {"results": 1}
     assert result.output.endswith("x" * 400)
 
 
-@pytest.mark.asyncio
 async def test_exa_search_uses_highlights_and_provider_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    seen: dict[str, object] = {}
+    requests: list[httpx2.Request] = []
 
     def handler(request: httpx2.Request) -> httpx2.Response:
-        seen.update(json.loads(request.content))
-        assert request.headers["x-api-key"] == "exa-key"
+        requests.append(request)
         return httpx2.Response(
             200,
             json={
@@ -241,9 +257,12 @@ async def test_exa_search_uses_highlights_and_provider_key(tmp_path: Path, monke
         {"query": "typed python", "search_depth": "deep", "exclude_domains": ["spam.test"]},
     )
 
-    assert seen["type"] == "deep-lite"
-    assert seen["excludeDomains"] == ["spam.test"]
-    assert seen["contents"] == {"highlights": {"maxCharacters": 400}}
+    [request] = requests
+    body = json.loads(request.content)
+    assert request.headers["x-api-key"] == "exa-key"
+    assert body["type"] == "deep-lite"
+    assert body["excludeDomains"] == ["spam.test"]
+    assert body["contents"] == {"highlights": {"maxCharacters": 400}}
     assert result.output == "1. Exa result\nhttps://example.test/exa\nfirst second"
 
 

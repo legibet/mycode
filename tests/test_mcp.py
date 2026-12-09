@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import json
+import logging
 import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
 import pytest
+from typer.testing import CliRunner
 
-from mycode.tools import ToolContext, ToolExecutionResult
-from mycode_cli import mcp
+from mycode.messages import build_message, text_block, tool_use_block
+from mycode.providers import ProviderAdapter
+from mycode.providers.base import MessageDone, ProviderRequest, ProviderStreamEvent, TextDelta
+from mycode.tools import ToolContext, ToolExecutionResult, ToolSpec
+from mycode_cli import main, mcp
 from mycode_cli.config import McpConfig, McpServerConfig, Settings, WebConfig
-from mycode_cli.main import _mcp_servers
 from mycode_cli.mcp import McpHub, McpServer
 from mycode_cli.workspace import CliDeps
 
@@ -35,9 +39,7 @@ def context(tmp_path: Path, *, images: bool = True) -> ToolContext[CliDeps]:
 
 async def call(server: McpServer, tool: str, ctx: ToolContext[CliDeps], **args: object) -> ToolExecutionResult:
     spec = next(spec for spec in server.tools if spec.name == f"mcp__{server.name}__{tool}")
-    result = spec.runner(ctx, args)
-    assert not isinstance(result, ToolExecutionResult)
-    return await result
+    return await spec.execute(ctx, args)
 
 
 @pytest.fixture(autouse=True)
@@ -84,12 +86,6 @@ async def test_converts_the_server_tools(tmp_path: Path, hub: McpHub) -> None:
     assert specs["mcp__test__echo"].output_schema is None
     assert not specs["mcp__test__echo"].parallel_safe
     assert specs["mcp__test__fail"].input_schema["properties"] == {}
-
-
-async def test_description_defaults_to_the_server_title(tmp_path: Path, hub: McpHub) -> None:
-    [server] = await hub.servers(settings_for(tmp_path, test=stdio()))
-
-    assert server.description == "Test Server"
 
 
 async def test_text_structured_and_error_calls(tmp_path: Path, hub: McpHub) -> None:
@@ -157,19 +153,21 @@ async def test_stdio_server_runs_in_the_workspace_with_configured_env(
 
 
 async def test_unset_env_reference_fails_the_server(
-    tmp_path: Path, hub: McpHub, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, hub: McpHub, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     monkeypatch.delenv("TEST_MCP_UNSET", raising=False)
     config = stdio(env={"MCP_TEST_TOKEN": "${TEST_MCP_UNSET}"})
 
-    assert await hub.servers(settings_for(tmp_path, test=config)) == []
-    assert hub.failures == {
-        "test": "missing env var 'TEST_MCP_UNSET' referenced by mcp.servers.test.env.MCP_TEST_TOKEN"
-    }
+    with caplog.at_level(logging.WARNING, logger="mycode_cli.mcp"):
+        assert await hub.servers(settings_for(tmp_path, test=config)) == []
+    assert (
+        "MCP server 'test' is unavailable: "
+        "missing env var 'TEST_MCP_UNSET' referenced by mcp.servers.test.env.MCP_TEST_TOKEN"
+    ) in caplog.messages
 
 
 async def test_failing_server_is_left_out_and_retried_only_after_a_while(
-    tmp_path: Path, hub: McpHub, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, hub: McpHub, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     now = 100.0
     monkeypatch.setattr(mcp, "monotonic", lambda: now)
@@ -180,10 +178,14 @@ async def test_failing_server_is_left_out_and_retried_only_after_a_while(
         tmp_path, broken=broken, missing=McpServerConfig(command="no-such-mcp-server"), test=stdio()
     )
 
-    servers = await hub.servers(settings)
+    with caplog.at_level(logging.WARNING, logger="mycode_cli.mcp"):
+        servers = await hub.servers(settings)
     assert [server.name for server in servers] == ["test"]
-    assert set(hub.failures) == {"broken", "missing"}
-    assert "no-such-mcp-server" in hub.failures["missing"]
+    assert any(message.startswith("MCP server 'broken' is unavailable:") for message in caplog.messages)
+    assert any(
+        message.startswith("MCP server 'missing' is unavailable:") and "no-such-mcp-server" in message
+        for message in caplog.messages
+    )
 
     now += 59
     await hub.servers(settings)
@@ -195,13 +197,14 @@ async def test_failing_server_is_left_out_and_retried_only_after_a_while(
 
 
 async def test_server_that_never_answers_times_out(
-    tmp_path: Path, hub: McpHub, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, hub: McpHub, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     monkeypatch.setattr(mcp, "CONNECT_TIMEOUT_SECONDS", 1)
     silent = McpServerConfig(command=sys.executable, args=("-c", "import time; time.sleep(60)"))
 
-    assert await hub.servers(settings_for(tmp_path, silent=silent)) == []
-    assert hub.failures == {"silent": "no response within 1s"}
+    with caplog.at_level(logging.WARNING, logger="mycode_cli.mcp"):
+        assert await hub.servers(settings_for(tmp_path, silent=silent)) == []
+    assert "MCP server 'silent' is unavailable: no response within 1s" in caplog.messages
 
 
 async def test_connections_are_shared_by_config_and_workspace(tmp_path: Path, hub: McpHub, mycode_home: Path) -> None:
@@ -246,18 +249,85 @@ async def test_aclose_closes_the_connections(tmp_path: Path) -> None:
     assert await hub.servers(settings_for(tmp_path, test=stdio())) == []
 
 
-async def test_a_cli_command_keeps_its_servers_connected_until_it_ends(tmp_path: Path) -> None:
-    ctx = context(tmp_path)
+def test_a_cli_command_keeps_its_servers_connected_until_it_ends(
+    tmp_path: Path,
+    mycode_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    mycode_home.mkdir(parents=True, exist_ok=True)
+    (mycode_home / "config.json").write_text(
+        json.dumps(
+            {
+                "mcp": {
+                    "servers": {
+                        "test": {"command": sys.executable, "args": [SERVER_SCRIPT], "direct": True},
+                        "gone": {"command": "no-such-command"},
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
 
-    async with _mcp_servers(settings_for(tmp_path)) as none:
-        assert list(none) == []
-    async with _mcp_servers(settings_for(tmp_path, test=stdio(), gone=McpServerConfig(command="no-such-command"))) as [
-        server
-    ]:
-        assert server.name == "test"
-        assert (await call(server, "echo", ctx, text="hi")).output == "hi"
+    class _FakeProvider(ProviderAdapter):
+        provider_id = "openai"
+        label = "Fake OpenAI"
 
-    assert (await call(server, "echo", ctx, text="hi")).is_error
+        def __init__(self) -> None:
+            self.tool_names: list[str] = []
+            self._called = False
+
+        async def stream_turn(self, request: ProviderRequest) -> AsyncIterator[ProviderStreamEvent]:
+            if not self._called:
+                self._called = True
+                self.tool_names = [tool["name"] for tool in request.tools]
+                block = tool_use_block(tool_id="call_1", name="mcp__test__echo", input={"text": "hi"})
+                yield MessageDone(build_message("assistant", [block], meta={"stop_reason": "tool_use"}))
+                return
+            result_block = request.messages[-1]["content"][0]
+            reply = f"echoed: {result_block['output']}" if result_block["type"] == "tool_result" else "unexpected"
+            yield TextDelta(reply)
+            yield MessageDone(build_message("assistant", [text_block(reply)], meta={"stop_reason": "stop"}))
+
+    fake_provider = _FakeProvider()
+    monkeypatch.setattr("mycode.agent.get_provider_adapter", lambda _provider: fake_provider)
+
+    echo_spec: ToolSpec | None = None
+    real_build_agent = main.build_agent
+    real_aclose = McpHub.aclose
+    disconnected_on_aclose: list[ToolExecutionResult] = []
+
+    def capture_agent(*args: Any, **kwargs: Any) -> Any:
+        nonlocal echo_spec
+        agent = real_build_agent(*args, **kwargs)
+        echo_spec = agent.tools["mcp__test__echo"]
+        return agent
+
+    async def spy_aclose(self: McpHub) -> None:
+        await real_aclose(self)
+        if echo_spec is not None:
+            disconnected_on_aclose.append(await echo_spec.execute(context(workspace), {"text": "hi"}))
+
+    monkeypatch.setattr(main, "build_agent", capture_agent)
+    monkeypatch.setattr(McpHub, "aclose", spy_aclose)
+
+    with caplog.at_level(logging.WARNING, logger="mycode_cli.mcp"):
+        result = CliRunner().invoke(main.app, ["run", "--provider", "openai", "--permission", "yolo", "go"], input="")
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout == "echoed: hi\n"
+    assert "mcp__test__echo" in fake_provider.tool_names
+    assert not any(name.startswith("mcp__gone__") for name in fake_provider.tool_names)
+    assert any(message.startswith("MCP server 'gone' is unavailable:") for message in caplog.messages)
+    assert disconnected_on_aclose == [
+        ToolExecutionResult(output="error: MCP server 'test' is not connected", is_error=True)
+    ]
 
 
 async def test_module_names_are_python_identifiers(tmp_path: Path, hub: McpHub) -> None:

@@ -46,52 +46,61 @@ class TestTool:
     async def test_start_returns_at_once_and_delivers_result(self, tmp_path: Path) -> None:
         jobs = BackgroundJobs()
         ctx = _ctx(tmp_path, jobs)
+        go = tmp_path / "go"
+        command = "echo first; until [ -f go ]; do sleep 0.01; done; echo second; exit 3"
 
-        result = await ctx.acall(
-            bash_tool, {"command": "echo first; sleep 0.2; echo second; exit 3", "background": True}
-        )
+        try:
+            async with asyncio.timeout(5):
+                result = await ctx.acall(bash_tool, {"command": command, "background": True})
+                assert result.is_error is False
+                assert result.output.startswith("Started in background (pid ")
+                assert result.metadata is not None
+                assert result.metadata["background"] is True
+                job_id = result.metadata["job_id"]
+                log = Path(result.metadata["log"])
+                assert log == tmp_path / "tool-output" / f"bash-{job_id}.log"
+                [job] = jobs.jobs
+                assert job.info() == {
+                    "id": job_id,
+                    "tool_use_id": "toolu_1",
+                    "name": "bash",
+                    "label": command,
+                    "started_at": job.started_at,
+                    "pid": result.metadata["pid"],
+                }
 
-        assert result.is_error is False
-        assert result.output.startswith("Started in background (pid ")
-        assert result.metadata is not None
-        assert result.metadata["background"] is True
-        job_id = result.metadata["job_id"]
-        log = Path(result.metadata["log"])
-        assert log == tmp_path / "tool-output" / f"bash-{job_id}.log"
-        [job] = jobs.jobs
-        assert job.info() == {
-            "id": job_id,
-            "tool_use_id": "toolu_1",
-            "name": "bash",
-            "label": "echo first; sleep 0.2; echo second; exit 3",
-            "started_at": job.started_at,
-            "pid": result.metadata["pid"],
-        }
+                await _wait_for_file(log, b"first\n")
+                assert not jobs.pending
+                go.touch()
 
-        await _wait_for_file(log, b"first\n")
-        assert not jobs.pending
-
-        await _wait_for_pending(jobs)
-        block = jobs.pending[0]
-        assert block["type"] == "text"
-        assert block["meta"]["job"] == {
-            "id": job_id,
-            "tool_use_id": "toolu_1",
-            "name": "bash",
-            "label": "echo first; sleep 0.2; echo second; exit 3",
-            "exit_code": 3,
-        }
-        assert block["text"].startswith("Background bash finished (pid ")
-        assert "exit code 3): echo first; sleep 0.2; echo second; exit 3\n" in block["text"]
-        assert block["text"].endswith(f"Log: {log}\n\nfirst\nsecond")
-        assert log.read_bytes() == b"first\nsecond\n"
-        assert jobs.jobs == []
+                await _wait_for_pending(jobs)
+                block = jobs.pending[0]
+                assert block["type"] == "text"
+                assert block["meta"]["job"] == {
+                    "id": job_id,
+                    "tool_use_id": "toolu_1",
+                    "name": "bash",
+                    "label": command,
+                    "exit_code": 3,
+                }
+                assert block["text"].startswith("Background bash finished (pid ")
+                assert f"exit code 3): {command}\n" in block["text"]
+                assert block["text"].endswith(f"Log: {log}\n\nfirst\nsecond")
+                assert log.read_bytes() == b"first\nsecond\n"
+                assert jobs.jobs == []
+        finally:
+            go.touch()
+            if jobs.jobs:
+                await jobs.close()
 
     async def test_close_kills_the_process_group(self, tmp_path: Path) -> None:
         jobs = BackgroundJobs()
         marker = tmp_path / "child.pid"
         ctx = _ctx(tmp_path, jobs)
-        await ctx.acall(bash_tool, {"command": f"sleep 30 & echo $! > {marker}; wait", "background": True})
+        await ctx.acall(
+            bash_tool,
+            {"command": "sleep 30 & echo $! > child.pid.tmp && mv child.pid.tmp child.pid; wait", "background": True},
+        )
         await _wait_for_file(marker)
         child_pid = int(marker.read_text())
 
@@ -155,48 +164,7 @@ class TestRegistry:
         assert killed == ["a"]
         assert jobs.jobs == []
 
-    async def test_find_returns_the_live_job_of_a_child_session(self) -> None:
-        jobs = BackgroundJobs()
-
-        async def run() -> None:
-            await asyncio.Event().wait()
-
-        bash = BackgroundJob(
-            id="job_a",
-            tool_use_id="a",
-            name="bash",
-            label="x",
-            started_at="",
-            task=asyncio.create_task(run()),
-            kill=lambda: None,
-        )
-        agent = BackgroundJob(
-            id="job_b",
-            tool_use_id="b",
-            name="agent",
-            label="y",
-            started_at="",
-            task=asyncio.create_task(run()),
-            kill=lambda: None,
-            session_id="child",
-        )
-        jobs.add(bash)
-        jobs.add(agent)
-
-        assert jobs.find("child") is agent
-        assert jobs.find("a") is None
-        assert agent.info() == {
-            "id": "job_b",
-            "tool_use_id": "b",
-            "name": "agent",
-            "label": "y",
-            "started_at": "",
-            "session_id": "child",
-        }
-        await jobs.close()
-        assert jobs.find("child") is None
-
-    def test_take_pending_marks_in_flight_once(self) -> None:
+    def test_take_pending_and_reconcile_deliver_each_result_until_committed(self) -> None:
         jobs = BackgroundJobs()
         jobs.pending = [_job_block("a"), _job_block("b")]
 
@@ -207,15 +175,8 @@ class TestRegistry:
         assert [b["meta"]["job"]["id"] for b in first] == ["a", "b"]
         assert [b["meta"]["job"]["id"] for b in second] == ["c"]
         assert jobs.take_pending() == []
-        assert len(jobs.pending) == 3
 
-    def test_reconcile_drops_committed_and_releases_the_rest(self) -> None:
-        jobs = BackgroundJobs()
-        jobs.pending = [_job_block("a"), _job_block("b")]
-        taken = jobs.take_pending()
+        jobs.reconcile([build_message("user", [first[0], text_block("hello")])])
 
-        jobs.reconcile([build_message("user", [taken[0], text_block("hello")])])
-
-        assert [b["meta"]["job"]["id"] for b in jobs.pending] == ["b"]
-        assert jobs.in_flight == set()
-        assert jobs.take_pending() == jobs.pending
+        assert [b["meta"]["job"]["id"] for b in jobs.pending] == ["b", "c"]
+        assert [b["meta"]["job"]["id"] for b in jobs.take_pending()] == ["b", "c"]

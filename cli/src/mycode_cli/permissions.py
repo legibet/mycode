@@ -104,8 +104,8 @@ def build_permission_hooks(
 
     @hooks.before_tool
     async def check_permission(ctx: ToolHookContext[CliDeps]) -> ToolExecutionResult | None:
-        check = classify_tool(ctx, project=settings.project, skill_roots=skill_roots, mcp=settings.mcp)
-        decision = permission_decision(settings.permission, check.tier)
+        check = _classify_tool(ctx, project=settings.project, skill_roots=skill_roots, mcp=settings.mcp)
+        decision = _permission_decision(settings.permission, check.tier)
         if decision == "allow":
             return None
 
@@ -134,7 +134,7 @@ def build_permission_hooks(
     return hooks
 
 
-def permission_decision(permission: PermissionConfig, tier: PermissionLevel) -> PermissionDecision:
+def _permission_decision(permission: PermissionConfig, tier: PermissionLevel) -> PermissionDecision:
     if _LEVEL_RANK[tier] <= _LEVEL_RANK[permission.level]:
         return "allow"
     return permission.mode
@@ -153,7 +153,7 @@ def _mcp_server(tool_name: str) -> str | None:
     return rest.partition("__")[0] if prefix == "mcp" and rest else None
 
 
-def classify_tool(
+def _classify_tool(
     ctx: ToolHookContext[CliDeps],
     *,
     project: str,
@@ -383,12 +383,10 @@ def _git_subcommand(words: list[str]) -> str | None:
 
 
 __all__ = [
-    "PERMISSION_DENIED_BY_USER_OUTPUT",
     "PERMISSION_DENIED_OUTPUT",
     "ToolReviewCallback",
     "ToolReviewDecision",
     "ToolReviewRequest",
     "build_permission_hooks",
-    "classify_tool",
-    "permission_decision",
+    "narrow_permission",
 ]

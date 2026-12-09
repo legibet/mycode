@@ -36,7 +36,8 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 @pytest.fixture
-def client() -> Iterator[TestClient]:
+def client(home: Path) -> Iterator[TestClient]:
+    del home
     with TestClient(create_api_app()) as client:
         yield client
 
@@ -191,6 +192,7 @@ class TestSettingsApi:
     @pytest.mark.parametrize(
         ("config", "error"),
         [
+            ({"providers": "not-an-object"}, "providers must be an object"),
             ({"providers": {"weird": {"type": "not-a-real-provider"}}}, "unsupported type"),
             ({"compact_threshold": float("nan")}, "compact_threshold"),
         ],

@@ -92,8 +92,6 @@ class McpHub:
     """The MCP servers of this process: connected on first use, shared by every agent, closed with aclose()."""
 
     def __init__(self) -> None:
-        # Server name -> why its last connection attempt failed; removed once it connects.
-        self.failures: dict[str, str] = {}
         self._connections: dict[_Key, _Connection] = {}
         self._retry_at: dict[_Key, float] = {}
         self._closed = False
@@ -122,14 +120,13 @@ class McpHub:
 
         await connection.ready.wait()
         if connection.server is not None:
-            self.failures.pop(name, None)
             return connection.server
         # Concurrent callers wait on the same attempt; the first one to wake records the failure.
         if self._connections.get(key) is connection:
             del self._connections[key]
             self._retry_at[key] = monotonic() + RETRY_AFTER_SECONDS
-            self.failures[name] = connection.error or "connection failed"
-            logger.warning("MCP server %r is unavailable: %s", name, self.failures[name])
+            reason = connection.error or "connection failed"
+            logger.warning("MCP server %r is unavailable: %s", name, reason)
         return None
 
     async def aclose(self) -> None:

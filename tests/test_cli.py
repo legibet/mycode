@@ -320,6 +320,22 @@ class TestRunSessionSelection:
         assert json.loads(result.stdout)["session_id"] == "second"
         assert [request.session_id for request in cli_env.provider.requests] == ["second"]
 
+    def test_failed_setup_does_not_create_a_catalog_entry(
+        self, cli_env: _CliEnv, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        asyncio.run(cli_env.store.create_session("existing", cwd=str(cli_env.workspace)))
+
+        def fail_build(*_args: Any, **_kwargs: Any) -> Any:
+            raise ValueError("setup failed")
+
+        monkeypatch.setattr("mycode_cli.main.build_agent", fail_build)
+
+        result = CliRunner().invoke(app, ["run", "--format", "json", "hello"], input="")
+
+        assert result.exit_code == 1
+        assert json.loads(result.stdout)["error"] == "setup failed"
+        assert [item["id"] for item in asyncio.run(cli_env.store.list_sessions())] == ["existing"]
+
 
 def test_cli_rejects_non_positive_max_turns() -> None:
     result = CliRunner().invoke(app, ["run", "--max-turns", "0", "hello"])

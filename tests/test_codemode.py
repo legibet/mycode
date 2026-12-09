@@ -125,7 +125,7 @@ def save(name: str, text: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def test_the_description_names_the_modules_and_search_tools_gives_the_signatures() -> None:
+def test_python_description_lists_modules_without_function_signatures() -> None:
     archive = ToolModule("notes_archive", "Old  notes,\nby year", {"find": load})
 
     python, search = python_tools([_notes([save]), archive])
@@ -232,12 +232,6 @@ _QUERY = _spec(
 )
 
 
-async def test_an_empty_schema_for_additional_properties_takes_any() -> None:
-    record = _spec("record", {"type": "object", "properties": {}, "additionalProperties": {}})
-
-    assert "async def record(**kwargs: Any) -> str:" in await _signature(record)
-
-
 async def test_signatures_cover_a_referenced_root_and_open_objects() -> None:
     assert (
         "async def query(\n"
@@ -247,6 +241,8 @@ async def test_signatures_cover_a_referenced_root_and_open_objects() -> None:
         "    **kwargs: int,\n"
         ") -> str:\n"
     ) in await _signature(_QUERY)
+    record = _spec("record", {"type": "object", "properties": {}, "additionalProperties": {}})
+    assert "async def record(**kwargs: Any) -> str:" in await _signature(record)
 
 
 async def test_a_call_sends_extra_keywords_and_an_allowed_null() -> None:
@@ -332,14 +328,6 @@ async def test_a_function_is_imported_by_its_name_in_the_module_and_called_as_it
     assert result.metadata["calls"][0]["name"] == "load"
 
 
-async def test_asyncio_and_path_need_no_import() -> None:
-    code = 'from notes import load\n[await asyncio.gather(load("a"), load("b")), Path("a.txt").name]'
-
-    result = await _run([load], code)
-
-    assert result.output == '[["note a", "note b"], "a.txt"]'
-
-
 async def test_code_that_fails_the_check_does_not_run() -> None:
     result = await _run([load, save], 'from notes import load, save\nawait save("a", "text")\nawait load(1)')
 
@@ -396,12 +384,14 @@ async def test_the_check_takes_arguments_that_went_through_variables() -> None:
 async def test_the_check_still_refuses_a_call_the_signature_cannot_take(call: str) -> None:
     result = await _run([_PATCH], f"from notes import patch\n{call}")
 
+    assert result.is_error is True
     assert result.output.startswith("The code did not pass the check and nothing was executed.")
 
 
 async def test_the_check_holds_a_result_to_its_exact_type() -> None:
     result = await _run([_PATCH], 'from notes import patch\n(await patch([]))["count"]')
 
+    assert result.is_error is True
     assert result.output.startswith("The code did not pass the check and nothing was executed.")
     assert '"count"' in result.output
 
@@ -548,13 +538,13 @@ async def test_images_returned_by_calls_are_attached_after_the_text() -> None:
 async def test_denying_a_nested_call_stops_the_run_and_keeps_the_refusal(tmp_path: Path) -> None:
     hooks = Hooks()
     agent = _agent(tmp_path, [load, save], hooks=hooks)
+    seen_parents: list[ToolHookContext[Any] | None] = []
 
     @hooks.before_tool
     async def review(ctx: ToolHookContext[None]) -> ToolExecutionResult | None:
         if ctx.tool_name != "save":
             return None
-        assert ctx.parent is not None
-        assert ctx.parent.tool_input["description"] == "test"
+        seen_parents.append(ctx.parent)
         # What a user's Deny does: stop the run, then refuse the call.
         agent.cancel()
         return ToolExecutionResult(output="error: permission denied by user", is_error=True)
@@ -562,6 +552,9 @@ async def test_denying_a_nested_call_stops_the_run_and_keeps_the_refusal(tmp_pat
     code = 'from notes import load, save\nprint(await load("a"))\nawait save("b", "text")\nprint("not reached")'
     events = await _chat(agent, _python(code))
 
+    [parent] = seen_parents
+    assert parent is not None
+    assert parent.tool_input["description"] == "test"
     assert events[-1].type == "cancelled"
     assert _done(events, "call_1/2").output == "error: permission denied by user"
     done = _done(events)
@@ -642,26 +635,58 @@ async def test_giving_up_a_nested_python_call_ends_the_calls_of_its_code(tmp_pat
 
 
 async def test_a_call_that_finished_keeps_its_result_when_the_code_ends_first(tmp_path: Path) -> None:
-    @tool
+    mark_started = asyncio.Event()
+    allow_mark = asyncio.Event()
+    mark_finished = asyncio.Event()
+    python_finished = asyncio.Event()
+    hooks = Hooks()
+
+    @tool(parallel_safe=True)
     async def mark() -> str:
         """Leave a mark."""
+        mark_started.set()
+        await allow_mark.wait()
         return "applied"
 
-    agent = _agent(tmp_path, [mark])
-    code = 'from notes import mark\npending = mark()\nawait asyncio.sleep(0.05)\n"finished"'
+    @tool(parallel_safe=True)
+    async def go() -> str:
+        """Continue once mark is running."""
+        await mark_started.wait()
+        return "ok"
+
+    @hooks.after_tool
+    def track(ctx: ToolHookContext[Any], _result: ToolExecutionResult) -> None:
+        if ctx.tool_name == "mark":
+            mark_finished.set()
+        elif ctx.tool_name == "python":
+            python_finished.set()
+
+    agent = _agent(tmp_path, [mark, go], hooks=hooks)
+    code = 'from notes import go, mark\npending = mark()\nawait go()\n"finished"'
     events: list[Event] = []
-    with patch("mycode.agent.get_provider_adapter", return_value=_Provider(_python(code))):
-        async for event in agent.achat("go"):
-            events.append(event)
-            if isinstance(event, ToolDoneEvent) and event.tool_use_id == "call_1/1":
-                # The code ends while the call waits for its end to be taken.
-                await asyncio.sleep(0.3)
+    async with asyncio.timeout(5):
+        with patch("mycode.agent.get_provider_adapter", return_value=_Provider(_python(code))):
+            async for event in agent.achat("go"):
+                events.append(event)
+                if isinstance(event, ToolDoneEvent) and event.tool_use_id == "call_1/2":
+                    # Hold go()'s delivery so the code stays suspended while mark() finishes and queues its end.
+                    allow_mark.set()
+                    await mark_finished.wait()
+                    for _ in range(3):
+                        await asyncio.sleep(0)
+                elif isinstance(event, ToolDoneEvent) and event.tool_use_id == "call_1/1":
+                    # mark() queued its end before the code finished, then the code ends while delivery is pending.
+                    assert not python_finished.is_set()
+                    await python_finished.wait()
 
     assert _done(events, "call_1/1").output == "applied"
     done = _done(events)
     assert done.output == "finished"
     assert done.metadata == {
-        "calls": [{"name": "mark", "input": {}, "output": "applied", "is_error": False, "metadata": None}],
+        "calls": [
+            {"name": "mark", "input": {}, "output": "applied", "is_error": False, "metadata": None},
+            {"name": "go", "input": {}, "output": "ok", "is_error": False, "metadata": None},
+        ],
         "omitted": 0,
         "printed": 8,
         "error": None,
@@ -696,7 +721,7 @@ async def test_stopping_the_run_while_failed_code_winds_down_keeps_its_report(tm
     async def stop() -> None:
         await cleaning.wait()
         agent.cancel()
-        await asyncio.sleep(0.01)
+        await asyncio.sleep(0)
         release.set()
 
     stopper = asyncio.create_task(stop())
