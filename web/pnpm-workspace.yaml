@@ -6,7 +6,7 @@ trustPolicy: no-downgrade
 # older versions (e.g. reselect@5.1.1 from 2024) predate provenance adoption.
 trustPolicyIgnoreAfter: 129600
 catalog:
-  katex: ^0.19.0
+  katex: ^0.19.1
 
 overrides:
   # rehype-katex still requires katex ^0.16; keep a single katex so its HTML
