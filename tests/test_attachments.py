@@ -13,9 +13,6 @@ from conftest import image_bytes, pdf_bytes
 from mycode import Agent, Attachment, ErrorEvent
 from mycode.providers.base import MessageDone, ProviderStreamEvent
 
-PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
-PDF = b"%PDF-1.4\n%fake\n"
-
 
 class _Capture:
     def __init__(self) -> None:
@@ -46,7 +43,6 @@ async def _send_attachments(agent: Agent, attachments: list[Any]) -> _Capture:
     return cap
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("filename", "payload", "expected_type", "expected_mime"),
     [
@@ -65,7 +61,6 @@ async def test_path_attachment_picks_block_by_content(
     assert block["name"] == filename
 
 
-@pytest.mark.asyncio
 async def test_relative_text_attachment_uses_process_cwd(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -80,7 +75,6 @@ async def test_relative_text_attachment_uses_process_cwd(
     assert cap.user_content[1]["text"] == '<file name="n.txt">\nhello world\n</file>'
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("media_type", "expected_type"),
     [
@@ -93,21 +87,32 @@ async def test_bytes_attachment_uses_declared_media_type(media_type: str, expect
     assert cap.user_content[-1] == {"type": expected_type, "mime_type": media_type, "data": "b3BhcXVl"}
 
 
-@pytest.mark.asyncio
-async def test_bad_attachment_raises_value_error(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("attachment", "match"),
+    [
+        pytest.param("missing.txt", "not found", id="missing-file"),
+        pytest.param("sub", "directory", id="directory"),
+        pytest.param("b.bin", "unsupported attachment", id="binary-file"),
+        pytest.param(
+            Attachment.bytes(b"x", media_type="application/zip"),
+            "unsupported media_type",
+            id="unsupported-media-type",
+        ),
+    ],
+)
+async def test_bad_attachment_raises_value_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    attachment: str | Attachment,
+    match: str,
+) -> None:
     (tmp_path / "sub").mkdir()
     (tmp_path / "b.bin").write_bytes(b"\x00\x01\xff\xfe")
-    agent = _agent()
-    bad_cases: list[tuple[Any, str]] = [
-        (tmp_path / "missing.txt", "not found"),
-        (tmp_path / "sub", "directory"),
-        (tmp_path / "b.bin", "unsupported attachment"),
-        (Attachment.bytes(b"x", media_type="application/zip"), "unsupported media_type"),
-    ]
-    for attachment, match in bad_cases:
-        with pytest.raises(ValueError, match=match):
-            async for _ in agent.achat("x", attachments=[attachment]):
-                pass
+    monkeypatch.chdir(tmp_path)
+
+    with pytest.raises(ValueError, match=match):
+        async for _ in _agent().achat("x", attachments=[attachment]):
+            pass
 
 
 def test_bytes_without_media_type_is_rejected_at_construction() -> None:
@@ -115,12 +120,11 @@ def test_bytes_without_media_type_is_rejected_at_construction() -> None:
         Attachment.bytes(b"x", media_type="")
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("capability", "payload", "input_label"),
     [
-        ("supports_image_input", PNG, "image input"),
-        ("supports_pdf_input", PDF, "PDF input"),
+        ("supports_image_input", image_bytes((4, 4)), "image input"),
+        ("supports_pdf_input", pdf_bytes(1), "PDF input"),
     ],
 )
 async def test_unsupported_media_emits_error_event_without_calling_provider(

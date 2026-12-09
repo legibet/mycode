@@ -20,23 +20,22 @@ from mycode import (
 
 
 class TestToolSpecExecute:
-    @pytest.mark.asyncio
-    async def test_async_tool_can_use_loop_bound_resource(self) -> None:
+    async def test_async_tool_runs_on_caller_event_loop(self) -> None:
         loop = asyncio.get_running_loop()
         response = loop.create_future()
-        loop.call_later(0.01, response.set_result, "ready")
+        loop.call_soon(response.set_result, "ready")
 
         @tool
         async def wait_for_response() -> str:
             """Wait for an event-loop-bound response."""
 
+            assert asyncio.get_running_loop() is loop
             return await response
 
         result = await wait_for_response.execute(ToolContext(deps=None), {})
 
         assert result.output == "ready"
 
-    @pytest.mark.asyncio
     async def test_awaits_wrapped_async_callable_runner(self) -> None:
         class AsyncRunner:
             async def __call__(self, _ctx: ToolContext[Any], args: dict[str, Any]) -> ToolExecutionResult:
@@ -53,7 +52,6 @@ class TestToolSpecExecute:
 
         assert result.output == "async callable"
 
-    @pytest.mark.asyncio
     async def test_sync_tool_does_not_block_event_loop(self) -> None:
         started = threading.Event()
         release = threading.Event()
@@ -80,14 +78,23 @@ class TestToolDecorator:
     def test_infers_json_schema_from_signature(self) -> None:
         @tool
         def lookup(key: str, limit: int = 10) -> str:
-            """Find entries matching ``key``."""
+            """Find entries matching ``key``.
+
+            Args:
+                key: Lookup key.
+                limit: Maximum entries to return.
+            """
 
             return f"{key}:{limit}"
 
         assert lookup.name == "lookup"
-        assert lookup.description.startswith("Find entries")
-        assert lookup.input_schema["properties"]["key"] == {"type": "string"}
-        assert lookup.input_schema["properties"]["limit"] == {"type": "integer", "default": 10}
+        assert lookup.description == "Find entries matching ``key``."
+        assert lookup.input_schema["properties"]["key"] == {"type": "string", "description": "Lookup key."}
+        assert lookup.input_schema["properties"]["limit"] == {
+            "type": "integer",
+            "default": 10,
+            "description": "Maximum entries to return.",
+        }
         assert lookup.input_schema["required"] == ["key"]
 
     def test_preserves_parameters_named_like_schema_metadata(self) -> None:
@@ -102,7 +109,7 @@ class TestToolDecorator:
         assert render.input_schema["properties"]["additionalProperties"] == {"type": "string"}
         assert render.input_schema["required"] == ["format", "title", "additionalProperties"]
 
-    def test_converts_path_arguments_before_calling_runner(self) -> None:
+    async def test_converts_path_arguments_before_calling_runner(self) -> None:
         captured: dict[str, object] = {}
 
         @tool
@@ -112,26 +119,26 @@ class TestToolDecorator:
             captured["value"] = target
             return str(target)
 
-        result = asyncio.run(show.execute(ToolContext(deps=None), {"target": "/etc/hosts"}))
+        result = await show.execute(ToolContext(deps=None), {"target": "/etc/hosts"})
 
         assert show.input_schema["properties"]["target"] == {"type": "string"}
         assert isinstance(captured["value"], Path)
         assert captured["value"] == Path("/etc/hosts")
         assert result.output == "/etc/hosts"
 
-    def test_uses_default_when_non_nullable_default_parameter_receives_null(self) -> None:
+    async def test_uses_default_when_non_nullable_default_parameter_receives_null(self) -> None:
         @tool
         def lookup(key: str, limit: int = 10) -> str:
             """Find entries."""
 
             return f"{key}:{limit}"
 
-        result = asyncio.run(lookup.execute(ToolContext(deps=None), {"key": "a", "limit": None}))
+        result = await lookup.execute(ToolContext(deps=None), {"key": "a", "limit": None})
 
         assert result.output == "a:10"
         assert result.is_error is False
 
-    def test_invalid_input_does_not_call_user_function(self) -> None:
+    async def test_invalid_input_does_not_call_user_function(self) -> None:
         calls: list[str] = []
 
         @tool
@@ -141,7 +148,7 @@ class TestToolDecorator:
             calls.append(key)
             return key
 
-        result = asyncio.run(lookup.execute(ToolContext(deps=None), {}))
+        result = await lookup.execute(ToolContext(deps=None), {})
 
         assert result.is_error is True
         assert result.output.startswith("error: invalid tool input:")
@@ -151,7 +158,7 @@ class TestToolDecorator:
         @tool(
             name="find",
             description="Decorator description.",
-            parameters={"key": "Decorator key.", "limit": "Decorator limit."},
+            parameters={"key": "Decorator key."},
         )
         def lookup(key: str, limit: int = 10) -> str:
             """Docstring description.
@@ -166,7 +173,7 @@ class TestToolDecorator:
         assert lookup.name == "find"
         assert lookup.description == "Decorator description."
         assert lookup.input_schema["properties"]["key"]["description"] == "Decorator key."
-        assert lookup.input_schema["properties"]["limit"]["description"] == "Decorator limit."
+        assert lookup.input_schema["properties"]["limit"]["description"] == "Docstring limit."
 
     def test_rejects_unknown_decorator_parameter_descriptions(self) -> None:
         with pytest.raises(ValueError, match="unknown parameter descriptions"):
@@ -186,7 +193,7 @@ class TestToolDecorator:
 
                 return str(filters)
 
-    def test_supports_nested_pydantic_models(self) -> None:
+    async def test_supports_nested_pydantic_models(self) -> None:
         class EditEntry(BaseModel):
             old_text: str = Field(alias="oldText", description="Exact text to find.")
             new_text: str = Field(alias="newText", description="Replacement text.")
@@ -200,8 +207,8 @@ class TestToolDecorator:
             captured["edit"] = edits[0]
             return path
 
-        result = asyncio.run(
-            replace.execute(ToolContext(deps=None), {"path": "x.txt", "edits": [{"oldText": "a", "newText": "b"}]})
+        result = await replace.execute(
+            ToolContext(deps=None), {"path": "x.txt", "edits": [{"oldText": "a", "newText": "b"}]}
         )
 
         assert result.output == "x.txt"

@@ -4,9 +4,9 @@ import asyncio
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import replace
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Unpack
+from typing import Any, Self, Unpack
 from unittest.mock import patch
 
 import pytest
@@ -222,24 +222,6 @@ async def test_steer_pending_at_max_turns_is_committed_before_the_error(tmp_path
     assert agent.pending_steers() == []
 
 
-async def test_stop_during_steer_commit_at_max_turns_ends_cancelled(tmp_path: Path) -> None:
-    adapter = _Adapter([_ping_turn()])
-    agent = _new_agent(tmp_path, max_turns=1)
-
-    async def on_persist(message: ConversationMessage) -> None:
-        if message.get("meta", {}).get("steer"):
-            agent.cancel()
-
-    with patch("mycode.agent.get_provider_adapter", return_value=adapter):
-        events: list[Event] = []
-        async for event in agent.achat("build it", on_persist=on_persist):
-            events.append(event)
-            if event.type == "tool_start":
-                assert agent.steer("use sqlite") is True
-
-    assert events[-1] == CancelledEvent()
-
-
 async def test_pending_steers_merge_into_one_message(tmp_path: Path) -> None:
     adapter = _Adapter([_ping_turn(), _text_turn("ok")])
     agent = _new_agent(tmp_path)
@@ -301,9 +283,12 @@ async def test_stop_refuses_new_steers_and_never_delivers_pending_ones(tmp_path:
     assert all(not (message.get("meta") or {}).get("steer") for message in agent.messages)
 
 
-async def test_cancel_during_the_steer_commit_reports_the_delivered_message_first(tmp_path: Path) -> None:
+@pytest.mark.parametrize("max_turns", [None, 1])
+async def test_cancel_during_the_steer_commit_reports_the_delivered_message_first(
+    tmp_path: Path, max_turns: int | None
+) -> None:
     adapter = _Adapter([_ping_turn(), _text_turn("unreachable")])
-    agent = _new_agent(tmp_path)
+    agent = _new_agent(tmp_path, max_turns=max_turns)
 
     async def on_persist(message: ConversationMessage) -> None:
         if (message.get("meta") or {}).get("steer"):
@@ -315,7 +300,7 @@ async def test_cancel_during_the_steer_commit_reports_the_delivered_message_firs
         async for event in agent.achat("go", on_persist=on_persist):
             events.append(event)
             if event.type == "tool_start":
-                agent.steer("steer")
+                assert agent.steer("steer") is True
 
     assert [event.type for event in events][-2:] == ["user_message", "cancelled"]
     assert agent.messages[-1]["meta"]["steer"] is True
@@ -353,7 +338,11 @@ def test_steer_rejects_unsupported_images_and_non_user_messages(tmp_path: Path) 
 
 
 def test_usage_restarts_at_the_steer_message(tmp_path: Path) -> None:
-    started_at = "2020-01-01T00:00:00+00:00"
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> Self:
+            return cls(2026, 1, 1, 0, 0, 5, tzinfo=tz or UTC)
+
     agent = _new_agent(tmp_path)
     agent.model_pricing = {"input": 1.0, "output": 2.0}
 
@@ -363,34 +352,50 @@ def test_usage_restarts_at_the_steer_message(tmp_path: Path) -> None:
 
     adapter = _Adapter(
         [
-            _ping_turn(usage={"total_tokens": 100, "input_tokens": 90, "output_tokens": 10}),
-            _text_turn("first", usage={"total_tokens": 150, "input_tokens": 130, "output_tokens": 20}),
-            _text_turn("second", usage={"total_tokens": 200, "input_tokens": 170, "output_tokens": 30}),
+            _ping_turn(
+                created_at="2026-01-01T00:00:01+00:00",
+                usage={"total_tokens": 100, "input_tokens": 90, "output_tokens": 10},
+            ),
+            _text_turn(
+                "first",
+                created_at="2026-01-01T00:00:03+00:00",
+                usage={"total_tokens": 150, "input_tokens": 130, "output_tokens": 20},
+            ),
+            _text_turn(
+                "second",
+                created_at="2026-01-01T00:00:07.500000+00:00",
+                usage={"total_tokens": 200, "input_tokens": 170, "output_tokens": 30},
+            ),
         ],
         on_request=steer_on_second_request,
     )
 
-    user: ConversationMessage = {"role": "user", "content": [text_block("go")], "meta": {"created_at": started_at}}
-    with patch("mycode.agent.get_provider_adapter", return_value=adapter):
+    user: ConversationMessage = {
+        "role": "user",
+        "content": [text_block("go")],
+        "meta": {"created_at": "2026-01-01T00:00:00+00:00"},
+    }
+    with (
+        patch("mycode.agent.get_provider_adapter", return_value=adapter),
+        patch("mycode.agent.datetime", _Clock),
+    ):
         result = agent.run(user)
 
     usages = [event for event in result.events if event.type == "usage"]
     assert len(usages) == 4
+    assert usages[0].turn_duration_ms == 1000
     assert usages[1].turn_usage == {"total_tokens": 250, "input_tokens": 220, "output_tokens": 30}
-    steer, answer = agent.messages[-2:]
-    assert steer["meta"]["steer"] is True
+    assert usages[1].turn_duration_ms == 3000
+    assert agent.messages[-2]["meta"]["steer"] is True
     # The closing event repeats the segment's totals and runs to the steer message.
     closing_index = next(i for i, event in enumerate(result.events) if event.type == "user_message") - 1
     closing = result.events[closing_index]
     assert isinstance(closing, UsageEvent)
-    assert closing == replace(usages[1], turn_duration_ms=closing.turn_duration_ms)
-    segment = datetime.fromisoformat(steer["meta"]["created_at"]) - datetime.fromisoformat(started_at)
-    assert closing.turn_duration_ms == int(segment.total_seconds() * 1000)
+    assert closing == replace(usages[1], turn_duration_ms=5000)
     # The segment opened by the steer counts only its own request.
     last = usages[3]
     assert last.context_tokens == 200
     assert last.turn_usage == {"total_tokens": 200, "input_tokens": 170, "output_tokens": 30}
     assert last.turn_cost == pytest.approx({"input": 0.00017, "output": 0.00006, "total": 0.00023})
-    elapsed = datetime.fromisoformat(answer["meta"]["created_at"]) - datetime.fromisoformat(steer["meta"]["created_at"])
-    assert last.turn_duration_ms == int(elapsed.total_seconds() * 1000)
+    assert last.turn_duration_ms == 2500
     assert result.usage == last

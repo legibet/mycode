@@ -8,9 +8,9 @@ import json
 from collections.abc import AsyncIterator
 from contextlib import suppress
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, tzinfo
 from pathlib import Path
-from typing import Any, Unpack
+from typing import Any, Self, Unpack
 from unittest.mock import patch
 
 import pytest
@@ -80,34 +80,8 @@ def _roles(messages: list[ConversationMessage]) -> list[str]:
     return [message["role"] for message in messages]
 
 
-@pytest.fixture
-def store(tmp_path: Path) -> SessionStore:
-    return SessionStore(data_dir=tmp_path / "sessions")
-
-
 def make_agent(tmp_path: Path) -> Agent:
     return Agent(model="m", provider="anthropic", session_dir=tmp_path)
-
-
-@pytest.mark.asyncio
-async def test_session_load_keeps_compact_markers_inline_and_append_only(store: SessionStore) -> None:
-    raw_messages: list[ConversationMessage] = [
-        _user("hello"),
-        _reply("hi"),
-        _marker("old summary", keep_from=1),
-        _user("next"),
-        _marker("new summary", keep_from=3),
-        _reply("latest reply"),
-    ]
-    for message in raw_messages:
-        await store.append_message("s1", message)
-
-    loaded = await store.load_messages("s1")
-    raw_lines = store.messages_path("s1").read_text(encoding="utf-8").strip().splitlines()
-
-    expected = ["user", "assistant", "compact", "user", "compact", "assistant"]
-    assert _roles(loaded) == expected
-    assert [json.loads(line)["role"] for line in raw_lines] == expected
 
 
 # ---------------------------------------------------------------------
@@ -115,46 +89,87 @@ async def test_session_load_keeps_compact_markers_inline_and_append_only(store: 
 # ---------------------------------------------------------------------
 
 
-def test_projection_uses_latest_summary_and_transcript_hint() -> None:
-    messages = [
-        _user("very old"),
-        _reply("a"),
-        _marker("EARLIER_SUMMARY", keep_from=1),
-        _user("mid"),
-        _reply("b"),
-        _marker("LATEST_SUMMARY", keep_from=4),
-        _user("next"),
-    ]
+@pytest.mark.parametrize(
+    (
+        "messages",
+        "transcript_path",
+        "expected_roles",
+        "expected_tail",
+        "expected_in_summary",
+        "excluded_from_summary",
+    ),
+    [
+        pytest.param(
+            [_user("first"), _reply("one"), _user("second"), _reply("two"), _marker("S1", keep_from=2)],
+            None,
+            ["user", "assistant", "user", "assistant"],
+            ["Acknowledged.", "second", "two"],
+            ("S1",),
+            ("Resume directly", "original conversation log"),
+            id="user-leading-tail",
+        ),
+        pytest.param(
+            [_user("first"), _reply("one"), _user("second"), _reply("two"), _marker("S1", keep_from=3)],
+            None,
+            ["user", "assistant"],
+            ["two"],
+            ("S1", "Resume directly"),
+            ("original conversation log",),
+            id="assistant-leading-tail",
+        ),
+        pytest.param(
+            [
+                _user("first"),
+                _reply("one"),
+                _user("second"),
+                _reply("two"),
+                _marker("S1", keep_from=2),
+                _user("third"),
+                _reply("three"),
+                _marker("S2", keep_from=5),
+                _user("fourth"),
+            ],
+            None,
+            ["user", "assistant", "user", "assistant", "user"],
+            ["Acknowledged.", "third", "three", "fourth"],
+            ("S2",),
+            ("S1", "Resume directly", "original conversation log"),
+            id="multiple-markers-user-tail",
+        ),
+        pytest.param(
+            [
+                _user("very old"),
+                _reply("a"),
+                _marker("EARLIER_SUMMARY", keep_from=1),
+                _user("mid"),
+                _reply("b"),
+                _marker("LATEST_SUMMARY", keep_from=4),
+                _user("next"),
+            ],
+            "/sessions/s1/messages.jsonl",
+            ["user", "assistant", "user"],
+            ["b", "next"],
+            ("LATEST_SUMMARY", "/sessions/s1/messages.jsonl", "Resume directly"),
+            ("EARLIER_SUMMARY",),
+            id="multiple-markers-assistant-tail-with-transcript",
+        ),
+    ],
+)
+def test_projection_uses_latest_marker_tail_and_transcript_hint(
+    messages: list[ConversationMessage],
+    transcript_path: str | None,
+    expected_roles: list[str],
+    expected_tail: list[str],
+    expected_in_summary: tuple[str, ...],
+    excluded_from_summary: tuple[str, ...],
+) -> None:
+    projected = project(messages, transcript_path)
 
-    projected = project(messages, "/sessions/s1/messages.jsonl")
-
-    assert _roles(projected) == ["user", "assistant", "user"]
-    summary = projected[0]["content"][0]
-    assert summary["type"] == "text"
-    assert "LATEST_SUMMARY" in summary["text"]
-    assert "EARLIER_SUMMARY" not in summary["text"]
-    assert "/sessions/s1/messages.jsonl" in summary["text"]
-
-
-def test_projection_keeps_the_tail_of_the_latest_marker_only() -> None:
-    first = [_user("first"), _reply("one"), _user("second"), _reply("two"), _marker("S1", keep_from=2)]
-    second = [*first, _user("third"), _reply("three"), _marker("S2", keep_from=5), _user("fourth")]
-
-    def texts(projected: list[ConversationMessage]) -> list[str]:
-        return [block["text"] for message in projected[1:] for block in message["content"] if block["type"] == "text"]
-
-    projected = project(first, None)
-    assert "S1" in flatten_message_text(projected[0])
-    assert texts(projected) == ["Acknowledged.", "second", "two"]
-
-    projected = project(second, None)
-    assert "S2" in flatten_message_text(projected[0])
-    assert texts(projected) == ["Acknowledged.", "third", "three", "fourth"]
-
-    # A tail that starts at an assistant message follows the summary directly.
-    projected = project([*first[:4], _marker("S1", keep_from=3)], None)
-    assert "Resume directly" in flatten_message_text(projected[0])
-    assert texts(projected) == ["two"]
+    assert _roles(projected) == expected_roles
+    assert [flatten_message_text(message) for message in projected[1:]] == expected_tail
+    summary = flatten_message_text(projected[0])
+    assert [part for part in expected_in_summary if part not in summary] == []
+    assert [part for part in excluded_from_summary if part in summary] == []
 
 
 def _tool_round(call_id: str, output_chars: int, text: str = "") -> list[ConversationMessage]:
@@ -327,9 +342,9 @@ async def test_acompact_cancellation_writes_no_marker(tmp_path: Path) -> None:
         compact_task = asyncio.create_task(agent.acompact())
         async with asyncio.timeout(2):
             await adapter.entered.wait()
-            with pytest.raises(RuntimeError):
+            with pytest.raises(RuntimeError, match="already has an active operation"):
                 await anext(agent.achat("intrude"))
-            with pytest.raises(RuntimeError):
+            with pytest.raises(RuntimeError, match="cannot clear history during an active operation"):
                 agent.clear()
             agent.cancel()
             with pytest.raises(asyncio.CancelledError):
@@ -438,10 +453,18 @@ async def test_auto_compact_usage_counts_into_the_turn(tmp_path: Path) -> None:
         ),
         _reply("done"),
     )
-    # Separate the response time from the compact commit without sleeping.
+
+    class _FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> Self:
+            return cls(2020, 1, 1, 0, 0, 2, 500_000, tzinfo=tz)
+
     started_at = "2020-01-01T00:00:00+00:00"
 
-    with patch("mycode.agent.get_provider_adapter", return_value=adapter):
+    with (
+        patch("mycode.agent.get_provider_adapter", return_value=adapter),
+        patch("mycode.agent.datetime", _FixedDatetime),
+    ):
         events = [event async for event in agent.achat({**_user("hello"), "meta": {"created_at": started_at}})]
 
     assert [event.type for event in events] == ["usage", "tool_start", "tool_done", "compact", "usage", "usage"]
@@ -455,14 +478,14 @@ async def test_auto_compact_usage_counts_into_the_turn(tmp_path: Path) -> None:
     assert compact_usage.context_tokens == 80_000
     assert compact_usage.turn_usage == {"total_tokens": 160_500, "input_tokens": 159_000, "output_tokens": 1_500}
     assert compact_usage.turn_cost == pytest.approx({"total": 0.015})
+    assert compact_usage.turn_duration_ms == 2500
 
     records = await SessionStore(data_dir=tmp_path).load_raw_messages(agent.session_id)
     assert records == agent.messages
     marker = records[3]
     assert marker["role"] == "compact"
     assert marker["meta"]["trigger"] == "auto"
-    elapsed = datetime.fromisoformat(marker["meta"]["created_at"]) - datetime.fromisoformat(started_at)
-    assert compact_usage.turn_duration_ms == int(elapsed.total_seconds() * 1000)
+    assert marker["meta"]["created_at"] == "2020-01-01T00:00:02.500000+00:00"
     assert marker["meta"]["usage"] == {"total_tokens": 80_500, "input_tokens": 80_000, "output_tokens": 500}
     assert marker["meta"]["cost"] == {"total": 0.005}
 

@@ -3,72 +3,93 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable, Iterator
+from pathlib import Path
+
+import pytest
 
 import mycode.models as models
 from mycode.models import resolve_model_metadata
 
 
-def patch_catalog(monkeypatch, catalog: dict[str, object]) -> None:
-    parsed = models._ModelsCatalog.model_validate_json(json.dumps(catalog))
-    monkeypatch.setattr("mycode.models.load_models_catalog", lambda: parsed.models)
+@pytest.fixture
+def write_catalog(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[Callable[[dict[str, object]], None]]:
+    with monkeypatch.context() as scoped:
+
+        def _write(catalog: dict[str, object]) -> None:
+            path = tmp_path / "models_catalog.json"
+            path.write_text(json.dumps(catalog), encoding="utf-8")
+            scoped.setattr(models, "_MODELS_CATALOG_PATH", path)
+            models.load_models_catalog.cache_clear()
+
+        models.load_models_catalog.cache_clear()
+        yield _write
+    models.load_models_catalog.cache_clear()
 
 
-def test_bundled_catalog_uses_official_meta_metadata() -> None:
-    metadata = resolve_model_metadata(provider="openai_chat", model="muse-spark-1.2")
+def test_bundled_catalog_loads_and_resolves_known_model() -> None:
+    models.load_models_catalog.cache_clear()
+    catalog = models.load_models_catalog()
+    assert catalog
 
-    assert metadata.max_output_tokens == 131_072
-    assert metadata.reasoning_efforts == ("minimal", "low", "medium", "high", "xhigh")
-    assert metadata.pricing == {"input": 1.25, "output": 4.25, "cache_read": 0.15}
+    metadata = resolve_model_metadata(provider="anthropic", model="claude-sonnet-4-6")
 
-
-def test_resolve_model_metadata_uses_official_model_name(monkeypatch) -> None:
-    patch_catalog(
-        monkeypatch,
-        {
-            "models": {
-                "muse-spark-1.2": {
-                    "max_output_tokens": 131_072,
-                    "reasoning_efforts": ["minimal", "low", "medium", "high", "xhigh"],
-                    "cost": {"input": 1.25, "output": 4.25},
-                }
-            },
-        },
-    )
-
-    metadata = resolve_model_metadata(provider="openai_chat", model="meta/muse-spark-1.2")
-
-    assert metadata.provider == "openai_chat"
-    assert metadata.model == "meta/muse-spark-1.2"
-    assert metadata.max_output_tokens == 131_072
-    assert metadata.reasoning_efforts == ("minimal", "low", "medium", "high", "xhigh")
-    assert metadata.pricing == {"input": 1.25, "output": 4.25}
+    assert metadata.provider == "anthropic"
+    assert metadata.model == "claude-sonnet-4-6"
+    assert metadata.context_window is not None
+    assert metadata.context_window > 0
+    assert metadata.max_output_tokens is not None
+    assert metadata.max_output_tokens > 0
+    assert metadata.reasoning_efforts
+    assert metadata.pricing is not None
+    assert metadata.pricing["input"] > 0
+    assert metadata.pricing["output"] > 0
 
 
-def test_pricing_comes_from_official_model_for_any_provider(monkeypatch) -> None:
-    patch_catalog(
-        monkeypatch,
+@pytest.mark.parametrize(
+    ("provider", "model"),
+    [
+        ("deepseek", "deepseek-chat"),
+        ("openai_chat", "deepseek-chat"),
+        ("openai_chat", "deepseek/deepseek-chat"),
+        ("openrouter", "deepseek/deepseek-chat"),
+    ],
+)
+def test_resolve_model_metadata_matches_official_model_for_any_provider(
+    write_catalog: Callable[[dict[str, object]], None],
+    provider: str,
+    model: str,
+) -> None:
+    write_catalog(
         {
             "models": {
                 "deepseek-chat": {
                     "context_window": 128_000,
+                    "max_output_tokens": 8_192,
+                    "reasoning_efforts": ["low", "high"],
                     "cost": {"input": 0.14, "output": 0.28},
                 }
             },
-        },
+        }
     )
 
-    for provider in ("deepseek", "openai_chat", "openrouter"):
-        for model in ("deepseek-chat", "deepseek/deepseek-chat"):
-            metadata = resolve_model_metadata(provider=provider, model=model)
-            assert metadata.provider == provider
-            assert metadata.model == model
-            assert metadata.context_window == 128_000
-            assert metadata.pricing == {"input": 0.14, "output": 0.28}
+    metadata = resolve_model_metadata(provider=provider, model=model)
+
+    assert metadata.provider == provider
+    assert metadata.model == model
+    assert metadata.context_window == 128_000
+    assert metadata.max_output_tokens == 8_192
+    assert metadata.reasoning_efforts == ("low", "high")
+    assert metadata.pricing == {"input": 0.14, "output": 0.28}
 
 
-def test_catalog_pricing_tiers_keep_the_public_json_shape(monkeypatch) -> None:
-    patch_catalog(
-        monkeypatch,
+def test_catalog_pricing_tiers_keep_the_public_json_shape(
+    write_catalog: Callable[[dict[str, object]], None],
+) -> None:
+    write_catalog(
         {
             "models": {
                 "gpt-5": {
@@ -78,7 +99,7 @@ def test_catalog_pricing_tiers_keep_the_public_json_shape(monkeypatch) -> None:
                     }
                 }
             },
-        },
+        }
     )
 
     metadata = resolve_model_metadata(provider="openai", model="gpt-5")

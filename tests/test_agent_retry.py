@@ -115,8 +115,16 @@ async def test_transient_failures_retry_until_success(tmp_path: Path) -> None:
     )
     agent = _new_agent(tmp_path)
     agent.model_pricing = {"input": 1.0, "output": 2.0}
+    sleeps: list[float] = []
 
-    with patch("mycode.agent.get_provider_adapter", return_value=adapter):
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    with (
+        patch("mycode.agent.get_provider_adapter", return_value=adapter),
+        patch("mycode.agent.asyncio.sleep", side_effect=fake_sleep),
+        patch("mycode.agent.random.random", return_value=0.5),
+    ):
         events = await _collect(agent)
 
     retries = [event for event in events if event.type == "retry"]
@@ -124,8 +132,10 @@ async def test_transient_failures_retry_until_success(tmp_path: Path) -> None:
     assert retries[0].reason == "http_status"
     assert retries[0].status_code == 529
     assert retries[0].message == "overloaded"
+    assert retries[0].delay_seconds == 0.01
     assert retries[1].reason == "connection_error"
-    assert 0 < retries[1].delay_seconds <= 8
+    assert retries[1].delay_seconds == 0.875
+    assert sleeps == [0.01, 0.875]
     assert adapter.attempts == 3
     assert any(event.type == "text" and event.delta == "recovered" for event in events)
     assert not any(event.type == "error" for event in events)
@@ -181,7 +191,7 @@ async def test_stream_start_timeout_cancels_and_retries(tmp_path: Path) -> None:
     assert any(event.type == "text" and event.delta == "late but fine" for event in events)
 
 
-async def test_stream_start_timeout_exhausted_raises_dedicated_error(tmp_path: Path) -> None:
+async def test_stream_start_timeout_exhausted_emits_error_event(tmp_path: Path) -> None:
     adapter = _SilentFirstAdapter(_text_turn())
     agent = _new_agent(tmp_path, stream_start_timeout=0.05, max_retries=0)
 
@@ -189,8 +199,7 @@ async def test_stream_start_timeout_exhausted_raises_dedicated_error(tmp_path: P
         events = await _collect(agent)
 
     assert adapter.attempts == 1
-    assert isinstance(events[-1], ErrorEvent)
-    assert "no provider stream event received within" in events[-1].message
+    assert events[-1] == ErrorEvent(message="no provider stream event received within 0.05s")
 
 
 @pytest.mark.parametrize(
@@ -258,32 +267,57 @@ async def test_cancel_interrupts_backoff_and_honors_retry_after(tmp_path: Path) 
     assert events[-1] == CancelledEvent()
 
 
-@pytest.mark.parametrize("error", [OSError("close failed"), ProviderError("close failed", retryable=True)])
-@pytest.mark.parametrize("stop", ["cancel", "close"])
-async def test_provider_cleanup_failure_survives_stop(tmp_path: Path, error: Exception, stop: str) -> None:
-    class Adapter:
-        attempts = 0
+class _FailingCleanupAdapter:
+    def __init__(self, error: Exception):
+        self._error = error
+        self.attempts = 0
 
-        async def stream_turn(self, _request):
-            self.attempts += 1
-            try:
-                yield TextDelta("partial")
-                await asyncio.Event().wait()
-            finally:
-                raise error
+    async def stream_turn(self, _request: Any):
+        self.attempts += 1
+        try:
+            yield TextDelta("partial")
+            await asyncio.Event().wait()
+        finally:
+            raise self._error
 
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(OSError("close failed"), id="oserror"),
+        pytest.param(ProviderError("close failed", retryable=True), id="provider-error"),
+    ],
+)
+async def test_provider_cleanup_failure_emits_error_on_cancel(tmp_path: Path, error: Exception) -> None:
     agent = _new_agent(tmp_path)
-    adapter = Adapter()
+    adapter = _FailingCleanupAdapter(error)
+
     with patch("mycode.agent.get_provider_adapter", return_value=adapter):
         stream = agent.achat("go")
         assert (await anext(stream)).type == "text"
-        if stop == "cancel":
-            agent.cancel()
-            events = [event async for event in stream]
-            assert events == [ErrorEvent(message="close failed")]
-        else:
-            with pytest.raises(type(error), match="close failed"):
-                await stream.aclose()
+        agent.cancel()
+        events = [event async for event in stream]
+
+    assert events == [ErrorEvent(message="close failed")]
+    assert adapter.attempts == 1
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(OSError("close failed"), id="oserror"),
+        pytest.param(ProviderError("close failed", retryable=True), id="provider-error"),
+    ],
+)
+async def test_provider_cleanup_failure_propagates_on_aclose(tmp_path: Path, error: Exception) -> None:
+    agent = _new_agent(tmp_path)
+    adapter = _FailingCleanupAdapter(error)
+
+    with patch("mycode.agent.get_provider_adapter", return_value=adapter):
+        stream = agent.achat("go")
+        assert (await anext(stream)).type == "text"
+        with pytest.raises(type(error), match="close failed"):
+            await stream.aclose()
 
     assert adapter.attempts == 1
 

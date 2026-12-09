@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections.abc import AsyncIterator
 from pathlib import Path
-from time import sleep
 from typing import cast
 from unittest.mock import patch
 
@@ -394,15 +394,17 @@ async def test_after_tool_can_replace_streaming_tool_result(tmp_path: Path) -> N
     assert events[2] == ToolDoneEvent(tool_use_id="call-1", output="replaced", is_error=False)
 
 
-@pytest.mark.asyncio
 async def test_streaming_cancellation_cannot_be_replaced(tmp_path: Path) -> None:
     after_calls: list[str] = []
+    started = threading.Event()
+    release = threading.Event()
     hooks = Hooks()
 
     def runner(ctx: ToolContext[None], _args: dict[str, object]) -> ToolExecutionResult:
         if ctx.emit:
             ctx.emit("live")
-        sleep(0.05)
+        started.set()
+        release.wait()
         return ToolExecutionResult(output="streamed")
 
     tool = ToolSpec(
@@ -421,13 +423,18 @@ async def test_streaming_cancellation_cannot_be_replaced(tmp_path: Path) -> None
     agent = _agent(tmp_path, tool=tool, hooks=hooks)
     adapter = _ToolUseAdapter("ping", {})
 
-    with patch("mycode.agent.get_provider_adapter", return_value=adapter):
-        stream = agent.achat("run ping")
-        assert (await anext(stream)).type == "usage"
-        first = await anext(stream)
-        second = await anext(stream)
-        agent.cancel()
-        rest = [event async for event in stream]
+    try:
+        async with asyncio.timeout(5):
+            with patch("mycode.agent.get_provider_adapter", return_value=adapter):
+                stream = agent.achat("run ping")
+                assert (await anext(stream)).type == "usage"
+                first = await anext(stream)
+                second = await anext(stream)
+                assert await asyncio.to_thread(started.wait, 2)
+                agent.cancel()
+                rest = [event async for event in stream]
+    finally:
+        release.set()
 
     assert first.type == "tool_start"
     assert second == ToolOutputEvent(tool_use_id="call-1", output="live")

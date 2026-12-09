@@ -26,6 +26,7 @@ from starlette.types import Message
 
 from mycode import Event, TextEvent, UsageEvent
 from mycode.agent import PersistCallback
+from mycode.compact import build_marker
 from mycode.messages import ConversationMessage, RewindMarker, build_message, text_block
 from mycode.providers.base import MessageDone, ProviderRequest, ProviderStreamEvent, TextDelta
 from mycode.session import SessionStore as TimelineStore
@@ -2037,3 +2038,69 @@ def test_chat_rejects_a_session_id_the_session_routes_would_refuse() -> None:
 
     assert response.status_code == 422
     assert [error["loc"] for error in response.json()["detail"]] == [["body", "session_id"]]
+
+
+async def test_chat_rejects_rewind_to_compact_marker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MYCODE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    store = SessionStore(data_dir=tmp_path / "sessions")
+    await store.create_session("chat-42", cwd=str(tmp_path))
+    for message in (
+        build_message("user", [text_block("hello")]),
+        build_message("assistant", [text_block("hi")]),
+        build_marker("summary", trigger="auto", provider="p", model="m", context_window=100, keep_from=1),
+        build_message("user", [text_block("explain X")]),
+    ):
+        await store.append_message("chat-42", message)
+
+    runs = RunManager()
+    app = create_api_app()
+    app.dependency_overrides[get_store] = lambda: store
+    app.dependency_overrides[get_run_manager] = lambda: runs
+
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app), base_url="http://test") as client:
+        # Visible list: [user, assistant, compact, user_X]. Rewinding to the
+        # compact marker (index 2) is invalid — it is not a real user message.
+        response = await client.post(
+            "/api/chat",
+            json={
+                "session_id": "chat-42",
+                "message": "retry",
+                "rewind_to": 2,
+                "provider": "anthropic",
+                "model": "claude-sonnet-4-6",
+                "cwd": str(tmp_path),
+            },
+        )
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == "rewind_to must reference a real user message"
+
+
+async def test_chat_rejects_rewind_for_new_session_without_creating_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MYCODE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    store = SessionStore(data_dir=tmp_path / "sessions")
+    runs = RunManager()
+    app = create_api_app()
+    app.dependency_overrides[get_store] = lambda: store
+    app.dependency_overrides[get_run_manager] = lambda: runs
+
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app), base_url="http://test") as client:
+        response = await client.post(
+            "/api/chat",
+            json={
+                "session_id": "new-session",
+                "message": "retry",
+                "rewind_to": 0,
+                "provider": "anthropic",
+                "model": "claude-sonnet-4-6",
+                "cwd": str(tmp_path),
+            },
+        )
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == "rewind_to requires an existing session"
+    assert not store.session_dir("new-session").exists()

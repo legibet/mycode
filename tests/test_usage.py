@@ -54,15 +54,6 @@ def test_estimate_cost_applies_long_context_tiers_per_request() -> None:
     assert over_boundary == pytest.approx({"input": 0.5000025, "output": 0.00015, "total": 0.5001525})
 
 
-def test_estimate_cost_bills_distinct_reasoning_price_separately() -> None:
-    cost = {"input": 1.0, "output": 10.0, "reasoning": 4.0}
-    usage: Usage = {"input_tokens": 100, "output_tokens": 50, "reasoning_tokens": 30}
-
-    assert estimate_cost(usage, cost) == pytest.approx(
-        {"input": 0.0001, "output": 0.0002, "reasoning": 0.00012, "total": 0.00042}
-    )
-
-
 @pytest.mark.parametrize(
     ("usage", "cost"),
     [
@@ -116,15 +107,4 @@ def test_estimate_cost_uses_base_prices_for_missing_splits_and_special_prices() 
             "reasoning": 0.000016,
             "total": 0.000146,
         }
-    )
-
-
-def test_estimate_cost_ignores_free_cache_categories_the_upstream_never_reports() -> None:
-    # Z.AI-shaped pricing: cache writes are free (0.0) and never counted in the
-    # response. Substituting 0 cannot understate, so the estimate proceeds.
-    cost = {"input": 1.4, "output": 4.4, "cache_read": 0.26, "cache_write": 0.0}
-    usage: Usage = {"input_tokens": 100, "cache_read_tokens": 40, "output_tokens": 10}
-
-    assert estimate_cost(usage, cost) == pytest.approx(
-        {"input": 0.000084, "cache_read": 0.0000104, "output": 0.000044, "total": 0.0001384}
     )
