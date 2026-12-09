@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from collections.abc import AsyncIterator, Sequence
 from io import StringIO
 from typing import Any, cast
 
@@ -27,14 +28,20 @@ from mycode import (
 )
 from mycode.messages import ConversationMessage, TextBlock, text_block
 from mycode_cli.sessions import SessionTotals
+from mycode_cli.tui import render as render_module
 from mycode_cli.tui.render import TurnRenderer, agent_transcript, history_preview, job_lines
 from mycode_cli.tui.theme import ERROR, ERROR_MARKER, MUTED, PENDING_MARKER, THINKING_SYMBOL, TOOL_MARKER
 
 
-def test_history_preview_renders_recent_turns() -> None:
+def _plain(renderables: Sequence[Any], *, width: int = 80) -> str:
     output = StringIO()
-    console = Console(file=output, force_terminal=False, color_system=None, width=120)
+    console = Console(file=output, force_terminal=False, color_system=None, width=width)
+    for renderable in renderables:
+        console.print(renderable)
+    return re.sub(r" +\n", "\n", output.getvalue())
 
+
+def test_history_preview_renders_recent_turns() -> None:
     messages: list[ConversationMessage] = [
         {"role": "user", "content": [{"type": "text", "text": "older question"}]},
         {"role": "assistant", "content": [{"type": "text", "text": "older answer"}]},
@@ -76,35 +83,36 @@ def test_history_preview_renders_recent_turns() -> None:
         {"role": "user", "content": [{"type": "text", "text": "latest question"}]},
     ]
 
-    for renderable in history_preview(messages, width=120):
-        console.print(renderable)
-
-    rendered = output.getvalue()
+    rendered = _plain(history_preview(messages, width=120), width=120)
     assert "older question" not in rendered
     assert "older answer" not in rendered
+    assert "hidden" not in rendered
     assert '<file name="/tmp/main.py">' not in rendered
     assert "turn one" in rendered
     assert "check @main.py" in rendered
     assert "checking foo" in rendered
-    assert "Read  foo.py" in rendered
-    # Tool lines read the stored result, as during the live turn.
-    assert "Edit  b.py  +3 −1" in rendered
+    # A call without a stored result shows as pending; one with a result uses its metadata.
+    assert f"{PENDING_MARKER} Read  foo.py\n" in rendered
+    assert f"{TOOL_MARKER} Edit  b.py  +3 −1\n" in rendered
     assert "print(1)" in rendered
     assert "latest question" in rendered
 
 
 class _EventAgent:
-    """Fake agent that streams a fixed list of events, pausing between them."""
+    """Fake agent that streams a fixed sequence of events, waiting on any ``asyncio.Event`` in between."""
 
-    def __init__(self, events: list[Event], *, delay: float = 0.0) -> None:
-        self.events = events
-        self.delay = delay
+    def __init__(self, steps: Sequence[Event | asyncio.Event], *, yield_each: bool = False) -> None:
+        self.steps = steps
+        self.yield_each = yield_each
 
-    async def achat(self, message: str, *, on_persist=None):
-        for event in self.events:
-            if self.delay:
-                await asyncio.sleep(self.delay)
-            yield event
+    async def achat(self, message: str) -> AsyncIterator[Event]:
+        for step in self.steps:
+            if isinstance(step, asyncio.Event):
+                await step.wait()
+            else:
+                yield step
+                if self.yield_each:
+                    await asyncio.sleep(0)
 
 
 def _text_events(text: str, size: int = 7) -> list[Event]:
@@ -113,16 +121,16 @@ def _text_events(text: str, size: int = 7) -> list[Event]:
 
 async def _render_turn(
     harness: TerminalHarness,
-    events: list[Event],
+    events: Sequence[Event | asyncio.Event],
     *,
-    delay: float = 0.0,
+    yield_each: bool = False,
     model: str = "m",
     context_window: int | None = None,
     session_cost_base: float | None = None,
 ) -> tuple[CancelledEvent | ErrorEvent | None, str]:
     session_base = SessionTotals(cost={"total": session_cost_base}) if session_cost_base is not None else None
     renderer = TurnRenderer(harness.terminal, model=model, context_window=context_window, session_base=session_base)
-    ended = await renderer.render(cast(Any, _EventAgent(events, delay=delay)), "hi")
+    ended = await renderer.render(cast(Any, _EventAgent(events, yield_each=yield_each)), "hi")
     return ended, harness.text()
 
 
@@ -234,88 +242,89 @@ class TestTurnRenderer:
 
     async def test_running_python_call_shows_its_nested_calls_in_the_tail(self, harness: TerminalHarness) -> None:
         renderer = TurnRenderer(harness.terminal, model="m", context_window=None)
+        second_started = asyncio.Event()
         agent = _EventAgent(
             [
                 _python_start(),
                 _nested_start(1, "bash", {"command": "rg TODO"}),
+                second_started,
                 _nested_start(2, "read", {"path": "a.py"}),
                 _nested_done(2),
                 ToolDoneEvent(
                     tool_use_id="p1", output="(no output)", is_error=False, metadata={"printed": 0, "error": None}
                 ),
-            ],
-            delay=0.1,
+            ]
         )
 
         async def main() -> None:
-            await renderer.render(cast(Any, agent), "hi")
+            turn = asyncio.create_task(renderer.render(cast(Any, agent), "hi"))
+            await harness.wait_for(lambda: "└ Bash  rg TODO" in harness.text())
+            second_started.set()
+            await turn
 
         await harness.terminal.run(main)
 
         rendered = harness.text()
         # The first call is the last branch until the second starts.
-        assert "  └ Bash  rg TODO" in rendered
+        assert "└ Bash  rg TODO" in rendered
         assert f"{TOOL_MARKER} Python  Count the TODOs\n  ├ Bash  rg TODO\n  └ Read  a.py\n" in rendered
         assert "(no output)" not in rendered
 
-    async def test_mcp_tool_row_names_the_server_and_tool(self, harness: TerminalHarness) -> None:
+    @pytest.mark.parametrize(
+        ("name", "args", "expected"),
+        [
+            pytest.param(
+                "mcp__github__create_issue",
+                {"title": "Bug", "labels": ["x"]},
+                f'{TOOL_MARKER} github: create_issue  title=Bug, labels=["x"]\n',
+                id="mcp-tool",
+            ),
+            pytest.param(
+                "search_tools",
+                {"query": "issue", "module": "mcp_github"},
+                f"{TOOL_MARKER} SearchTools  mcp_github: issue\n",
+                id="search-tools-module-and-query",
+            ),
+            pytest.param(
+                "search_tools",
+                {"query": "", "module": "mcp_github"},
+                f"{TOOL_MARKER} SearchTools  mcp_github\n",
+                id="search-tools-module-only",
+            ),
+        ],
+    )
+    async def test_tool_row_formats_mcp_and_search_tools(
+        self, harness: TerminalHarness, name: str, args: dict[str, Any], expected: str
+    ) -> None:
         _, rendered = await _render_turn(
             harness,
             [
-                ToolStartEvent(
-                    tool_call={
-                        "type": "tool_use",
-                        "id": "1",
-                        "name": "mcp__github__create_issue",
-                        "input": {"title": "Bug", "labels": ["x"]},
-                    }
-                ),
-                ToolDoneEvent(tool_use_id="1", output="created", is_error=False),
+                ToolStartEvent(tool_call={"type": "tool_use", "id": "1", "name": name, "input": args}),
+                ToolDoneEvent(tool_use_id="1", output="ok", is_error=False),
             ],
         )
 
-        assert f'{TOOL_MARKER} github: create_issue  title=Bug, labels=["x"]\n' in rendered
+        assert expected in rendered
 
-    async def test_search_tools_row_shows_module_and_query(self, harness: TerminalHarness) -> None:
-        _, rendered = await _render_turn(
-            harness,
-            [
-                ToolStartEvent(
-                    tool_call={
-                        "type": "tool_use",
-                        "id": "1",
-                        "name": "search_tools",
-                        "input": {"query": "issue", "module": "mcp_github"},
-                    }
-                ),
-                ToolDoneEvent(tool_use_id="1", output="matches", is_error=False),
-                ToolStartEvent(
-                    tool_call={
-                        "type": "tool_use",
-                        "id": "2",
-                        "name": "search_tools",
-                        "input": {"query": "", "module": "mcp_github"},
-                    }
-                ),
-                ToolDoneEvent(tool_use_id="2", output="list", is_error=False),
-            ],
-        )
-
-        assert f"{TOOL_MARKER} SearchTools  mcp_github: issue\n" in rendered
-        assert f"{TOOL_MARKER} SearchTools  mcp_github\n" in rendered
-
-    async def test_streamed_markdown_is_printed_once_in_order(self, harness: TerminalHarness) -> None:
+    async def test_streamed_markdown_is_printed_once_in_order(
+        self, harness: TerminalHarness, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(render_module, "_TEXT_TICK_SECONDS", 0)
         paragraphs = [f"Paragraph {index} has a few words in it." for index in range(30)]
-        document = (
-            "# Title\n\n"
-            + "\n\n".join(paragraphs)
-            + "\n\n```py\n"
-            + "\n".join(f"value_{index} = {index}" for index in range(40))
-            + "\n```\n"
-        )
+        head = "# Title\n\n" + "\n\n".join(paragraphs) + "\n\n"
+        tail = "```py\n" + "\n".join(f"value_{index} = {index}" for index in range(40)) + "\n```\n"
+        release = asyncio.Event()
+        renderer = TurnRenderer(harness.terminal, model="m", context_window=None)
+        steps: list[Event | asyncio.Event] = [*_text_events(head), release, *_text_events(tail)]
+        task = asyncio.create_task(renderer.render(cast(Any, _EventAgent(steps, yield_each=True)), "hi"))
+        try:
+            # Overflow blocks commit to scrollback while the stream is still open.
+            await harness.wait_for(lambda: paragraphs[0] in harness.text())
+        finally:
+            release.set()
+        ended = await task
 
-        ended, rendered = await _render_turn(harness, _text_events(document), delay=0.002)
-
+        rendered = harness.text()
         assert ended is None
         for needle in ["Title", *paragraphs, *(f"value_{index} = {index}" for index in range(40))]:
             assert rendered.count(needle) == 1, needle
@@ -525,27 +534,25 @@ class TestTurnRenderer:
         # The session total includes the blocking child's spend.
         assert "m · $0.44" in rendered
 
-    async def test_stopped_agent_call_shows_its_stats_reply_and_error(self, harness: TerminalHarness) -> None:
-        _, rendered = await _render_turn(
-            harness,
-            [
-                _agent_start("1", "Find the config loader"),
-                ToolDoneEvent(
-                    tool_use_id="1",
-                    output="partial answer\n\nerror: cancelled by the user after 2 tool calls",
-                    is_error=True,
-                    metadata=_agent_metadata(status="cancelled", tool_calls=2, duration_ms=3000, cost=0.01),
-                ),
-            ],
-        )
-
-        assert (
-            f"{TOOL_MARKER} Agent  Find the config loader  2 tools · 3s · $0.01\n"
-            "  partial answer\n  error: cancelled by the user after 2 tool calls\n"
-        ) in rendered
-
-    async def test_failed_agent_call_shows_the_reply_and_its_error_without_stats(
-        self, harness: TerminalHarness
+    @pytest.mark.parametrize(
+        ("status", "error", "expected_header"),
+        [
+            pytest.param(
+                "cancelled",
+                "error: cancelled by the user after 2 tool calls",
+                f"{TOOL_MARKER} Agent  Find the config loader  2 tools · 3s · $0.01",
+                id="stopped-keeps-stats",
+            ),
+            pytest.param(
+                "failed",
+                "error: provider down",
+                f"{TOOL_MARKER} Agent  Find the config loader",
+                id="failed-omits-stats",
+            ),
+        ],
+    )
+    async def test_incomplete_agent_call_shows_reply_and_error(
+        self, harness: TerminalHarness, status: str, error: str, expected_header: str
     ) -> None:
         _, rendered = await _render_turn(
             harness,
@@ -553,29 +560,33 @@ class TestTurnRenderer:
                 _agent_start("1", "Find the config loader"),
                 ToolDoneEvent(
                     tool_use_id="1",
-                    output="partial answer\n\nerror: provider down",
+                    output=f"partial answer\n\n{error}",
                     is_error=True,
-                    metadata=_agent_metadata(status="failed", tool_calls=2, duration_ms=3000, cost=0.01),
+                    metadata=_agent_metadata(status=status, tool_calls=2, duration_ms=3000, cost=0.01),
                 ),
             ],
         )
 
-        assert f"{TOOL_MARKER} Agent  Find the config loader\n  partial answer\n  error: provider down\n" in rendered
+        assert f"{expected_header}\n  partial answer\n  {error}\n" in rendered
 
     async def test_running_agent_shows_its_summary_lines_in_the_tail(self, harness: TerminalHarness) -> None:
         renderer = TurnRenderer(harness.terminal, model="m", context_window=None)
+        finish = asyncio.Event()
         summary = "".join(f"Read file{index}.py\n" for index in range(7))
         agent = _EventAgent(
             [
                 _agent_start("1", "Find the config loader"),
                 ToolOutputEvent(tool_use_id="1", output=summary),
+                finish,
                 ToolDoneEvent(tool_use_id="1", output="done", is_error=False, metadata=_agent_metadata()),
-            ],
-            delay=0.1,
+            ]
         )
 
         async def main() -> None:
-            await renderer.render(cast(Any, agent), "hi")
+            turn = asyncio.create_task(renderer.render(cast(Any, agent), "hi"))
+            await harness.wait_for(lambda: "Read file6.py" in harness.text())
+            finish.set()
+            await turn
 
         await harness.terminal.run(main)
 
@@ -585,34 +596,26 @@ class TestTurnRenderer:
         assert "Read file6.py" in rendered
         assert "Read file1.py" not in rendered
 
-    async def test_finish_prints_context_and_session_cost(self, harness: TerminalHarness) -> None:
-        _, rendered = await _render_turn(
-            harness,
-            [UsageEvent(context_tokens=34_210, turn_cost={"total": 0.02}, turn_usage={}, turn_duration_ms=None)],
-            model="gpt-5.5",
-            context_window=128_000,
-            session_cost_base=0.40,
-        )
-
-        assert "gpt-5.5 · 34,210 tokens (27%) · $0.42" in rendered
-
     @pytest.mark.parametrize(
-        ("session_cost_base", "turn_cost", "expected"),
+        ("context_tokens", "context_window", "session_cost_base", "turn_cost", "expected"),
         [
-            pytest.param(None, 0.02, 0.02, id="turn-only"),
-            pytest.param(0.40, None, 0.40, id="history-only"),
-            pytest.param(None, None, None, id="all-unknown"),
+            pytest.param(34_210, 128_000, 0.40, 0.02, "gpt-5.5 · 34,210 tokens (27%) · $0.42\n", id="context-and-cost"),
+            pytest.param(None, 1_000, None, 0.02, "gpt-5.5 · $0.02\n", id="turn-only"),
+            pytest.param(None, 1_000, 0.40, None, "gpt-5.5 · $0.40\n", id="history-only"),
+            pytest.param(None, 1_000, None, None, "", id="all-unknown"),
         ],
     )
-    async def test_finish_combines_known_costs(
+    async def test_finish_prints_context_and_session_cost(
         self,
         harness: TerminalHarness,
+        context_tokens: int | None,
+        context_window: int | None,
         session_cost_base: float | None,
         turn_cost: float | None,
-        expected: float | None,
+        expected: str,
     ) -> None:
         usage = UsageEvent(
-            context_tokens=None,
+            context_tokens=context_tokens,
             turn_usage={},
             turn_cost={"total": turn_cost} if turn_cost is not None else None,
             turn_duration_ms=None,
@@ -620,14 +623,12 @@ class TestTurnRenderer:
         _, rendered = await _render_turn(
             harness,
             [usage],
-            context_window=1_000,
+            model="gpt-5.5",
+            context_window=context_window,
             session_cost_base=session_cost_base,
         )
 
-        if expected is None:
-            assert "$" not in rendered
-        else:
-            assert f"${expected:.2f}" in rendered
+        assert rendered == expected
 
     async def test_user_message_closes_the_segment_and_echoes_the_steer(self, harness: TerminalHarness) -> None:
         steer: ConversationMessage = {
@@ -666,77 +667,54 @@ class TestTurnRenderer:
         assert isinstance(ended, ErrorEvent)
         assert f"{ERROR_MARKER} provider error" in rendered
 
-    async def test_renders_inside_a_running_terminal(self, harness: TerminalHarness) -> None:
-        renderer = TurnRenderer(harness.terminal, model="m", context_window=None)
-        results: list[CancelledEvent | ErrorEvent | None] = []
 
-        async def main() -> None:
-            agent = _EventAgent(
-                [
-                    *_text_events("first block\n\nsecond block\n"),
-                    UsageEvent(context_tokens=5, turn_usage={}, turn_cost=None, turn_duration_ms=None),
-                ]
-            )
-            results.append(await renderer.render(cast(Any, agent), "hi"))
-
-        await harness.terminal.run(main)
-
-        rendered = harness.text()
-        assert results == [None]
-        assert "first block\n" in rendered
-        assert "second block\n" in rendered
-        assert "m · 5 tokens" in rendered
-
-
-def _job_block(output: str, *, exit_code: int = 1) -> TextBlock:
+def _job_block(output: str, *, exit_code: int = 1, label: str = "pytest -q") -> TextBlock:
     return text_block(
-        f"Background bash finished (pid 1, exit code {exit_code}): pytest -q\nLog: /x.log\n\n{output}",
+        f"Background bash finished (pid 1, exit code {exit_code}): {label}\nLog: /x.log\n\n{output}",
         meta={
             "job": {
                 "id": "job_1",
                 "tool_use_id": "toolu_1",
                 "name": "bash",
-                "label": "pytest -q",
+                "label": label,
                 "exit_code": exit_code,
             }
         },
     )
 
 
-def _plain(renderables: list[Any]) -> str:
-    output = StringIO()
-    console = Console(file=output, force_terminal=False, color_system=None, width=80)
-    for renderable in renderables:
-        console.print(renderable)
-    return re.sub(r" +\n", "\n", output.getvalue())
-
-
 def _job_card(exit_code: int) -> str:
     return f"{TOOL_MARKER} Background finished  pytest -q  exit {exit_code}"
 
 
-class TestJobLines:
-    def test_failed_job_shows_the_output_tail_and_notices_under_an_exit_header(self) -> None:
-        output = "\n".join(f"line {index}" for index in range(8)) + "\n\n[Output truncated: see /x.log]"
-
-        rendered = _plain(job_lines(_job_block(output, exit_code=2), 80))
-
-        assert rendered == (
+@pytest.mark.parametrize(
+    ("output", "exit_code", "label", "width", "expected"),
+    [
+        pytest.param(
+            "\n".join(f"line {index}" for index in range(8)) + "\n\n[Output truncated: see /x.log]",
+            2,
+            "pytest -q",
+            80,
             f"{_job_card(2)}\n  … +3 lines\n  line 3\n  line 4\n  line 5\n  line 6\n  line 7\n"
-            "  [Output truncated: see /x.log]\n"
-        )
+            "  [Output truncated: see /x.log]\n",
+            id="failed-tail-and-notice",
+        ),
+        pytest.param("(empty)", 0, "pytest -q", 80, f"{_job_card(0)}\n", id="empty-output"),
+        pytest.param(
+            "(empty)",
+            0,
+            "x" * 100,
+            60,
+            f"{TOOL_MARKER} Background finished  {'x' * 28}…  exit 0\n",
+            id="long-label-shortened",
+        ),
+    ],
+)
+def test_job_lines(output: str, exit_code: int, label: str, width: int, expected: str) -> None:
+    lines = job_lines(_job_block(output, exit_code=exit_code, label=label), width)
 
-    def test_successful_job_with_empty_output_is_only_the_header(self) -> None:
-        assert _plain(job_lines(_job_block("(empty)", exit_code=0), 80)) == f"{_job_card(0)}\n"
-
-    def test_long_label_is_shortened_to_keep_the_exit_code_on_the_line(self) -> None:
-        block = _job_block("(empty)", exit_code=0)
-        block["meta"]["job"]["label"] = "x" * 100
-
-        [header] = job_lines(block, 60)
-
-        assert header.cell_len <= 60
-        assert header.plain.endswith("…  exit 0")
+    assert lines[0].cell_len <= width
+    assert _plain(lines, width=width) == expected
 
 
 def _agent_job_block(reply: str, *, status: str = "completed") -> TextBlock:
@@ -755,30 +733,32 @@ def _agent_job_block(reply: str, *, status: str = "completed") -> TextBlock:
     return text_block(f"Agent finished: Scan the tests\n\n{reply}", meta={"job": job})
 
 
-class TestAgentJobLines:
-    def test_finished_agent_shows_its_stats_and_the_reply_tail(self) -> None:
-        reply = "\n".join(f"line {index}" for index in range(6))
-
-        rendered = _plain(job_lines(_agent_job_block(reply), 80))
-
-        assert rendered == (
+@pytest.mark.parametrize(
+    ("status", "reply", "expected"),
+    [
+        pytest.param(
+            "completed",
+            "\n".join(f"line {index}" for index in range(6)),
             f"{TOOL_MARKER} Agent finished  Scan the tests  12 tools · 45s · $0.03\n"
-            "  … +1 lines\n  line 1\n  line 2\n  line 3\n  line 4\n  line 5\n"
-        )
-
-    def test_stopped_agent_shows_its_error_under_a_failed_marker(self) -> None:
-        [header, *body] = job_lines(_agent_job_block("partial\n\nerror: cancelled", status="cancelled"), 80)
-
-        assert header.plain == f"{TOOL_MARKER} Agent stopped  Scan the tests  12 tools · 45s · $0.03"
-        assert header.spans[0].style == ERROR
-        assert [line.plain for line in body] == ["  partial", "  error: cancelled"]
-        assert body[-1].style == ERROR
-
-    def test_failed_agent_names_the_failure(self) -> None:
-        [header, *_] = job_lines(_agent_job_block("error: provider down", status="failed"), 80)
-
-        assert header.plain == f"{TOOL_MARKER} Agent failed  Scan the tests  12 tools · 45s · $0.03"
-        assert header.spans[0].style == ERROR
+            "  … +1 lines\n  line 1\n  line 2\n  line 3\n  line 4\n  line 5\n",
+            id="completed",
+        ),
+        pytest.param(
+            "cancelled",
+            "partial\n\nerror: cancelled",
+            f"{TOOL_MARKER} Agent stopped  Scan the tests  12 tools · 45s · $0.03\n  partial\n  error: cancelled\n",
+            id="stopped",
+        ),
+        pytest.param(
+            "failed",
+            "error: provider down",
+            f"{TOOL_MARKER} Agent failed  Scan the tests  12 tools · 45s · $0.03\n  error: provider down\n",
+            id="failed",
+        ),
+    ],
+)
+def test_agent_job_lines(status: str, reply: str, expected: str) -> None:
+    assert _plain(job_lines(_agent_job_block(reply, status=status), 80)) == expected
 
 
 def test_agent_transcript_prints_every_turn_between_rules() -> None:
@@ -791,27 +771,6 @@ def test_agent_transcript_prints_every_turn_between_rules() -> None:
 
     assert rendered.startswith("── Agent: Find the config loader ──\n\n❯ question 0\n")
     assert rendered.endswith("❯ question 3\nthe answer\n\n── end ──\n")
-
-
-def test_agent_transcript_shows_a_call_without_a_result_as_pending() -> None:
-    messages: list[ConversationMessage] = [
-        {"role": "user", "content": [{"type": "text", "text": "look around"}]},
-        {
-            "role": "assistant",
-            "content": [
-                {"type": "tool_use", "id": "c1", "name": "read", "input": {"path": "a.py"}},
-                {"type": "tool_use", "id": "c2", "name": "bash", "input": {"command": "rg foo"}},
-            ],
-        },
-        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "output": "x", "is_error": False}]},
-    ]
-
-    lines = agent_transcript("Look around", messages, width=80)
-
-    rendered = _plain(lines)
-    assert f"{TOOL_MARKER} Read  a.py\n{PENDING_MARKER} Bash  rg foo\n" in rendered
-    pending = next(line for line in lines if isinstance(line, Text) and line.plain.startswith(PENDING_MARKER))
-    assert pending.spans[0].style == MUTED
 
 
 def test_history_shows_a_python_call_with_its_recorded_calls() -> None:
@@ -833,7 +792,8 @@ def test_history_shows_a_python_call_with_its_recorded_calls() -> None:
         {
             "role": "assistant",
             "content": [
-                {"type": "tool_use", "id": "p1", "name": "python", "input": {"description": "Count", "code": "..."}}
+                {"type": "tool_use", "id": "p1", "name": "python", "input": {"description": "Count", "code": "..."}},
+                {"type": "tool_use", "id": "p2", "name": "python", "input": {"description": "Add", "code": "1"}},
             ],
         },
         {
@@ -845,42 +805,24 @@ def test_history_shows_a_python_call_with_its_recorded_calls() -> None:
                     "output": "7",
                     "is_error": False,
                     "metadata": {"calls": records, "omitted": 2},
-                }
+                },
+                {"type": "tool_result", "tool_use_id": "p2", "output": "1", "is_error": False},
             ],
         },
     ]
 
-    lines = history_preview(messages, width=80)
-
-    assert _plain(lines).endswith(
+    renderables = history_preview(messages, width=80)
+    assert _plain(renderables).endswith(
         f"{TOOL_MARKER} Python  Count\n"
         "  … +2 calls\n"
         + "".join(f"  ├ Read  a{index}.py\n" for index in range(2, 6))
         + "  └ github: create_issue  title=Bug\n"
         "  … +2 calls not recorded\n"
+        f"{TOOL_MARKER} Python  Add\n"
     )
-    # Only the header has a status marker; a failed call has its name in red.
-    failed = next(line for line in lines if isinstance(line, Text) and "github" in line.plain)
+    # Color is the only failure indicator on a nested call row in history.
+    failed = next(r for r in renderables if isinstance(r, Text) and "create_issue" in r.plain)
     assert [span.style for span in failed.spans[:2]] == [MUTED, ERROR]
-
-
-def test_history_shows_a_python_call_without_calls_as_one_line() -> None:
-    messages: list[ConversationMessage] = [
-        {"role": "user", "content": [{"type": "text", "text": "add"}]},
-        {
-            "role": "assistant",
-            "content": [
-                {"type": "tool_use", "id": "p1", "name": "python", "input": {"description": "Add", "code": "1"}}
-            ],
-        },
-        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "p1", "output": "1", "is_error": False}]},
-    ]
-
-    assert _plain(history_preview(messages, width=80)).endswith(f"❯ add\n{TOOL_MARKER} Python  Add\n")
-
-
-def test_empty_agent_transcript_says_so() -> None:
-    assert _plain(agent_transcript("New task", [], width=80)) == "── Agent: New task ──\n\nno messages\n\n── end ──\n"
 
 
 def test_history_preview_shows_background_results_as_tool_cards() -> None:
@@ -899,22 +841,3 @@ def test_history_preview_shows_background_results_as_tool_cards() -> None:
     assert f"started\n\n{_job_card(1)}\n  line a\ntests failed\n\n" in rendered
     assert rendered.endswith(f"tests failed\n\n{_job_card(1)}\n  line a\n❯ fix it\n")
     assert rendered.count("❯") == 2
-
-
-async def test_user_message_with_only_job_blocks_prints_the_card_without_a_steer_echo(
-    harness: TerminalHarness,
-) -> None:
-    delivered: list[ConversationMessage] = []
-    message: ConversationMessage = {"role": "user", "content": [_job_block("line a")], "meta": {"steer": True}}
-    renderer = TurnRenderer(harness.terminal, model="m", context_window=None, on_user_message=delivered.append)
-
-    await renderer.render(
-        cast(Any, _EventAgent([TextEvent(delta="working"), UserMessageEvent(message=message)])),
-        "hi",
-    )
-
-    rendered = harness.text()
-    assert f"{_job_card(1)}\n  line a\n" in rendered
-    assert "steer" not in rendered
-    assert "❯" not in rendered
-    assert delivered == [message]

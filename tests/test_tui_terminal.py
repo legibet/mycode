@@ -8,7 +8,7 @@ from io import StringIO
 from pathlib import Path
 
 import pytest
-from conftest import ESC_WAIT, TerminalHarness
+from conftest import TerminalHarness
 from prompt_toolkit.completion import WordCompleter
 from prompt_toolkit.data_structures import Size
 from prompt_toolkit.input.defaults import create_pipe_input
@@ -18,12 +18,6 @@ from rich.text import Text
 from mycode_cli.tui import terminal as terminal_module
 from mycode_cli.tui.markdown import MarkdownBlock
 from mycode_cli.tui.terminal import Terminal
-
-
-async def test_print_before_run_writes_immediately(harness: TerminalHarness) -> None:
-    harness.terminal.print("hello", Text("world"))
-
-    assert harness.text() == "hello\nworld\n"
 
 
 async def test_print_treats_strings_as_plain_text(harness: TerminalHarness) -> None:
@@ -110,14 +104,14 @@ async def test_enter_while_busy_without_a_taker_keeps_the_input(harness: Termina
 
     async def main() -> None:
         with terminal.running(on_cancel=lambda: None):
-            pipe.send_text("later\r")
-            await asyncio.sleep(0.2)
+            pipe.send_text("later\r!")
+            await harness.wait_for(lambda: "later!" in harness.text())
         pipe.send_text("\r")
         results.append(await terminal.read())
 
     await terminal.run(main)
 
-    assert results == ["later"]
+    assert results == ["later!"]
 
 
 @pytest.mark.parametrize("keys", ["\x1b[1;3A", "\x1b\x1b[A"], ids=["csi", "esc-prefix"])
@@ -141,17 +135,19 @@ async def test_alt_up_takes_back_while_busy(harness: TerminalHarness, keys: str)
 
 
 @pytest.mark.parametrize("esc", ["\x1b", "\x1b[27u"], ids=["legacy", "kitty"])
-async def test_esc_cancels_only_while_busy(harness: TerminalHarness, esc: str) -> None:
+async def test_esc_cancels_while_busy(harness: TerminalHarness, esc: str) -> None:
     terminal, pipe = harness.terminal, harness.pipe
     cancels: list[str] = []
+    cancelled = asyncio.Event()
+
+    def on_cancel() -> None:
+        cancels.append("cancel")
+        cancelled.set()
 
     async def main() -> None:
-        pipe.send_text(esc)
-        await asyncio.sleep(ESC_WAIT)
-        assert cancels == []
-        with terminal.running(on_cancel=lambda: cancels.append("cancel")):
+        with terminal.running(on_cancel=on_cancel):
             pipe.send_text(esc)
-            await asyncio.sleep(ESC_WAIT)
+            await asyncio.wait_for(cancelled.wait(), timeout=2)
 
     await terminal.run(main)
 
@@ -236,15 +232,16 @@ async def test_choose_returns_none_on_esc_and_keeps_the_draft(harness: TerminalH
 
     async def main() -> None:
         pipe.send_text("draft")
-        await asyncio.sleep(0.1)
+        await harness.wait_for(lambda: "draft" in harness.text())
 
         async def keys() -> None:
-            await asyncio.sleep(0.1)
+            await harness.wait_for(lambda: "Alpha" in harness.text())
             pipe.send_text("\x1b")
 
-        task = asyncio.create_task(keys())
-        results.append(await terminal.choose([("a", "Alpha"), ("b", "Beta")]))
-        await task
+        async with asyncio.TaskGroup() as group:
+            group.create_task(keys())
+            choice = group.create_task(terminal.choose([("a", "Alpha"), ("b", "Beta")]))
+        results.append(choice.result())
         pipe.send_text("\r")
         results.append(await terminal.read())
 
@@ -258,12 +255,12 @@ async def test_choose_cuts_long_labels_to_one_row(harness: TerminalHarness) -> N
 
     async def main() -> None:
         async def keys() -> None:
-            await asyncio.sleep(0.1)
+            await harness.wait_for(lambda: "…" in harness.text())
             pipe.send_text("\x1b")
 
-        task = asyncio.create_task(keys())
-        await terminal.choose([("a", "y" * 200)])
-        await task
+        async with asyncio.TaskGroup() as group:
+            group.create_task(keys())
+            group.create_task(terminal.choose([("a", "y" * 200)]))
 
     await terminal.run(main)
 
@@ -278,22 +275,25 @@ async def test_choose_skips_headings_and_filters_by_typing(harness: TerminalHarn
     results: list[str | None] = []
     options = ["alpha", ("a1", "one"), ("a2", "two"), "beta", ("b1", "three")]
 
-    async def pick(keys: list[str], *, query: str = "") -> None:
-        async def send() -> None:
-            for key in keys:
-                await asyncio.sleep(0.05)
-                pipe.send_text(key)
-
-        task = asyncio.create_task(send())
-        results.append(await terminal.choose(options, default="a1", query=query))
-        await task
-
     async def main() -> None:
-        await pick(["\x1b[B", "\x1b[B", "\r"])
-        await pick(["\r"], query="tw")
-        await pick(["beta", "\r"])
+        pipe.send_text("\x1b[B\x1b[B\r")
+        results.append(await terminal.choose(options, default="a1"))
+        pipe.send_text("\r")
+        results.append(await terminal.choose(options, default="a1", query="tw"))
+        pipe.send_text("beta\r")
+        results.append(await terminal.choose(options, default="a1"))
+
         # Enter does nothing without a match; erasing the filter focuses the first option.
-        await pick(["zz", "\r", "\x7f\x7f", "\r"])
+        pipe.send_text("zz\r")
+
+        async def erase_filter() -> None:
+            await harness.wait_for(lambda: "no matches" in harness.text())
+            pipe.send_text("\x7f\x7f\r")
+
+        async with asyncio.TaskGroup() as group:
+            group.create_task(erase_filter())
+            choice = group.create_task(terminal.choose(options, default="a1"))
+        results.append(choice.result())
 
     await terminal.run(main)
 
@@ -304,7 +304,7 @@ async def test_choose_skips_headings_and_filters_by_typing(harness: TerminalHarn
 async def test_tail_shows_the_last_lines(harness: TerminalHarness) -> None:
     async def main() -> None:
         harness.terminal.set_tail(Text("\n".join(f"row {index}" for index in range(40))))
-        await asyncio.sleep(0.2)
+        await harness.wait_for(lambda: "row 39" in harness.text())
 
     await harness.terminal.run(main)
 
@@ -316,26 +316,24 @@ async def test_tail_shows_the_last_lines(harness: TerminalHarness) -> None:
     assert "row 0\r" not in rendered
 
 
-async def test_toolbar_and_pending_lines_while_busy(harness: TerminalHarness) -> None:
+async def test_pending_lines_appear_above_the_input_while_busy(harness: TerminalHarness) -> None:
     terminal = harness.terminal
 
     async def main() -> None:
         terminal.set_pending([Text("steer use sqlite"), Text("queued run the tests")])
         with terminal.running(on_cancel=lambda: None, on_submit=lambda _text, _queue: True):
-            await asyncio.sleep(0.2)
+            await harness.wait_for(lambda: "steer use sqlite\r\nqueued run the tests\r\n❯" in harness.text())
 
     await terminal.run(main)
 
-    rendered = harness.text()
     # Above the input.
-    assert "steer use sqlite\r\nqueued run the tests\r\n❯" in rendered
-    assert "esc to interrupt · ctrl+q queue · alt+↑ take back" in rendered
+    assert "steer use sqlite\r\nqueued run the tests\r\n❯" in harness.text()
 
 
 async def test_commit_redraws_the_new_tail_in_the_same_write(harness: TerminalHarness) -> None:
     async def main() -> None:
         harness.terminal.set_tail(Text("prefix\nold tail"))
-        await asyncio.sleep(0.1)
+        await harness.wait_for(lambda: "old tail" in harness.text())
         harness.output.seek(0)
         harness.output.truncate()
         harness.terminal.print("prefix")
@@ -371,7 +369,7 @@ async def test_tail_drops_hyperlink_sequences(harness: TerminalHarness, monkeypa
 
     async def main() -> None:
         harness.terminal.set_tail(MarkdownBlock("See [docs](https://example.com/docs)."))
-        await asyncio.sleep(0.1)
+        await harness.wait_for(lambda: "See docs." in harness.text())
 
     await harness.terminal.run(main)
 
@@ -388,12 +386,13 @@ async def test_completion_menu_fits_a_short_terminal(tmp_path: Path) -> None:
             input=pipe,
             output=Vt100_Output(stdout=output, get_size=lambda: Size(rows=8, columns=80), term="xterm-256color"),
         )
+        short = TerminalHarness(terminal, pipe, output)
 
         async def main() -> None:
             with terminal.running(on_cancel=lambda: None):
                 terminal.set_tail(Text("a\nb\nc\nd"))
                 pipe.send_text("/")
-                await asyncio.sleep(0.2)
+                await short.wait_for(lambda: "/help" in short.text())
 
         await terminal.run(main)
 

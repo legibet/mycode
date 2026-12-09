@@ -25,6 +25,17 @@ def _decoded(block: ContentBlock) -> Image.Image:
     return Image.open(BytesIO(b64decode(block["data"])))
 
 
+def test_large_text_file_uses_first_read_window(tmp_path: Path) -> None:
+    lines = "".join(f"line-{index}\n" for index in range(1, 2101))
+    block = _attach(tmp_path / "big.txt", lines.encode("utf-8"))
+
+    assert block["type"] == "text"
+    assert "line-1\n" in block["text"]
+    assert "line-2000\n" in block["text"]
+    assert "line-2001\n" not in block["text"]
+    assert "Use read with offset=2001 to continue." in block["text"]
+
+
 def test_larger_image_is_scaled_down_to_jpeg(tmp_path: Path) -> None:
     # Transparent pixels must come out white, not black.
     block = _attach(tmp_path / "shot.png", image_bytes((4000, 2000), mode="RGBA"))

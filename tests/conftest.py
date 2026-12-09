@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from io import BytesIO, StringIO
 from pathlib import Path
@@ -22,8 +23,6 @@ from mycode_cli.tui.terminal import Terminal
 
 _ANSI = re.compile(r"\x1b(\[[0-?]*[ -/]*[@-~]|\][^\x07]*\x07|[=>])")
 _STATUS = re.compile(r"\x1b\]7501;([^\x07]*)\x07")
-# Esc waits for a possible Esc+Enter before it counts as a lone key.
-ESC_WAIT = 0.8
 
 
 def image_bytes(size: tuple[int, int], image_format: str = "PNG", mode: str = "RGB", **save: object) -> bytes:
@@ -64,6 +63,13 @@ class TerminalHarness:
                 report["msg"] = base64.b64decode(report["msg"]).decode()
             reports.append(report)
         return reports
+
+    async def wait_for(self, predicate: Callable[[], object], *, timeout: float = 2.0) -> None:  # noqa: ASYNC109
+        """Wait until ``predicate()`` becomes truthy, failing with ``TimeoutError`` on expiry."""
+
+        async with asyncio.timeout(timeout):
+            while not predicate():  # noqa: ASYNC110
+                await asyncio.sleep(0.01)
 
 
 @pytest.fixture

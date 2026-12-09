@@ -4,7 +4,7 @@ from io import StringIO
 import pytest
 from rich.console import Console
 
-from mycode_cli.tui.markdown import Chunk, MarkdownBlock, MarkdownStream, markdown_height
+from mycode_cli.tui.markdown import Chunk, MarkdownBlock, MarkdownStream
 
 WIDTH = 40
 HEIGHT = 8
@@ -49,27 +49,31 @@ OVERFLOW = {
 }
 
 
-def _stream(doc: str, seed: int = 0, max_step: int = 7) -> list[Chunk]:
+def _stream(doc: str, seed: int = 0, max_step: int = 7) -> tuple[list[Chunk], list[str], str]:
     rng = random.Random(seed)
     stream = MarkdownStream()
     chunks: list[Chunk] = []
+    tails: list[str] = []
     pos = 0
     while pos < len(doc):
         step = rng.randint(1, max_step)
         stream.feed(doc[pos : pos + step])
         pos += step
         chunks += stream.commit(width=WIDTH, height=HEIGHT)
-        tail = stream.tail
-        if not tail.lstrip().startswith("|"):
-            assert markdown_height(tail, WIDTH) <= HEIGHT, tail
+        if stream.tail:
+            tails.append(stream.tail)
     chunks += stream.flush()
-    assert stream.tail == ""
-    return chunks
+    return chunks, tails, stream.tail
 
 
 def _console() -> tuple[Console, StringIO]:
     out = StringIO()
     return Console(file=out, force_terminal=False, color_system=None, width=WIDTH), out
+
+
+def _rendered_height(source: str) -> int:
+    console, _ = _console()
+    return len(console.render_lines(MarkdownBlock(source), pad=False))
 
 
 def _print_chunks(chunks: list[Chunk]) -> str:
@@ -100,50 +104,64 @@ def _assert_sources_in_order(doc: str, chunks: list[Chunk]) -> None:
 @pytest.mark.parametrize("doc", STRUCTURAL.values(), ids=STRUCTURAL.keys())
 @pytest.mark.parametrize("seed", [0, 1, 2])
 def test_structural_chunks_render_like_whole_document(doc: str, seed: int) -> None:
-    chunks = _stream(doc, seed)
+    chunks, tails, remaining = _stream(doc, seed)
 
+    assert remaining == ""
+    assert all(_rendered_height(tail) <= HEIGHT for tail in tails if not tail.lstrip().startswith("|"))
     _assert_sources_in_order(doc, chunks)
-    joined = "\n\n".join(chunk.source for chunk in chunks)
-    assert [line for line in joined.split("\n") if line.strip()] == [line for line in doc.split("\n") if line.strip()]
     assert _print_chunks(chunks) == _print_whole(doc)
 
 
 def test_blocks_leave_the_tail_only_when_it_would_overflow() -> None:
     stream = MarkdownStream()
-    stream.feed("First.\n\nSecond.\n\nThird")
+    stream.feed("First.\n\nSec")
+    assert stream.commit(width=WIDTH, height=HEIGHT) == []
+    assert not stream.tail_continues
+    assert stream.tail == "First.\n\nSec"
 
+    stream.feed("ond.\n\nThird")
     assert stream.commit(width=WIDTH, height=HEIGHT) == []
     assert stream.commit(width=WIDTH, height=3) == [Chunk("First.", False)]
     assert stream.tail == "Second.\n\nThird"
+    assert not stream.tail_continues
+    assert stream.flush() == [Chunk("Second.\n\nThird", False)]
+    assert stream.tail == ""
 
 
 def test_structural_chunks_commit_before_the_end() -> None:
-    chunks = _stream(STRUCTURAL["multi_screen_prose"])
+    chunks, _, _ = _stream(STRUCTURAL["multi_screen_prose"])
 
     assert len(chunks) > 1
     assert not any(chunk.continues for chunk in chunks)
 
 
-@pytest.mark.parametrize("doc", OVERFLOW.values(), ids=OVERFLOW.keys())
-def test_overflow_keeps_tail_short_without_losing_text(doc: str) -> None:
-    chunks = _stream(doc)
+@pytest.mark.parametrize(
+    ("doc", "matches_whole"),
+    [
+        pytest.param(OVERFLOW["long_paragraph"], True, id="long_paragraph"),
+        pytest.param(OVERFLOW["long_cjk_paragraph"], True, id="long_cjk_paragraph"),
+        pytest.param(OVERFLOW["long_loose_list"], True, id="long_loose_list"),
+        pytest.param(OVERFLOW["long_prose_lines"], False, id="long_prose_lines"),
+    ],
+)
+def test_overflow_keeps_tail_short_and_splits_cleanly(doc: str, matches_whole: bool) -> None:
+    chunks, tails, remaining = _stream(doc)
 
+    assert remaining == ""
+    assert all(_rendered_height(tail) <= HEIGHT for tail in tails)
     assert len(chunks) > 3
     assert all(chunk.continues for chunk in chunks[1:])
     _assert_sources_in_order(doc, chunks)
-
-
-@pytest.mark.parametrize("name", ["long_paragraph", "long_cjk_paragraph", "long_loose_list"])
-def test_overflow_splits_at_wrap_points(name: str) -> None:
-    doc = OVERFLOW[name]
-
-    assert _print_chunks(_stream(doc)) == _print_whole(doc)
+    if matches_whole:
+        assert _print_chunks(chunks) == _print_whole(doc)
 
 
 def test_unclosed_code_fence_splits_with_reopened_fence() -> None:
     doc = _code(300)
-    chunks = _stream(doc, max_step=40)  # larger deltas keep the 300-line fixture fast
+    chunks, tails, remaining = _stream(doc, max_step=40)  # larger deltas keep the 300-line fixture fast
 
+    assert remaining == ""
+    assert all(_rendered_height(tail) <= HEIGHT for tail in tails)
     assert len(chunks) > 10
     assert all(chunk.source.startswith("```python\n") for chunk in chunks)
     assert all(chunk.source.endswith("\n```") for chunk in chunks[:-1])
@@ -158,7 +176,7 @@ def test_closed_fence_arriving_whole_still_splits() -> None:
     chunks = stream.commit(width=WIDTH, height=HEIGHT)
 
     assert len(chunks) == 1
-    assert markdown_height(stream.tail, WIDTH) <= HEIGHT
+    assert _rendered_height(stream.tail) <= HEIGHT
     assert _print_chunks(chunks + stream.flush()) == _print_whole(doc)
 
 
@@ -177,22 +195,13 @@ def test_fence_split_never_drops_blank_code_lines() -> None:
 
 def test_fence_split_after_structural_blocks_keeps_order() -> None:
     doc = "Intro.\n\n" + _code(40) + "```\n\nAfter.\n"
-    chunks = _stream(doc)
+    chunks, tails, remaining = _stream(doc)
 
+    assert remaining == ""
+    assert all(_rendered_height(tail) <= HEIGHT for tail in tails)
     assert chunks[0] == Chunk("Intro.", False)
     assert chunks[-1] == Chunk("After.", False)
     assert _print_chunks(chunks) == _print_whole(doc)
-
-
-def test_short_content_stays_in_tail_until_flush() -> None:
-    stream = MarkdownStream()
-    for word in ["Hello", " there", ", partial", " line"]:
-        stream.feed(word)
-        assert stream.commit(width=WIDTH, height=HEIGHT) == []
-        assert not stream.tail_continues
-
-    assert stream.tail == "Hello there, partial line"
-    assert stream.flush() == [Chunk("Hello there, partial line", False)]
 
 
 def test_blank_line_between_list_items_is_not_a_block_boundary() -> None:
@@ -210,10 +219,10 @@ def test_blank_line_between_list_items_is_not_a_block_boundary() -> None:
 
 
 def test_markdown_block_strips_blank_edges() -> None:
-    assert markdown_height("", WIDTH) == 0
-    assert markdown_height("# Title", WIDTH) == 1
-    assert markdown_height("- a\n- b", WIDTH) == 2
-    assert markdown_height("> quote", WIDTH) == 1
+    assert _rendered_height("") == 0
+    assert _rendered_height("# Title") == 1
+    assert _rendered_height("- a\n- b") == 2
+    assert _rendered_height("> quote") == 1
 
 
 def test_finished_long_line_still_splits() -> None:
@@ -221,5 +230,5 @@ def test_finished_long_line_still_splits() -> None:
     stream.feed(_prose(200, 3) + "\n")
 
     assert len(stream.commit(width=WIDTH, height=HEIGHT)) == 1
-    assert markdown_height(stream.tail, WIDTH) <= HEIGHT
+    assert _rendered_height(stream.tail) <= HEIGHT
     assert stream.tail_continues

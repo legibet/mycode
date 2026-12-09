@@ -20,7 +20,7 @@ from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
-from mycode.agent import Agent, PersistCallback
+from mycode.agent import Agent
 from mycode.events import (
     CancelledEvent,
     CompactEvent,
@@ -700,15 +700,13 @@ class TurnRenderer:
         self,
         agent: Agent,
         message: str | ConversationMessage,
-        *,
-        on_persist: PersistCallback | None = None,
     ) -> CancelledEvent | ErrorEvent | None:
         """Stream one assistant turn to the terminal; return the cancel or error it ended on, ``None`` when it completed."""
 
         ended: ErrorEvent | None = None
         self._show_spinner(Text())
         try:
-            async with aclosing(agent.achat(message, on_persist=on_persist)) as stream:
+            async with aclosing(agent.achat(message)) as stream:
                 async for event in stream:
                     match event:
                         case ReasoningEvent():

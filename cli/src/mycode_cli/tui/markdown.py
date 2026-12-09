@@ -106,7 +106,7 @@ def _plain_lines(source: str, width: int) -> list[str]:
     return ["".join(segment.text for segment in line) for line in lines]
 
 
-def markdown_height(source: str, width: int) -> int:
+def _markdown_height(source: str, width: int) -> int:
     """Return the number of lines ``MarkdownBlock(source)`` occupies at ``width``."""
 
     return len(_plain_lines(source, width))
@@ -242,10 +242,10 @@ class MarkdownStream:
         height. Complete blocks leave first; only an oversized block is split.
         """
 
-        if not self._pending.strip() or markdown_height(self._pending, width) <= height:
+        if not self._pending.strip() or _markdown_height(self._pending, width) <= height:
             return []
         chunks = self._commit_blocks(width, height)
-        if self._pending.strip() and markdown_height(self._pending, width) > height:
+        if self._pending.strip() and _markdown_height(self._pending, width) > height:
             chunks += self._commit_overflow(width, height)
         return chunks
 
@@ -272,7 +272,7 @@ class MarkdownStream:
                 chunks.append(Chunk(source, self._continues))
             self._continues = False
             start = boundary
-            if markdown_height("\n".join(lines[start:]), width) <= height:
+            if _markdown_height("\n".join(lines[start:]), width) <= height:
                 break
         if start:
             self._pending = "\n".join(lines[start:])
@@ -317,7 +317,9 @@ class MarkdownStream:
         if not keeps:
             return []
         # The tail height shrinks as k grows, so bisect for the first k that fits.
-        first = bisect_left(keeps, True, key=lambda k: markdown_height("\n".join([fence, *lines[k:]]), width) <= height)
+        first = bisect_left(
+            keeps, True, key=lambda k: _markdown_height("\n".join([fence, *lines[k:]]), width) <= height
+        )
         k = keeps[min(first, len(keeps) - 1)]
         source = "\n".join([*lines[:k], closer])
         is_list = any(_is_list_line(line, None) for line in lines[:opener])
@@ -331,7 +333,7 @@ class MarkdownStream:
             for index in range(1, len(lines))
             if lines[index].strip() and owners[index] is None and not _SETEXT_UNDERLINE.fullmatch(lines[index])
         ]
-        first = bisect_left(starts, True, key=lambda s: markdown_height("\n".join(lines[s:]), width) <= height)
+        first = bisect_left(starts, True, key=lambda s: _markdown_height("\n".join(lines[s:]), width) <= height)
         if first < len(starts):
             split = next((s for s in starts[first:] if not lines[s][0].isspace()), starts[first])
             return [self._split_at_line(lines, owners, split)]
@@ -349,7 +351,7 @@ class MarkdownStream:
         line_start = text.rstrip().rfind("\n") + 1
         breaks = [(cut, resume) for cut, resume in _word_breaks(text, line_start) if text[:cut].strip()]
         breaks = [(cut, resume) for cut, resume in breaks if not _BLOCK_START.match(text, resume)]
-        first = bisect_left(breaks, True, key=lambda b: markdown_height(text[b[1] :], width) <= height)
+        first = bisect_left(breaks, True, key=lambda b: _markdown_height(text[b[1] :], width) <= height)
         if first == len(breaks):
             return []
         whole = _plain_lines(text, width)

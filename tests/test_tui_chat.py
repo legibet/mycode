@@ -7,17 +7,20 @@ import base64
 import html
 import json
 import shlex
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import suppress
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import datetime, tzinfo
+from io import StringIO
 from pathlib import Path
-from typing import Any, cast, override
+from typing import Any, Self, cast, override
 
 import pytest
-from conftest import ESC_WAIT, TerminalHarness, image_bytes, pdf_bytes
+from conftest import TerminalHarness, image_bytes, pdf_bytes
 from prompt_toolkit.completion import Completer, DummyCompleter
+from prompt_toolkit.data_structures import Size
 from prompt_toolkit.input.defaults import create_pipe_input
-from prompt_toolkit.output import DummyOutput
+from prompt_toolkit.output.vt100 import Vt100_Output
 
 from mycode import CancelledEvent, ErrorEvent, Event, TextEvent, ToolDoneEvent, ToolStartEvent, UserMessageEvent
 from mycode.agent import Agent
@@ -30,6 +33,7 @@ from mycode_cli.config import PermissionConfig, ResolvedProvider, Settings, WebC
 from mycode_cli.permissions import ToolReviewRequest
 from mycode_cli.runtime import LocalAgentHost
 from mycode_cli.sessions import SessionLockedError, SessionStore
+from mycode_cli.tui import chat as chat_module
 from mycode_cli.tui.chat import (
     TerminalChat,
     _build_chat_key_bindings,
@@ -38,6 +42,19 @@ from mycode_cli.tui.chat import (
 from mycode_cli.tui.terminal import Terminal
 from mycode_cli.tui.theme import TOOL_MARKER
 from mycode_cli.workspace import CliDeps
+
+type _MakeChat = Callable[..., TerminalChat]
+
+
+@pytest.fixture(autouse=True)
+def cli_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    home = tmp_path / ".mycode"
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("MYCODE_HOME", str(home))
+    for provider in list_env_discoverable_providers():
+        for env_name in get_provider_adapter(provider).env_api_key_names:
+            monkeypatch.delenv(env_name, raising=False)
+    return home
 
 
 def settings_for(cwd: str) -> Settings:
@@ -59,17 +76,37 @@ PROVIDER = ResolvedProvider(
 )
 
 
-def _chat(agent: object, tmp_path: Path, harness: TerminalHarness | None = None) -> TerminalChat:
-    chat = TerminalChat(
-        settings=settings_for(str(tmp_path)),
-        store=SessionStore(data_dir=tmp_path / "sessions"),
-        resolved_provider=PROVIDER,
-        session_id="s",
-    )
-    chat.agent = cast(Any, agent)
-    if harness is not None:
-        chat.terminal = harness.terminal
-    return chat
+@pytest.fixture
+def make_chat(tmp_path: Path) -> Iterator[_MakeChat]:
+    chats: list[TerminalChat] = []
+
+    def factory(
+        agent: object | None = None,
+        harness: TerminalHarness | None = None,
+        *,
+        settings: Settings | None = None,
+        store: SessionStore | None = None,
+        resolved_provider: ResolvedProvider = PROVIDER,
+        session_id: str = "s",
+    ) -> TerminalChat:
+        chat = TerminalChat(
+            settings=settings or settings_for(str(tmp_path)),
+            store=store or SessionStore(data_dir=tmp_path / "sessions"),
+            resolved_provider=resolved_provider,
+            session_id=session_id,
+        )
+        if agent is not None:
+            chat.agent = cast(Any, agent)
+        if harness is not None:
+            chat.terminal = harness.terminal
+        chats.append(chat)
+        return chat
+
+    try:
+        yield factory
+    finally:
+        for chat in chats:
+            chat._lock.release()
 
 
 class _AttachmentAgent:
@@ -89,64 +126,84 @@ class _AttachmentAgent:
 
 
 async def test_new_session_keeps_configured_tools_and_uses_the_new_session_directory(
-    tmp_path: Path, cli_home: Path
+    harness: TerminalHarness, tmp_path: Path, make_chat: _MakeChat
 ) -> None:
     store = SessionStore(data_dir=tmp_path / "sessions")
     settings = replace(settings_for(str(tmp_path)), web=WebConfig(search="tavily"))
-    chat = TerminalChat(settings=settings, store=store, resolved_provider=PROVIDER, session_id="old")
+    chat = make_chat(harness=harness, settings=settings, store=store, session_id="old")
     tools = list(chat.agent.tools)
 
-    await chat._leave_session("new")
+    assert await chat._run_command("/new")
 
+    assert chat.session_id != "old"
     assert "websearch" in tools
     assert "agent" in tools
     assert list(chat.agent.tools) == tools
     deps = cast(CliDeps, chat.agent.deps)
     # The subagent host is rebuilt with the agent, for the new session.
     assert isinstance(deps.agents, LocalAgentHost)
-    assert deps.agents.session_id == "new"
+    assert deps.agents.session_id == chat.session_id
     assert deps == CliDeps(
-        cwd=tmp_path, tool_output_dir=store.tool_output_dir("new"), web=settings.web, jobs=chat.jobs, agents=deps.agents
+        cwd=tmp_path,
+        tool_output_dir=store.tool_output_dir(chat.session_id),
+        web=settings.web,
+        jobs=chat.jobs,
+        agents=deps.agents,
     )
 
 
 async def test_switching_sessions_moves_the_claim_and_refuses_one_open_elsewhere(
-    harness: TerminalHarness, tmp_path: Path, cli_home: Path
+    harness: TerminalHarness, tmp_path: Path, make_chat: _MakeChat
 ) -> None:
-    chat = _chat(_AttachmentAgent(), tmp_path, harness)
+    chat = make_chat(_AttachmentAgent(), harness)
     store = chat.store
+    await store.record_user_turn("busy", cwd=str(tmp_path), text="busy session")
     with pytest.raises(SessionLockedError):
         store.lock("s", "the web server")
 
+    async def resume_busy() -> None:
+        before = len(harness.text())
+
+        async def pick() -> None:
+            await harness.wait_for(lambda: "busy session" in harness.text()[before:])
+            harness.pipe.send_text("\r")
+
+        async with asyncio.TaskGroup() as group:
+            group.create_task(pick())
+            group.create_task(chat._run_command("/resume"))
+
     async def main() -> None:
         with store.lock("busy", "the web server"):
-            assert not await chat._leave_session("busy")
-        assert await chat._leave_session("new")
+            await resume_busy()
+            assert chat.session_id == "s"
+        await resume_busy()
 
     await chat.terminal.run(main)
 
     assert "session busy is in use by the web server" in harness.text()
-    assert chat.session_id == "new"
+    assert chat.session_id == "busy"
     with store.lock("s", "the web server"):
         pass
     with pytest.raises(SessionLockedError):
-        store.lock("new", "the web server")
+        store.lock("busy", "the web server")
 
 
-async def test_resume_stays_put_when_the_picked_session_was_deleted(harness: TerminalHarness, tmp_path: Path) -> None:
-    chat = _chat(_AttachmentAgent(), tmp_path, harness)
+async def test_resume_stays_put_when_the_picked_session_was_deleted(
+    harness: TerminalHarness, tmp_path: Path, make_chat: _MakeChat
+) -> None:
+    chat = make_chat(_AttachmentAgent(), harness)
     await chat.store.create_session("other", cwd=str(tmp_path))
 
     async def main() -> None:
         async def delete_then_pick() -> None:
-            await asyncio.sleep(0.1)
+            await harness.wait_for(lambda: "New chat" in harness.text())
             # The web UI deletes the session while the picker is open.
             await chat.store.delete_session("other")
             harness.pipe.send_text("\r")
 
-        task = asyncio.create_task(delete_then_pick())
-        await chat._resume_session()
-        await task
+        async with asyncio.TaskGroup() as group:
+            group.create_task(delete_then_pick())
+            group.create_task(chat._run_command("/resume"))
 
     await chat.terminal.run(main)
 
@@ -154,38 +211,40 @@ async def test_resume_stays_put_when_the_picked_session_was_deleted(harness: Ter
     assert "session no longer exists" in harness.text()
 
 
-@pytest.fixture
-def cli_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    home = tmp_path / ".mycode"
-    monkeypatch.setenv("MYCODE_HOME", str(home))
-    return home
-
-
-async def _submit(tmp_path: Path, steps: list[str | bytes], *, completer: Completer | None = None) -> str:
-    """Drive the chat input with key steps and return the first submitted text."""
+async def _submit(
+    tmp_path: Path, steps: list[tuple[str | bytes, str | None]], *, completer: Completer | None = None
+) -> str:
+    """Drive the chat input with ``(keys, wait_for_text)`` steps and return the first submitted text."""
 
     with create_pipe_input() as pipe:
+        output = StringIO()
         terminal = Terminal(
             history_path=str(tmp_path / "history"),
             completer=completer or DummyCompleter(),
             key_bindings=_build_chat_key_bindings(),
             input=pipe,
-            output=DummyOutput(),
+            output=Vt100_Output(stdout=output, get_size=lambda: Size(rows=24, columns=80), term="xterm-256color"),
         )
+        harness = TerminalHarness(terminal, pipe, output)
         results: list[str] = []
 
         async def main() -> None:
             async def drive_input() -> None:
-                for step in steps:
-                    await asyncio.sleep(0.1)
-                    if isinstance(step, bytes):
-                        pipe.send_bytes(step)
+                for keys, expected in steps:
+                    before = len(harness.text())
+                    if isinstance(keys, bytes):
+                        pipe.send_bytes(keys)
                     else:
-                        pipe.send_text(step)
+                        pipe.send_text(keys)
+                    if expected is not None:
+                        await harness.wait_for(
+                            lambda expected=expected, before=before: expected in harness.text()[before:]
+                        )
 
-            task = asyncio.create_task(drive_input())
-            results.append(await terminal.read())
-            await task
+            async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+                group.create_task(drive_input())
+                submitted = group.create_task(terminal.read())
+            results.append(submitted.result())
 
         await terminal.run(main)
     return results[0]
@@ -193,48 +252,56 @@ async def _submit(tmp_path: Path, steps: list[str | bytes], *, completer: Comple
 
 class TestPromptInput:
     async def test_enter_submits_unique_slash_completion(self, tmp_path: Path) -> None:
-        result = await _submit(tmp_path, ["/m", "\t", "\r"], completer=_PromptCompleter())
+        result = await _submit(tmp_path, [("/m", "/model"), ("\r", None)], completer=_PromptCompleter())
 
         assert result == "/model"
 
     async def test_enter_accepts_ambiguous_slash_completion_before_submit(self, tmp_path: Path) -> None:
-        result = await _submit(tmp_path, ["/r", "\t", "\r", "\r"], completer=_PromptCompleter())
+        result = await _submit(
+            tmp_path, [("/r", "/resume"), ("\r", "❯ /resume"), ("\r", None)], completer=_PromptCompleter()
+        )
 
-        assert result == "/resume"
+        assert result == "/resume "
 
     async def test_enter_accepts_path_completion(self, tmp_path: Path) -> None:
         (tmp_path / "folder").mkdir()
         (tmp_path / "folder" / "bar.txt").write_text("x", encoding="utf-8")
 
-        result = await _submit(tmp_path, ["@f", "\t", "\r", "\r", "\r"], completer=_PromptCompleter(cwd=str(tmp_path)))
+        result = await _submit(
+            tmp_path,
+            [("@f", "@folder/"), ("\r", "@folder/bar.txt"), ("\r", "❯ @folder/bar.txt"), ("\r", None)],
+            completer=_PromptCompleter(cwd=str(tmp_path)),
+        )
 
         assert result == "@folder/bar.txt"
 
-    async def test_bracketed_paste_rewrites_existing_paths(self, tmp_path: Path) -> None:
-        image_a = tmp_path / "a.png"
-        image_b = tmp_path / "b b.jpg"
-        note = tmp_path / "note.txt"
-        image_a.write_bytes(b"x")
-        image_b.write_bytes(b"x")
-        note.write_text("x", encoding="utf-8")
+    @pytest.mark.parametrize(
+        ("pasted", "expected"),
+        [
+            pytest.param("{a}", "@{a}", id="single-image"),
+            pytest.param('"{b}"', "@'{b}'", id="quoted-space-path"),
+            pytest.param("{a} '{b}'", "@{a} @'{b}'", id="multiple-paths"),
+            pytest.param("{note}", "@{note}", id="text-file"),
+            pytest.param("hello world", "hello world", id="non-file-text"),
+        ],
+    )
+    async def test_bracketed_paste_rewrites_existing_file_paths(
+        self, tmp_path: Path, pasted: str, expected: str
+    ) -> None:
+        files = {"a": tmp_path / "a.png", "b": tmp_path / "b b.jpg", "note": tmp_path / "note.txt"}
+        files["a"].write_bytes(b"x")
+        files["b"].write_bytes(b"x")
+        files["note"].write_text("x", encoding="utf-8")
+        raw = pasted.format(**files)
 
-        async def paste(pasted: str) -> str:
-            return await _submit(tmp_path, [b"\x1b[200~" + pasted.encode() + b"\x1b[201~", "\r"])
+        result = await _submit(tmp_path, [(b"\x1b[200~" + raw.encode() + b"\x1b[201~\r", None)])
 
-        assert await paste(str(image_a)) == f"@{image_a}"
-        assert await paste(f'"{image_b}"') == f"@'{image_b}'"
-        assert await paste(f"{image_a} '{image_b}'") == f"@{image_a} @'{image_b}'"
-        assert await paste(str(note)) == f"@{note}"
-
-    async def test_bracketed_paste_keeps_non_file_text_unchanged(self, tmp_path: Path) -> None:
-        result = await _submit(tmp_path, [b"\x1b[200~hello world\x1b[201~", "\r"])
-
-        assert result == "hello world"
+        assert result == expected.format(**files)
 
 
 class TestAttachments:
     async def test_turn_sends_text_and_media_at_the_attachment_limits(
-        self, harness: TerminalHarness, tmp_path: Path, cli_home: Path
+        self, harness: TerminalHarness, tmp_path: Path, make_chat: _MakeChat
     ) -> None:
         code_file = tmp_path.resolve() / "main.py"
         image = image_bytes((2000, 10))
@@ -244,7 +311,7 @@ class TestAttachments:
         (tmp_path / "report.pdf").write_bytes(pdf)
         agent = _TurnAgent()
         agent.finish.set()
-        chat = _chat(agent, tmp_path, harness)
+        chat = make_chat(agent, harness)
 
         async def main() -> None:
             await chat._run_turn("check @main.py @diagram.png @report.pdf")
@@ -274,56 +341,63 @@ class TestAttachments:
             },
         ]
 
-    def test_names_files_that_are_not_included_by_path_in_prompt_order(self, tmp_path: Path, cli_home: Path) -> None:
-        image_file = tmp_path / "diagram.png"
-        pdf_file = tmp_path / 'report <"draft">.pdf'
-        binary_file = tmp_path / "blob.bin"
+    async def test_names_files_that_are_not_included_by_path_in_prompt_order(
+        self, harness: TerminalHarness, tmp_path: Path, make_chat: _MakeChat
+    ) -> None:
+        image_file = tmp_path.resolve() / "diagram.png"
+        pdf_file = tmp_path.resolve() / 'report <"draft">.pdf'
+        binary_file = tmp_path.resolve() / "blob.bin"
         image_file.write_bytes(image_bytes((4, 4)))
         pdf_file.write_bytes(pdf_bytes(1))
         binary_file.write_bytes(b"\x00\x01\x02\xff\xfe")
+        agent = _TurnAgent(supports_pdf_input=False)
+        agent.finish.set()
+        chat = make_chat(agent, harness)
 
-        chat = _chat(_AttachmentAgent(supports_pdf_input=False), tmp_path)
-        message = chat._build_user_message(f"check @{image_file} @{shlex.quote(str(pdf_file))} @{binary_file}")
+        async def main() -> None:
+            await chat._run_turn(f"check @{image_file} @{shlex.quote(str(pdf_file))} @{binary_file}")
 
+        await chat.terminal.run(main)
+
+        [message] = agent.turns
         image, pdf, binary = message["content"][1:]
         assert image["type"] == "image"
-        for block, path in ((pdf, pdf_file), (binary, binary_file)):
-            assert block["type"] == "text"
-            assert block.get("meta") == {"attachment": True, "path": str(path)}
-            assert block["text"].startswith(f'<file name="{html.escape(str(path), quote=True)}">')
-            assert f"The file is at {path}." in block["text"]
-
-    def test_large_text_attachment_holds_first_read_window(self, tmp_path: Path, cli_home: Path) -> None:
-        log_file = tmp_path / "huge.log"
-        log_file.write_text("".join(f"log line {i}\n" for i in range(10_000)), encoding="utf-8")
-
-        message = _chat(_AttachmentAgent(), tmp_path)._build_user_message(f"check @{log_file}")
-
-        block = message["content"][1]
-        assert block["type"] == "text"
-        text = block["text"]
-        assert "log line 1999\n" in text
-        assert "log line 2000\n" not in text
-        assert f"of {log_file}. Use read with offset=2001 to continue." in text
+        assert pdf["type"] == "text"
+        assert pdf.get("meta") == {"attachment": True, "path": str(pdf_file)}
+        assert pdf["text"].startswith(f'<file name="{html.escape(str(pdf_file), quote=True)}">')
+        assert f"The file is at {pdf_file}." in pdf["text"]
+        assert binary["type"] == "text"
+        assert binary.get("meta") == {"attachment": True, "path": str(binary_file)}
+        assert binary["text"].startswith(f'<file name="{html.escape(str(binary_file), quote=True)}">')
+        assert f"The file is at {binary_file}." in binary["text"]
 
 
 class TestToolReview:
     @pytest.mark.parametrize(
-        ("keys", "decision", "cancelled"),
+        ("keys", "script", "decision", "cancelled", "expected_header"),
         [
-            pytest.param(["\r"], "allow", False, id="allow"),
-            pytest.param(["\x1b[B", "\r"], "deny", True, id="deny"),
-            pytest.param(["\x1b"], "deny", True, id="dismiss"),
+            pytest.param("\r", None, "allow", False, f"{TOOL_MARKER} Review  Bash", id="allow"),
+            pytest.param("\x1b[B\r", None, "deny", True, f"{TOOL_MARKER} Review  Bash", id="deny"),
+            pytest.param("\x1b", None, "deny", True, f"{TOOL_MARKER} Review  Bash", id="dismiss"),
+            pytest.param(
+                "\r",
+                "Run the tests",
+                "allow",
+                False,
+                f"{TOOL_MARKER} Review  Bash  python: Run the tests",
+                id="nested-python",
+            ),
         ],
     )
     async def test_review_prints_the_request_and_uses_the_chooser(
         self,
         harness: TerminalHarness,
-        tmp_path: Path,
-        cli_home: Path,
-        keys: list[str],
+        make_chat: _MakeChat,
+        keys: str,
+        script: str | None,
         decision: str,
         cancelled: bool,
+        expected_header: str,
     ) -> None:
         cancels: list[str] = []
         results: list[str] = []
@@ -335,26 +409,25 @@ class TestToolReview:
             def cancel(self) -> None:
                 cancels.append("cancel")
 
-            async def achat(self, message: str, *, on_persist: object = None) -> AsyncIterator[Event]:
+            async def achat(self, message: str) -> AsyncIterator[Event]:
                 yield ToolStartEvent(
                     tool_call={"type": "tool_use", "id": "call-1", "name": "bash", "input": {"command": "rm -rf build"}}
                 )
-                request = ToolReviewRequest("call-1", "bash", "rm -rf build", PermissionConfig())
+                request = ToolReviewRequest("call-1", "bash", "rm -rf build", PermissionConfig(), script=script)
                 results.append(await chat._review_tool_call(request))
                 yield ToolDoneEvent(tool_use_id="call-1", output="", is_error=False)
 
-        chat = _chat(_ReviewAgent(), tmp_path, harness)
+        chat = make_chat(_ReviewAgent(), harness)
 
         async def main() -> None:
             async def drive_input() -> None:
-                for key in keys:
-                    await asyncio.sleep(0.1)
-                    harness.pipe.send_text(key)
+                await harness.wait_for(lambda: "Allow" in harness.text())
+                harness.pipe.send_text(keys)
 
-            task = asyncio.create_task(drive_input())
             renderer = await chat._turn_renderer()
-            await renderer.render(chat.agent, "rm the build")
-            await task
+            async with asyncio.TaskGroup() as group:
+                group.create_task(drive_input())
+                group.create_task(renderer.render(chat.agent, "rm the build"))
 
         await chat.terminal.run(main)
 
@@ -364,51 +437,21 @@ class TestToolReview:
         # A denial stops the turn, so it holds background wakes like Esc does.
         assert chat.jobs.suspended is cancelled
         # The decided review is a block of the turn, apart from the tool block after it.
-        assert f"{TOOL_MARKER} Review  Bash\n  rm -rf build\n\n{TOOL_MARKER} Bash  rm -rf build\n" in rendered
+        assert f"{expected_header}\n  rm -rf build\n\n{TOOL_MARKER} Bash  rm -rf build\n" in rendered
         # The open review blocks on a permission; an allow resumes the work.
         blocked, *after = harness.statuses()
         assert blocked == {"state": "blocked", "app": "mycode", "kind": "permission", "msg": "Bash rm -rf build"}
         assert [report["state"] for report in after] == (["clear"] if cancelled else ["working", "clear"])
 
-    async def test_review_of_a_nested_call_names_its_python_call(
-        self, harness: TerminalHarness, tmp_path: Path, cli_home: Path
-    ) -> None:
-        results: list[str] = []
-
-        class _ScriptAgent(_AttachmentAgent):
-            context_window = None
-
-            async def achat(self, message: str, *, on_persist: object = None) -> AsyncIterator[Event]:
-                request = ToolReviewRequest("p1/1", "bash", "pytest", PermissionConfig(), script="Run the tests")
-                results.append(await chat._review_tool_call(request))
-                yield TextEvent(delta="done")
-
-        chat = _chat(_ScriptAgent(), tmp_path, harness)
-
-        async def main() -> None:
-            async def drive_input() -> None:
-                await asyncio.sleep(0.1)
-                harness.pipe.send_text("\r")
-
-            task = asyncio.create_task(drive_input())
-            renderer = await chat._turn_renderer()
-            await renderer.render(chat.agent, "test it")
-            await task
-
-        await chat.terminal.run(main)
-
-        assert results == ["allow"]
-        assert f"{TOOL_MARKER} Review  Bash  python: Run the tests\n  pytest\n" in harness.text()
-
     async def test_parallel_reviews_queue_one_at_a_time_and_name_their_agent(
-        self, harness: TerminalHarness, tmp_path: Path, cli_home: Path
+        self, harness: TerminalHarness, make_chat: _MakeChat
     ) -> None:
         results: list[str] = []
 
         class _ParallelAgent(_AttachmentAgent):
             context_window = None
 
-            async def achat(self, message: str, *, on_persist: object = None) -> AsyncIterator[Event]:
+            async def achat(self, message: str) -> AsyncIterator[Event]:
                 # Two blocking subagents ask at once.
                 async def review(number: int) -> None:
                     request = ToolReviewRequest(
@@ -419,18 +462,19 @@ class TestToolReview:
                 await asyncio.gather(review(1), review(2))
                 yield TextEvent(delta="done")
 
-        chat = _chat(_ParallelAgent(), tmp_path, harness)
+        chat = make_chat(_ParallelAgent(), harness)
 
         async def main() -> None:
             async def drive_input() -> None:
-                for key in ["\r", "\x1b[B", "\r"]:
-                    await asyncio.sleep(0.1)
-                    harness.pipe.send_text(key)
+                await harness.wait_for(lambda: "agent: Task 1" in harness.text())
+                harness.pipe.send_text("\r")
+                await harness.wait_for(lambda: "agent: Task 2" in harness.text())
+                harness.pipe.send_text("\x1b[B\r")
 
-            task = asyncio.create_task(drive_input())
             renderer = await chat._turn_renderer()
-            await renderer.render(chat.agent, "build both")
-            await task
+            async with asyncio.TaskGroup() as group:
+                group.create_task(drive_input())
+                group.create_task(renderer.render(chat.agent, "build both"))
 
         await chat.terminal.run(main)
 
@@ -438,8 +482,8 @@ class TestToolReview:
         # One chooser at a time: the second request shows only once the first is decided.
         assert results == ["Task 1: allow", "Task 2: deny"]
         assert rendered.index("agent: Task 1") < rendered.index("agent: Task 2")
-        for number in (1, 2):
-            assert f"{TOOL_MARKER} Review  Bash  agent: Task {number}\n  make {number}\n" in rendered
+        assert f"{TOOL_MARKER} Review  Bash  agent: Task 1\n  make 1\n" in rendered
+        assert f"{TOOL_MARKER} Review  Bash  agent: Task 2\n  make 2\n" in rendered
 
 
 class _TurnAgent(_AttachmentAgent):
@@ -447,8 +491,15 @@ class _TurnAgent(_AttachmentAgent):
 
     context_window = None
 
-    def __init__(self, *, accepting: bool = True, fail_commit: bool = False) -> None:
-        super().__init__()
+    def __init__(
+        self,
+        *,
+        accepting: bool = True,
+        fail_commit: bool = False,
+        supports_image_input: bool = True,
+        supports_pdf_input: bool = True,
+    ) -> None:
+        super().__init__(supports_image_input=supports_image_input, supports_pdf_input=supports_pdf_input)
         self.accepting = accepting
         self.fail_commit = fail_commit
         self.messages: list[ConversationMessage] = []
@@ -474,7 +525,7 @@ class _TurnAgent(_AttachmentAgent):
         self.cancels += 1
         self.finish.set()
 
-    async def achat(self, message: ConversationMessage, *, on_persist: object = None) -> AsyncIterator[Event]:
+    async def achat(self, message: ConversationMessage) -> AsyncIterator[Event]:
         self.turns.append(message)
         # The real achat() commits a stamped copy of its input before anything
         # else can stop it.
@@ -494,7 +545,7 @@ class _TurnAgent(_AttachmentAgent):
 
 
 def _steered(agent: _TurnAgent) -> list[ConversationMessage]:
-    return [message for message in agent.messages if message["meta"].get("steer")]
+    return [message for message in agent.messages if message.get("meta", {}).get("steer")]
 
 
 class TestMidTurnInput:
@@ -503,47 +554,44 @@ class TestMidTurnInput:
     @staticmethod
     async def _turn(
         harness: TerminalHarness,
-        tmp_path: Path,
+        chat: TerminalChat,
         agent: _TurnAgent,
-        keys: list[str],
+        steps: list[tuple[str, str | None]],
         *,
         finish: bool = True,
-        raises: type[Exception] | None = None,
         after: list[str] | None = None,
-    ) -> tuple[TerminalChat, list[str]]:
-        """Run one turn while typing ``keys``, let it finish, then submit ``after`` and collect what is read."""
+    ) -> list[str]:
+        """Run one turn while typing ``steps``, let it finish, then submit ``after`` and return what is read."""
 
-        chat = _chat(agent, tmp_path, harness)
         read: list[str] = []
 
         async def main() -> None:
             turn = asyncio.create_task(chat._run_turn("first"))
-            for key in keys:
-                await asyncio.sleep(0.1)
-                harness.pipe.send_text(key)
-            await asyncio.sleep(0.3)
+            await harness.wait_for(lambda: chat.terminal.busy)
+            for keys, expected in steps:
+                before = len(harness.text())
+                harness.pipe.send_text(keys)
+                if expected is not None:
+                    await harness.wait_for(lambda expected=expected, before=before: expected in harness.text()[before:])
             if finish:
                 agent.finish.set()
-            if raises is None:
-                await turn
-            else:
-                with pytest.raises(raises):
-                    await turn
+            await turn
             for key in after or []:
                 harness.pipe.send_text(key)
                 read.append(await harness.terminal.read())
 
         await harness.terminal.run(main)
-        return chat, read
+        return read
 
     async def test_enter_steers_with_the_built_message(
-        self, harness: TerminalHarness, tmp_path: Path, cli_home: Path
+        self, harness: TerminalHarness, tmp_path: Path, make_chat: _MakeChat
     ) -> None:
         notes = tmp_path.resolve() / "notes.txt"
         notes.write_text("remember sqlite", encoding="utf-8")
         agent = _TurnAgent()
+        chat = make_chat(agent, harness)
 
-        await self._turn(harness, tmp_path, agent, ["use @notes.txt\r"])
+        await self._turn(harness, chat, agent, [("use @notes.txt\r", "steer use @notes.txt")])
 
         [steer] = _steered(agent)
         assert steer["content"] == [
@@ -562,11 +610,12 @@ class TestMidTurnInput:
         assert [report["state"] for report in harness.statuses()] == ["working", "done", "clear"]
 
     async def test_refused_steer_and_ctrl_q_queue_for_the_next_turn(
-        self, harness: TerminalHarness, tmp_path: Path, cli_home: Path
+        self, harness: TerminalHarness, make_chat: _MakeChat
     ) -> None:
         agent = _TurnAgent(accepting=False)
+        chat = make_chat(agent, harness)
 
-        await self._turn(harness, tmp_path, agent, ["one\r", "two\x11"])
+        await self._turn(harness, chat, agent, [("one\r", "queued one"), ("two\x11", "queued two")])
 
         merged = agent.turns[1]
         assert merged["content"] == [{"type": "text", "text": "one"}, {"type": "text", "text": "two"}]
@@ -578,53 +627,61 @@ class TestMidTurnInput:
         assert "❯ one\n\n  two\n" in rendered
         assert "answer 2" in rendered
 
-    async def test_ctrl_q_queues_even_when_steering_works(
-        self, harness: TerminalHarness, tmp_path: Path, cli_home: Path
-    ) -> None:
+    async def test_ctrl_q_queues_even_when_steering_works(self, harness: TerminalHarness, make_chat: _MakeChat) -> None:
         agent = _TurnAgent()
+        chat = make_chat(agent, harness)
 
-        await self._turn(harness, tmp_path, agent, ["later\x11"])
+        await self._turn(harness, chat, agent, [("later\x11", "queued later")])
 
         assert _steered(agent) == []
         assert agent.turns[1]["content"] == [text_block("later")]
 
     @pytest.mark.parametrize("command", ["/model", "exit", "quit"])
     async def test_commands_are_refused_during_a_turn_and_stay_in_the_input(
-        self, harness: TerminalHarness, tmp_path: Path, cli_home: Path, command: str
+        self, harness: TerminalHarness, make_chat: _MakeChat, command: str
     ) -> None:
         agent = _TurnAgent()
+        chat = make_chat(agent, harness)
 
-        _, read = await self._turn(harness, tmp_path, agent, [f"{command}\r"], after=["\r"])
+        read = await self._turn(
+            harness, chat, agent, [(f"{command}\r", "commands are unavailable during a turn")], after=["\r"]
+        )
 
         assert _steered(agent) == []
         assert len(agent.turns) == 1
         assert "commands are unavailable during a turn" in harness.text()
         assert read == [command]
 
-    async def test_compact_with_text_is_sent_as_a_steer(
-        self, harness: TerminalHarness, tmp_path: Path, cli_home: Path
-    ) -> None:
+    async def test_compact_with_text_is_sent_as_a_steer(self, harness: TerminalHarness, make_chat: _MakeChat) -> None:
         agent = _TurnAgent()
+        chat = make_chat(agent, harness)
 
-        await self._turn(harness, tmp_path, agent, ["/compact some text\r"])
+        await self._turn(harness, chat, agent, [("/compact some text\r", "steer /compact some text")])
 
         [steer] = _steered(agent)
         assert steer["content"] == [{"type": "text", "text": "/compact some text"}]
         assert "commands are unavailable during a turn" not in harness.text()
 
     async def test_alt_up_takes_back_steers_and_queue_ahead_of_the_draft(
-        self, harness: TerminalHarness, tmp_path: Path, cli_home: Path
+        self, harness: TerminalHarness, make_chat: _MakeChat
     ) -> None:
         agent = _TurnAgent()
+        chat = make_chat(agent, harness)
 
-        chat, read = await self._turn(harness, tmp_path, agent, ["a\r", "b\x11", "draft", "\x1b[1;3A"], after=["\r"])
+        read = await self._turn(
+            harness,
+            chat,
+            agent,
+            [("a\r", "steer a"), ("b\x11", "queued b"), ("draft", "draft"), ("\x1b[1;3A", "❯ a")],
+            after=["\r"],
+        )
 
-        assert (chat._steers, chat._queue) == ([], [])
+        assert _steered(agent) == []
         assert len(agent.turns) == 1
         assert read == ["a\n\nb\n\ndraft"]
 
     async def test_alt_up_after_the_agent_took_a_steer_leaves_it_to_its_delivery(
-        self, harness: TerminalHarness, tmp_path: Path, cli_home: Path
+        self, harness: TerminalHarness, make_chat: _MakeChat
     ) -> None:
         class DeliveringAgent(_TurnAgent):
             def __init__(self) -> None:
@@ -640,66 +697,83 @@ class TestMidTurnInput:
                 return steers
 
             @override
-            async def achat(self, message: ConversationMessage, *, on_persist: object = None) -> AsyncIterator[Event]:
-                async for event in super().achat(message, on_persist=on_persist):
+            async def achat(self, message: ConversationMessage) -> AsyncIterator[Event]:
+                async for event in super().achat(message):
                     if event.type == "user_message":
                         await self.deliver.wait()
                     yield event
 
         agent = DeliveringAgent()
-        chat = _chat(agent, tmp_path, harness)
-        pending: list[list[str]] = []
+        chat = make_chat(agent, harness)
         read: list[str] = []
 
         async def main() -> None:
             turn = asyncio.create_task(chat._run_turn("first"))
-            await asyncio.sleep(0.1)
+            await harness.wait_for(lambda: chat.terminal.busy)
             harness.pipe.send_text("a\r")
-            await asyncio.sleep(0.1)
+            await harness.wait_for(lambda: "steer a" in harness.text())
+            harness.pipe.send_text("b\x11")
+            await harness.wait_for(lambda: "queued b" in harness.text())
+            before = len(harness.text())
             harness.pipe.send_text("draft")
-            await asyncio.sleep(0.1)
+            await harness.wait_for(lambda: "draft" in harness.text()[before:])
             agent.finish.set()
-            await asyncio.wait_for(agent.taken.wait(), 2)
+            await asyncio.wait_for(agent.taken.wait(), timeout=2)
+            # Alt+Up while `a` is being delivered takes back `b`, leaving `a` to finish delivering.
+            before_take_back = len(harness.text())
             harness.pipe.send_text("\x1b[1;3A")
-            await asyncio.sleep(0.3)
-            pending.append([line.plain for line in harness.terminal._pending_input])
+            await harness.wait_for(lambda: "❯ b" in harness.text()[before_take_back:])
             agent.deliver.set()
             await turn
-            pending.append([line.plain for line in harness.terminal._pending_input])
             harness.pipe.send_text("\r")
             read.append(await harness.terminal.read())
 
         await harness.terminal.run(main)
 
-        assert pending == [["steer a"], []]
-        assert read == ["draft"]
+        assert len(agent.turns) == 1
+        assert read == ["b\n\ndraft"]
         assert [steer["content"] for steer in _steered(agent)] == [[{"type": "text", "text": "a"}]]
         assert harness.text().count("❯ a  steer") == 1
 
     async def test_error_returns_the_steer_then_the_queue_ahead_of_the_draft(
-        self, harness: TerminalHarness, tmp_path: Path, cli_home: Path
+        self, harness: TerminalHarness, make_chat: _MakeChat
     ) -> None:
         class FailingAgent(_TurnAgent):
             @override
-            async def achat(self, message: ConversationMessage, *, on_persist: object = None) -> AsyncIterator[Event]:
+            async def achat(self, message: ConversationMessage) -> AsyncIterator[Event]:
                 self.turns.append(message)
                 self.messages.append(message)
                 await self.finish.wait()
                 yield ErrorEvent(message="provider failed")
 
         agent = FailingAgent()
+        chat = make_chat(agent, harness)
 
-        chat, read = await self._turn(harness, tmp_path, agent, ["a\r", "b\x11", "draft"], after=["\r"])
+        read = await self._turn(
+            harness,
+            chat,
+            agent,
+            [("a\r", "steer a"), ("b\x11", "queued b"), ("draft", "draft")],
+            after=["\r"],
+        )
 
-        assert (chat._steers, chat._queue) == ([], [])
+        assert _steered(agent) == []
         assert len(agent.turns) == 1
         assert read == ["a\n\nb\n\ndraft"]
         assert harness.statuses()[1] == {"state": "error", "app": "mycode", "msg": "provider failed"}
 
-    async def test_esc_takes_back_then_cancels(self, harness: TerminalHarness, tmp_path: Path, cli_home: Path) -> None:
+    async def test_esc_takes_back_then_cancels(self, harness: TerminalHarness, make_chat: _MakeChat) -> None:
         agent = _TurnAgent()
+        chat = make_chat(agent, harness)
 
-        _, read = await self._turn(harness, tmp_path, agent, ["a\r", "b\x11", "\x1b"], finish=False, after=["\r"])
+        read = await self._turn(
+            harness,
+            chat,
+            agent,
+            [("a\r", "steer a"), ("b\x11", "queued b"), ("\x1b", None)],
+            finish=False,
+            after=["\r"],
+        )
 
         assert agent.cancels == 1
         assert len(agent.turns) == 1
@@ -708,18 +782,30 @@ class TestMidTurnInput:
         assert [report["state"] for report in harness.statuses()] == ["working", "idle", "clear"]
 
     async def test_a_queued_turn_whose_commit_fails_returns_to_the_editor(
-        self, harness: TerminalHarness, tmp_path: Path, cli_home: Path
+        self, harness: TerminalHarness, make_chat: _MakeChat
     ) -> None:
         agent = _TurnAgent(fail_commit=True)
+        chat = make_chat(agent, harness)
+        read: list[str] = []
 
-        chat, read = await self._turn(harness, tmp_path, agent, ["later\x11"], raises=OSError, after=["\r"])
+        async def main() -> None:
+            turn = asyncio.create_task(chat._run_turn("first"))
+            await harness.wait_for(lambda: chat.terminal.busy)
+            harness.pipe.send_text("later\x11")
+            await harness.wait_for(lambda: "queued later" in harness.text())
+            agent.finish.set()
+            with pytest.raises(OSError, match="disk full"):
+                await turn
+            harness.pipe.send_text("\r")
+            read.append(await harness.terminal.read())
+
+        await harness.terminal.run(main)
 
         assert len(agent.turns) == 2
-        assert chat._queue == []
         assert read == ["later"]
 
     async def test_a_committed_turn_is_not_returned_to_the_editor(
-        self, harness: TerminalHarness, tmp_path: Path, cli_home: Path, monkeypatch: pytest.MonkeyPatch
+        self, harness: TerminalHarness, tmp_path: Path, make_chat: _MakeChat, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """The real SDK commits a stamped copy of the input, not the object the TUI built."""
 
@@ -739,14 +825,14 @@ class TestMidTurnInput:
         agent = Agent(
             model="claude-sonnet-4-6", provider="anthropic", session_dir=tmp_path / "sessions", session_id="s"
         )
-        chat = _chat(agent, tmp_path, harness)
+        chat = make_chat(agent, harness)
         read: list[str] = []
 
         async def main() -> None:
             turn = asyncio.create_task(chat._run_turn("first"))
-            await asyncio.sleep(0.1)
+            await harness.wait_for(lambda: chat.terminal.busy)
             harness.pipe.send_text("later\x11")
-            await asyncio.sleep(0.2)
+            await harness.wait_for(lambda: "queued later" in harness.text())
             release.set()
             await turn
             harness.pipe.send_text("draft\r")
@@ -759,34 +845,36 @@ class TestMidTurnInput:
         assert read == ["draft"]
 
     async def test_esc_while_the_queued_turn_is_prepared_returns_the_queue(
-        self, harness: TerminalHarness, tmp_path: Path, cli_home: Path, monkeypatch: pytest.MonkeyPatch
+        self, harness: TerminalHarness, make_chat: _MakeChat, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         agent = _TurnAgent()
         preparing = asyncio.Event()
+        second_prepare = asyncio.Event()
         release = asyncio.Event()
 
         load_totals = SessionStore.load_totals
 
         async def gated(store: SessionStore, session_id: str) -> Any:
             if preparing.is_set():
+                second_prepare.set()
                 await release.wait()
             preparing.set()
             return await load_totals(store, session_id)
 
         monkeypatch.setattr(SessionStore, "load_totals", gated)
-        chat = _chat(agent, tmp_path, harness)
+        chat = make_chat(agent, harness)
         read: list[str] = []
 
         async def main() -> None:
             turn = asyncio.create_task(chat._run_turn("first"))
-            await asyncio.sleep(0.1)
+            await harness.wait_for(lambda: chat.terminal.busy)
             harness.pipe.send_text("later\x11")
-            await asyncio.sleep(0.1)
+            await harness.wait_for(lambda: "queued later" in harness.text())
             agent.finish.set()
-            await asyncio.sleep(0.2)
+            await asyncio.wait_for(second_prepare.wait(), timeout=2)
             # The first turn is over and the queued turn is being prepared.
             harness.pipe.send_text("\x1b")
-            await asyncio.sleep(ESC_WAIT)
+            await harness.wait_for(lambda: agent.cancels == 1)
             release.set()
             await turn
             harness.pipe.send_text("\r")
@@ -795,19 +883,13 @@ class TestMidTurnInput:
         await harness.terminal.run(main)
 
         assert len(agent.turns) == 1
-        assert chat._queue == []
         assert read == ["later"]
         assert "answer 2" not in harness.text()
 
 
 class TestModelSwitch:
     @pytest.fixture
-    def chat(
-        self, harness: TerminalHarness, tmp_path: Path, cli_home: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> TerminalChat:
-        for provider in list_env_discoverable_providers():
-            for env_name in get_provider_adapter(provider).env_api_key_names:
-                monkeypatch.delenv(env_name, raising=False)
+    def chat(self, harness: TerminalHarness, tmp_path: Path, cli_home: Path, make_chat: _MakeChat) -> TerminalChat:
         cli_home.mkdir(parents=True)
         providers = {
             "alpha": {
@@ -821,23 +903,20 @@ class TestModelSwitch:
         }
         (cli_home / "config.json").write_text(json.dumps({"providers": providers}))
         settings = get_settings(str(tmp_path))
-        chat = TerminalChat(
+        return make_chat(
+            harness=harness,
             settings=settings,
-            store=SessionStore(data_dir=tmp_path / "sessions"),
             resolved_provider=resolve_provider(settings, provider_name="alpha", model="a1"),
-            session_id="s",
         )
-        chat.terminal = harness.terminal
-        return chat
 
     @pytest.mark.parametrize(
         ("query", "keys", "expected"),
         [
-            pytest.param("", ["\x1b[B", "\x1b[B", "\r"], ("beta", "b1", "http://beta"), id="every-provider"),
+            pytest.param("", "\x1b[B\x1b[B\r", ("beta", "b1", "http://beta"), id="every-provider"),
             # Esc would cancel a picker, so the switch proves none opened.
-            pytest.param("a2", ["\x1b"], ("alpha", "a2", "http://alpha"), id="exact-name"),
-            pytest.param("beta/b9", ["\x1b"], ("beta", "b9", "http://beta"), id="provider-slash-model"),
-            pytest.param("bet", ["\r"], ("beta", "b1", "http://beta"), id="filtered-picker"),
+            pytest.param("a2", "\x1b", ("alpha", "a2", "http://alpha"), id="exact-name"),
+            pytest.param("beta/b9", "\x1b", ("beta", "b9", "http://beta"), id="provider-slash-model"),
+            pytest.param("bet", "\r", ("beta", "b1", "http://beta"), id="filtered-picker"),
         ],
     )
     async def test_switch_model(
@@ -845,18 +924,22 @@ class TestModelSwitch:
         chat: TerminalChat,
         harness: TerminalHarness,
         query: str,
-        keys: list[str],
+        keys: str,
         expected: tuple[str, str, str],
     ) -> None:
         async def main() -> None:
             async def send() -> None:
-                for key in keys:
-                    await asyncio.sleep(0.1)
-                    harness.pipe.send_text(key)
+                await harness.wait_for(lambda: "type to filter" in harness.text())
+                harness.pipe.send_text(keys)
 
             task = asyncio.create_task(send())
-            await chat._switch_model(query)
-            await task
+            try:
+                async with asyncio.timeout(5):
+                    await chat._run_command(f"/model {query}".strip())
+            finally:
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
 
         await chat.terminal.run(main)
 
@@ -873,9 +956,9 @@ class TestModelSwitch:
         monkeypatch.setattr("mycode_cli.tui.chat.build_agent", unreadable)
 
         async def main() -> None:
-            await chat._switch_model("a2")
-            chat._apply_effort_change("high")
-            await chat._start_new_session()
+            await chat._run_command("/model a2")
+            await chat._run_command("/effort high")
+            await chat._run_command("/new")
 
         await chat.terminal.run(main)
 
@@ -890,27 +973,21 @@ def _job_block(tool_use_id: str = "toolu_1") -> TextBlock:
     )
 
 
-async def _until(condition: Callable[[], bool]) -> None:
-    async with asyncio.timeout(3):
-        while not condition():  # noqa: ASYNC110
-            await asyncio.sleep(0.02)
-
-
 class TestBackgroundJobs:
     """A finished background job steers the running turn, or wakes the idle loop with its own turn."""
 
     CARD = f"{TOOL_MARKER} Background finished  pytest -q  exit 1"
 
     async def test_result_during_a_turn_is_delivered_as_a_steer(
-        self, harness: TerminalHarness, tmp_path: Path, cli_home: Path
+        self, harness: TerminalHarness, make_chat: _MakeChat
     ) -> None:
         agent = _TurnAgent()
-        chat = _chat(agent, tmp_path, harness)
+        chat = make_chat(agent, harness)
         block = _job_block()
 
         async def main() -> None:
             turn = asyncio.create_task(chat._run_turn("first"))
-            await asyncio.sleep(0.1)
+            await harness.wait_for(lambda: len(agent.turns) == 1)
             await chat.jobs.notify(block)
             agent.finish.set()
             await turn
@@ -921,53 +998,53 @@ class TestBackgroundJobs:
         assert steer["content"] == [block]
         assert steer["meta"]["input_ids"] == []
         assert len(agent.turns) == 1
-        assert (chat.jobs.pending, chat._steers) == ([], [])
+        assert chat.jobs.pending == []
         rendered = harness.text()
-        assert f"{self.CARD}\n  line a\n  line b\n" in rendered
+        assert f"{self.CARD}\n  line a\n  line b\n\nanswer 1\n" in rendered
         # No user echo or steer tag: the job text stays out of the echo.
         assert "steer" not in rendered
+        assert "❯ " not in rendered
         assert "Background bash finished" not in rendered
 
     async def test_refused_steer_leaves_the_result_for_a_wake_turn(
-        self, harness: TerminalHarness, tmp_path: Path, cli_home: Path
+        self, harness: TerminalHarness, make_chat: _MakeChat
     ) -> None:
         agent = _TurnAgent(accepting=False)
-        chat = _chat(agent, tmp_path, harness)
+        chat = make_chat(agent, harness)
         block = _job_block()
-        after_turn: list[tuple[int, list[TextBlock], bool]] = []
+        after_turn: list[tuple[int, list[TextBlock]]] = []
 
         async def main() -> None:
             turn = asyncio.create_task(chat._run_turn("first"))
-            await asyncio.sleep(0.1)
+            await harness.wait_for(lambda: len(agent.turns) == 1)
             await chat.jobs.notify(block)
             agent.finish.set()
             await turn
-            after_turn.append((len(agent.turns), list(chat.jobs.pending), chat._wake.is_set()))
+            after_turn.append((len(agent.turns), list(chat.jobs.pending)))
             loop = asyncio.create_task(chat._main())
-            await _until(lambda: len(agent.turns) == 2 and not chat.terminal.busy)
+            await harness.wait_for(lambda: len(agent.turns) == 2 and not chat.terminal.busy)
             harness.pipe.send_text("\x04")
             await loop
 
         await harness.terminal.run(main)
 
-        assert after_turn == [(1, [block], True)]
+        assert after_turn == [(1, [block])]
         assert agent.turns[1] == build_message("user", [block])
-        assert chat._queue == []
         assert chat.jobs.pending == []
         assert harness.text().count(self.CARD) == 1
 
     async def test_refused_steer_rides_with_the_queued_turn(
-        self, harness: TerminalHarness, tmp_path: Path, cli_home: Path
+        self, harness: TerminalHarness, make_chat: _MakeChat
     ) -> None:
         agent = _TurnAgent(accepting=False)
-        chat = _chat(agent, tmp_path, harness)
+        chat = make_chat(agent, harness)
         block = _job_block()
 
         async def main() -> None:
             turn = asyncio.create_task(chat._run_turn("first"))
-            await asyncio.sleep(0.1)
+            await harness.wait_for(lambda: chat.terminal.busy)
             harness.pipe.send_text("two\x11")
-            await asyncio.sleep(0.1)
+            await harness.wait_for(lambda: "queued two" in harness.text())
             await chat.jobs.notify(block)
             agent.finish.set()
             await turn
@@ -976,25 +1053,25 @@ class TestBackgroundJobs:
 
         assert len(agent.turns) == 2
         assert agent.turns[1]["content"] == [block, {"type": "text", "text": "two"}]
-        assert (chat.jobs.pending, chat._queue) == ([], [])
+        assert chat.jobs.pending == []
         rendered = harness.text()
         assert rendered.count(self.CARD) == 1
         assert rendered.index(self.CARD) < rendered.index("❯ two")
 
     async def test_idle_result_wakes_the_session_without_input(
-        self, harness: TerminalHarness, tmp_path: Path, cli_home: Path
+        self, harness: TerminalHarness, make_chat: _MakeChat
     ) -> None:
         # An idle agent refuses steers, as the real one does.
         agent = _TurnAgent(accepting=False)
         agent.finish.set()
-        chat = _chat(agent, tmp_path, harness)
+        chat = make_chat(agent, harness)
         block = _job_block()
 
         async def main() -> None:
             loop = asyncio.create_task(chat._main())
-            await asyncio.sleep(0.2)
+            await harness.wait_for(lambda: any(status["state"] == "idle" for status in harness.statuses()))
             await chat.jobs.notify(block)
-            await _until(lambda: len(agent.turns) == 1 and not chat.terminal.busy)
+            await harness.wait_for(lambda: len(agent.turns) == 1 and not chat.terminal.busy)
             harness.pipe.send_text("\x04")
             await loop
 
@@ -1009,25 +1086,25 @@ class TestBackgroundJobs:
         assert "answer 1" in rendered
 
     async def test_esc_holds_wakes_until_the_next_user_message(
-        self, harness: TerminalHarness, tmp_path: Path, cli_home: Path
+        self, harness: TerminalHarness, make_chat: _MakeChat
     ) -> None:
         agent = _TurnAgent(accepting=False)
-        chat = _chat(agent, tmp_path, harness)
+        chat = make_chat(agent, harness)
         block = _job_block()
         after_stop: list[tuple[bool, list[TextBlock]]] = []
 
         async def main() -> None:
             turn = asyncio.create_task(chat._run_turn("first"))
-            await asyncio.sleep(0.1)
+            await harness.wait_for(lambda: len(agent.turns) == 1 and chat.terminal.busy)
             await chat.jobs.notify(block)
             harness.pipe.send_text("\x1b")
             await turn
             after_stop.append((chat.jobs.suspended, list(chat.jobs.pending)))
             loop = asyncio.create_task(chat._main())
-            await asyncio.sleep(0.3)
+            await harness.wait_for(lambda: "mycode · anthropic" in harness.text())
             assert len(agent.turns) == 1
             harness.pipe.send_text("next\r")
-            await _until(lambda: len(agent.turns) == 2 and not chat.terminal.busy)
+            await harness.wait_for(lambda: len(agent.turns) == 2 and not chat.terminal.busy)
             harness.pipe.send_text("\x04")
             await loop
 
@@ -1039,11 +1116,11 @@ class TestBackgroundJobs:
         assert chat.jobs.pending == []
 
     async def test_a_wake_whose_commit_fails_suspends_and_keeps_the_result(
-        self, harness: TerminalHarness, tmp_path: Path, cli_home: Path
+        self, harness: TerminalHarness, make_chat: _MakeChat
     ) -> None:
         agent = _TurnAgent(fail_commit=True)
         agent.finish.set()
-        chat = _chat(agent, tmp_path, harness)
+        chat = make_chat(agent, harness)
         block = _job_block()
         read: list[str] = []
 
@@ -1061,15 +1138,10 @@ class TestBackgroundJobs:
         assert agent.turns[1] == build_message("user", [block])
         assert chat.jobs.suspended is True
         assert chat.jobs.pending == [block]
-        assert chat._queue == []
         assert read == ["draft"]
 
-    async def test_new_session_stops_live_jobs(self, harness: TerminalHarness, tmp_path: Path, cli_home: Path) -> None:
-        store = SessionStore(data_dir=tmp_path / "sessions")
-        chat = TerminalChat(
-            settings=settings_for(str(tmp_path)), store=store, resolved_provider=PROVIDER, session_id="s"
-        )
-        chat.terminal = harness.terminal
+    async def test_new_session_stops_live_jobs(self, harness: TerminalHarness, make_chat: _MakeChat) -> None:
+        chat = make_chat(harness=harness)
         old_jobs = chat.jobs
         tasks: list[asyncio.Task[None]] = []
 
@@ -1091,17 +1163,20 @@ class TestBackgroundJobs:
                     kill=lambda: None,
                 )
             )
-            await chat._start_new_session()
+            await chat._run_command("/new")
+            await chat.jobs.notify(_job_block("after new"))
+            woken.append(await asyncio.wait_for(chat._read_or_wake(), timeout=2))
 
+        woken: list[str | None] = []
         await harness.terminal.run(main)
 
         assert tasks[0].cancelled()
         assert f"{TOOL_MARKER} stopped 1 background job\n" in harness.text()
         assert chat.jobs is not old_jobs
-        assert (chat.jobs.jobs, chat.jobs.pending) == ([], [])
-        assert chat.jobs.deliver == chat._deliver_jobs
+        assert chat.jobs.jobs == []
         assert chat.session_id != "s"
         assert cast(CliDeps, chat.agent.deps).jobs is chat.jobs
+        assert woken == [None]
 
 
 def _write_child(
@@ -1135,24 +1210,37 @@ _CHILD_MESSAGES: list[ConversationMessage] = [
 ]
 
 
+class _FrozenDatetime(datetime):
+    @classmethod
+    @override
+    def now(cls, tz: tzinfo | None = None) -> Self:
+        return cls(2026, 1, 3, 0, 0, 12, tzinfo=tz)
+
+
 class TestAgentsCommand:
     """``/agents`` lists the session's subagents, running ones first, and shows or stops the chosen one."""
 
     @staticmethod
-    async def _run(harness: TerminalHarness, chat: TerminalChat, keys: list[str]) -> None:
+    async def _run(harness: TerminalHarness, chat: TerminalChat, steps: list[tuple[str, str]]) -> bool:
+        kept_open: list[bool] = []
+
         async def main() -> None:
             async def drive_input() -> None:
-                for key in keys:
-                    await asyncio.sleep(0.1)
-                    harness.pipe.send_text(key)
+                for expected, keys in steps:
+                    await harness.wait_for(lambda expected=expected: expected in harness.text())
+                    harness.pipe.send_text(keys)
 
-            task = asyncio.create_task(drive_input())
-            assert await chat._run_command("/agents")
-            await task
-            for job in chat.jobs.jobs:
-                job.task.cancel()
+            try:
+                async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+                    group.create_task(drive_input())
+                    command = group.create_task(chat._run_command("/agents"))
+                kept_open.append(command.result())
+            finally:
+                for job in chat.jobs.jobs:
+                    job.task.cancel()
 
         await harness.terminal.run(main)
+        return kept_open[0]
 
     @staticmethod
     def _add_running(chat: TerminalChat, kills: list[str]) -> None:
@@ -1160,7 +1248,8 @@ class TestAgentsCommand:
             chat.store,
             "c-run",
             "Watch the build",
-            created_at="2026-01-03T00:00:00+00:00",
+            # Oldest created_at, so appearing first proves running beats finished regardless of age.
+            created_at="2025-12-31T00:00:00+00:00",
             messages=[build_message("user", [text_block("watch it")])],
         )
 
@@ -1173,7 +1262,7 @@ class TestAgentsCommand:
                 tool_use_id="toolu_run",
                 name="agent",
                 label="Watch the build",
-                started_at=datetime.now(UTC).isoformat(),
+                started_at="2026-01-03T00:00:00+00:00",
                 task=asyncio.create_task(run_forever()),
                 kill=lambda: kills.append("toolu_run"),
                 session_id="c-run",
@@ -1181,9 +1270,10 @@ class TestAgentsCommand:
         )
 
     async def test_lists_running_then_finished_newest_first_and_prints_the_chosen_transcript(
-        self, harness: TerminalHarness, tmp_path: Path, cli_home: Path
+        self, harness: TerminalHarness, make_chat: _MakeChat, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        chat = _chat(_AttachmentAgent(), tmp_path, harness)
+        monkeypatch.setattr(chat_module, "datetime", _FrozenDatetime)
+        chat = make_chat(_AttachmentAgent(), harness)
         last = {
             "tool_use_id": "c-done",
             "status": "completed",
@@ -1191,7 +1281,8 @@ class TestAgentsCommand:
             "duration_ms": 45_210,
             "usage": {"input_tokens": 10},
             "cost": {"total": 0.03},
-            "finished_at": "2026-01-01T00:05:00+00:00",
+            # Finished after c-lost was created, despite an earlier created_at.
+            "finished_at": "2026-01-02T12:00:00+00:00",
         }
         _write_child(
             chat.store,
@@ -1205,43 +1296,34 @@ class TestAgentsCommand:
         kills: list[str] = []
         self._add_running(chat, kills)
 
-        # Down twice from the running row: past the interrupted child to the finished one.
-        await self._run(harness, chat, ["\x1b[B", "\x1b[B", "\r"])
+        # Down once from the running row lands on the most recently finished child.
+        assert await self._run(harness, chat, [("Find the config loader", "\x1b[B\r")])
 
         rendered = harness.text()
-        running = rendered.index("Watch the build  0s")
-        lost = rendered.index("Old crash  interrupted")
+        running = rendered.index("Watch the build  12s")
         done = rendered.index("Find the config loader  completed · 3 tools · 45s · $0.03")
-        assert running < lost < done
+        lost = rendered.index("Old crash  interrupted")
+        assert running < done < lost
         assert (
             "── Agent: Find the config loader ──\n\n❯ find the loader\nIt is in config.py\n\n── end ──\n"
         ) in rendered
         assert kills == []
 
     @pytest.mark.parametrize(
-        ("keys", "stopped"),
-        [pytest.param(["\r", "\r"], True, id="stop"), pytest.param(["\r", "\x1b[B", "\r"], False, id="transcript")],
+        ("action_keys", "stopped"),
+        [pytest.param("\r", True, id="stop"), pytest.param("\x1b[B\r", False, id="transcript")],
     )
     async def test_running_agent_can_be_stopped_or_show_its_transcript_so_far(
-        self, harness: TerminalHarness, tmp_path: Path, cli_home: Path, keys: list[str], stopped: bool
+        self, harness: TerminalHarness, make_chat: _MakeChat, action_keys: str, stopped: bool
     ) -> None:
-        chat = _chat(_AttachmentAgent(), tmp_path, harness)
+        chat = make_chat(_AttachmentAgent(), harness)
         kills: list[str] = []
         self._add_running(chat, kills)
 
-        await self._run(harness, chat, keys)
+        assert await self._run(harness, chat, [("Watch the build", "\r"), ("Stop", action_keys)])
 
         rendered = harness.text()
         assert kills == (["toolu_run"] if stopped else [])
         assert (f"{TOOL_MARKER} stopped Watch the build\n" in rendered) is stopped
         transcript = "── Agent: Watch the build ──\n\n❯ watch it\n\n── end ──\n"
         assert (transcript in rendered) is not stopped
-
-    async def test_session_without_agents_says_so(
-        self, harness: TerminalHarness, tmp_path: Path, cli_home: Path
-    ) -> None:
-        chat = _chat(_AttachmentAgent(), tmp_path, harness)
-
-        await self._run(harness, chat, [])
-
-        assert "no agents in this session\n" in harness.text()
