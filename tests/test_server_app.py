@@ -382,9 +382,10 @@ def test_chat_includes_media_within_the_limits_and_saves_the_rest(
     monkeypatch.setenv("MYCODE_HOME", str(tmp_path / "home"))
     adapter = _CaptureAdapter()
     monkeypatch.setattr("mycode.agent.get_provider_adapter", lambda _provider: adapter)
+    runs = RunManager()
     app = create_api_app()
     app.dependency_overrides[get_store] = lambda: SessionStore(data_dir=tmp_path / "sessions")
-    app.dependency_overrides[get_run_manager] = lambda: RunManager()
+    app.dependency_overrides[get_run_manager] = lambda: runs
     image, long_pdf = image_bytes((4, 4)), pdf_bytes(MAX_PDF_PAGES + 1)
     (tmp_path / "blob.bin").write_bytes(b"\x00\xff")
 
