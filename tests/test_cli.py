@@ -284,7 +284,7 @@ def test_cli_rejects_non_positive_max_turns() -> None:
     assert result.exit_code == 2
     assert result.stdout == ""
     assert "--max-turns" in result.stderr
-    assert "0 is not in the range" in result.stderr
+    assert "greater than or equal to 1" in result.stderr
 
 
 def test_web_dev_enables_backend_reload(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

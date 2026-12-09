@@ -6,7 +6,7 @@ import asyncio
 import io
 import json
 from base64 import b64decode
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
 from functools import partial
 from pathlib import Path
@@ -178,7 +178,7 @@ def _validate_rewind_request(data: SessionData | None, rewind_to: int) -> None:
 
 
 @asynccontextmanager
-async def _claim_for_run(store: SessionStore, session_id: str) -> AsyncIterator[SessionLock]:
+async def _claim_for_run(store: SessionStore, session_id: str) -> AsyncGenerator[SessionLock]:
     """Claim the session for a run being started, before any of its disk writes.
 
     The started run owns the claim and releases it when it ends; a start that

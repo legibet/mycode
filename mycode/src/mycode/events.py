@@ -16,7 +16,11 @@ from mycode.usage import Cost, Usage
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _BaseEvent:
-    type: ClassVar[str]
+    @property
+    def type(self) -> str:
+        """The event name on the wire; each event class sets it as a class variable."""
+
+        raise NotImplementedError
 
     def to_dict(self) -> dict[str, Any]:
         """Return the JSON-ready payload: ``type`` plus the fields.

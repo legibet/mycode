@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling>=1.32.4"]
+requires = ["hatchling>=1.33.0"]
 build-backend = "hatchling.build"
 
 [project]
@@ -23,12 +23,12 @@ classifiers = [
 ]
 keywords = ["agent", "llm", "anthropic", "openai", "gemini", "sdk"]
 dependencies = [
-    "anthropic>=1.11.0",
-    "google-genai>=3.0.0",
-    "griffelib>=2.3.2",
-    "httpx2>=2.13.1",
-    "openai>=3.24.0",
-    "pydantic>=2.13.5",
+    "anthropic>=2.16.0",
+    "google-genai>=3.6.1",
+    "griffelib>=2.4.1",
+    "httpx2>=2.17.0",
+    "openai>=3.62.2",
+    "pydantic>=2.14.4",
     "typing-extensions>=4.16.0",
 ]
 

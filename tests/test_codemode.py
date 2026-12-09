@@ -109,7 +109,7 @@ def load(name: str) -> str:
     """
 
     if name == "missing":
-        return ToolExecutionResult(output="error: no such note", is_error=True)  # ty: ignore[invalid-return-type]
+        return ToolExecutionResult(output="error: no such note", is_error=True)  # ty: ignore[invalid-explicit-return]
     return f"note {name}"
 
 

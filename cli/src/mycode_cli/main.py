@@ -7,7 +7,7 @@ import json
 import os
 import sys
 import time
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import ExitStack, aclosing, asynccontextmanager
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Annotated, Any, Literal, NoReturn, get_args
@@ -235,7 +235,7 @@ class _BootstrapContext:
 
 
 @asynccontextmanager
-async def _mcp_servers(settings: Settings) -> AsyncIterator[Sequence[McpServer]]:
+async def _mcp_servers(settings: Settings) -> AsyncGenerator[Sequence[McpServer]]:
     """Connect the MCP servers of ``settings`` until the command ends.
 
     A server that does not connect is left out; the reason is logged.

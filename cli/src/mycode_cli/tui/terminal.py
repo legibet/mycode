@@ -12,7 +12,7 @@ import asyncio
 import base64
 import logging
 import re
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Generator, Iterable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from io import StringIO
@@ -348,7 +348,7 @@ class Terminal:
         on_cancel: Callable[[], None],
         on_submit: Callable[[str, bool], bool] | None = None,
         on_take_back: Callable[[], None] | None = None,
-    ) -> Iterator[None]:
+    ) -> Generator[None]:
         """Mark a run as active for the duration of the block.
 
         Esc and Ctrl+C call ``on_cancel``, and Alt+Up calls ``on_take_back``.
