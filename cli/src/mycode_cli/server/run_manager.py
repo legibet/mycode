@@ -10,11 +10,11 @@ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field
 from functools import partial
-from typing import Any, Literal, Protocol, override
+from typing import Any, Literal, override
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
-from mycode.agent import Agent, PersistCallback
+from mycode.agent import Agent
 from mycode.events import (
     CancelledEvent,
     CompactEvent,
@@ -57,27 +57,6 @@ class ActiveRunError(RuntimeError):
         self.run_id = run_id
 
 
-class RunAgent(Protocol):
-    model: str
-    context_window: int
-    supports_image_input: bool
-    supports_pdf_input: bool
-
-    messages: list[ConversationMessage]
-
-    def cancel(self) -> None: ...
-
-    def steer(self, message: ConversationMessage) -> bool: ...
-
-    def pending_steers(self) -> list[ConversationMessage]: ...
-
-    def achat(
-        self, user_input: str | ConversationMessage, *, on_persist: PersistCallback | None = None
-    ) -> AsyncGenerator[Event, None]: ...
-
-    def acompact(self) -> Awaitable[ConversationMessage]: ...
-
-
 @dataclass
 class RunState:
     """State for one in-process web run."""
@@ -86,7 +65,7 @@ class RunState:
     session_id: str
     cwd: str
     base_messages: list[ConversationMessage]
-    agent: RunAgent
+    agent: Agent
     kind: RunKind = "chat"
     user_message: ConversationMessage | None = None
     # Started by the session's job registry to deliver background results.
@@ -215,7 +194,7 @@ class RunManager:
         cwd: str,
         user_message: ConversationMessage,
         base_messages: list[ConversationMessage],
-        agent: RunAgent,
+        agent: Agent,
         kind: Literal["chat", "agent"] = "chat",
         session_base: SessionTotals | None = None,
         wake: bool = False,
@@ -253,7 +232,7 @@ class RunManager:
         session_id: str,
         cwd: str,
         base_messages: list[ConversationMessage],
-        agent: RunAgent,
+        agent: Agent,
         session_base: SessionTotals | None = None,
         on_complete: RunCompletionCallback | None = None,
         lock: SessionLock | None = None,
@@ -278,7 +257,7 @@ class RunManager:
         kind: RunKind,
         user_message: ConversationMessage | None,
         base_messages: list[ConversationMessage],
-        agent: RunAgent,
+        agent: Agent,
         session_base: SessionTotals | None = None,
         on_complete: RunCompletionCallback | None = None,
         wake: bool = False,

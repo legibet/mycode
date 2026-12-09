@@ -18,7 +18,6 @@ from prompt_toolkit.input.defaults import create_pipe_input
 from prompt_toolkit.output.vt100 import Vt100_Output
 from pypdf import PdfWriter
 
-from mycode.messages import ConversationMessage
 from mycode_cli.tui.terminal import Terminal
 
 _ANSI = re.compile(r"\x1b(\[[0-?]*[ -/]*[@-~]|\][^\x07]*\x07|[=>])")
@@ -40,23 +39,6 @@ def pdf_bytes(pages: int) -> bytes:
     output = BytesIO()
     writer.write(output)
     return output.getvalue()
-
-
-class FakeAgent:
-    """Base for run manager fakes: model facts, and no steers accepted."""
-
-    model = "test-model"
-    context_window = 1_000
-    supports_image_input = True
-    supports_pdf_input = True
-
-    messages: list[ConversationMessage] = []
-
-    def steer(self, message: ConversationMessage) -> bool:
-        return False
-
-    def pending_steers(self) -> list[ConversationMessage]:
-        return []
 
 
 @dataclass

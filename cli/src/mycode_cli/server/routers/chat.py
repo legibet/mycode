@@ -33,7 +33,7 @@ from mycode_cli.config import (
 from mycode_cli.permissions import ToolReviewCallback, ToolReviewDecision, ToolReviewRequest
 from mycode_cli.runtime import build_agent
 from mycode_cli.server.deps import LOCK_HOLDER, PathId, RunManagerDep, StoreDep, resolve_workspace_cwd
-from mycode_cli.server.run_manager import RunAgent, RunManager, ServerAgentHost
+from mycode_cli.server.run_manager import RunManager, ServerAgentHost
 from mycode_cli.server.schemas import (
     CancelRunResponse,
     ChatRequest,
@@ -76,7 +76,7 @@ def _remove_uploads(uploads: dict[Path, bytes]) -> None:
 
 
 async def _build_user_message(
-    chat: UserInputRequest, *, cwd: str, tool_output_dir: Path, model: ModelMetadata | RunAgent
+    chat: UserInputRequest, *, cwd: str, tool_output_dir: Path, model: ModelMetadata | Agent
 ) -> tuple[ConversationMessage, dict[Path, bytes]]:
     """Build the user message for ``model`` and the uploads to save before it is sent.
 

@@ -7,8 +7,20 @@ from pathlib import Path
 import pytest
 from starlette.testclient import TestClient
 
-from mycode.models import ModelMetadata
+from mycode.providers import get_provider_adapter, list_supported_providers
 from mycode_cli.server.app import create_api_app
+
+
+@pytest.fixture(autouse=True)
+def _isolate_env(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path_factory.mktemp("home")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("MYCODE_HOME", str(home / ".mycode"))
+    for provider in list_supported_providers():
+        for env_name in get_provider_adapter(provider).env_api_key_names:
+            monkeypatch.delenv(env_name, raising=False)
+    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+    monkeypatch.delenv("EXA_API_KEY", raising=False)
 
 
 def _client() -> TestClient:
@@ -62,15 +74,6 @@ def test_workspace_symlink_cannot_attach_file_outside_cwd(
     (workspace / "link.png").symlink_to(outside)
 
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
-    monkeypatch.setattr(
-        "mycode_cli.config.resolve_model_metadata",
-        lambda **_: ModelMetadata(
-            provider="anthropic",
-            model="claude-sonnet-4-6",
-            supports_image_input=False,
-            supports_pdf_input=True,
-        ),
-    )
 
     with _client() as client:
         listing = client.get("/api/workspaces/files", params={"cwd": str(workspace)}).json()
