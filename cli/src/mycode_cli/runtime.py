@@ -178,9 +178,10 @@ def _new_agent(
 ) -> Agent:
     """Build an agent with the local ``tools``, the ``mcp`` servers' tools and the ``agent`` tool.
 
-    Each tool is called one way. The model calls ``tools``, the tools of a
-    ``direct`` server and ``agent`` itself, and the tools of the other servers
-    from the code it gives the python tool, each server as a module.
+    The model calls ``tools``, the tools of a ``direct`` server and ``agent``
+    itself, and the tools of the other servers from the code it gives the
+    python tool, each server as a module. That code also reads and writes
+    files, as nested ``read`` and ``write`` calls.
     """
 
     direct = {name for name, server in settings.mcp.servers.items() if server.direct}

@@ -96,7 +96,7 @@ async def test_text_structured_and_error_calls(tmp_path: Path, hub: McpHub) -> N
     [server] = await hub.servers(settings_for(tmp_path, test=stdio()))
     ctx = context(tmp_path)
 
-    assert await call(server, "echo", ctx, text="hello") == ToolExecutionResult(output="hello")
+    assert await call(server, "echo", ctx, text="hello") == ToolExecutionResult(output="hello", value="hello")
 
     added = await call(server, "add", ctx, a=2, b=3)
     assert added.value == {"total": 5}
@@ -123,9 +123,10 @@ async def test_image_results_follow_the_model_image_support(tmp_path: Path, hub:
     omitted = await call(server, "picture", context(tmp_path, images=False))
     assert omitted.content is None
     assert omitted.output.startswith("a picture\n\n[An image was omitted")
+    assert omitted.value == "a picture"
 
 
-async def test_large_output_is_capped_and_saved(tmp_path: Path, hub: McpHub) -> None:
+async def test_large_text_is_cut_for_the_model_and_whole_for_code(tmp_path: Path, hub: McpHub) -> None:
     [server] = await hub.servers(settings_for(tmp_path, test=stdio()))
 
     result = await call(server, "lines", context(tmp_path), count=3000)
@@ -135,6 +136,8 @@ async def test_large_output_is_capped_and_saved(tmp_path: Path, hub: McpHub) -> 
     [saved] = (tmp_path / "tool-output").iterdir()
     assert f"Full output: {saved}" in result.output
     assert saved.read_text(encoding="utf-8").splitlines()[-1] == "line 2999"
+    assert len(result.value.splitlines()) == 3000
+    assert result.value.splitlines()[-1] == "line 2999"
 
 
 async def test_stdio_server_runs_in_the_workspace_with_env_references(

@@ -303,7 +303,10 @@ def _convert_result(
         output = "(image)" if images else "(no output)"
 
     content: list[TextBlock | ImageBlock] | None = [text_block(output), *images] if images else None
-    value = result.structured_content if has_output_schema and not result.is_error else None
+    # What code gets from the call: the structured content an output schema describes, else the whole text.
+    value: Any = None
+    if not result.is_error:
+        value = result.structured_content if has_output_schema else text
     return ToolExecutionResult(output=output, value=value, content=content, is_error=result.is_error)
 
 

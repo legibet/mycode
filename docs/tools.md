@@ -6,7 +6,7 @@ The CLI always registers `read`, `write`, `edit`, `bash`, and `webfetch`. It reg
 
 ## Code mode
 
-The tools of an MCP server are the functions of a Python module, `mcp_<server>`, and the model calls them from the code it passes to the `python` tool. The code can also read and write files, to move data between those functions and files. The model calls every other tool itself: `read`, `write`, `edit`, `bash`, `webfetch`, `websearch`, `agent`, and the tools of a server with `direct: true` (`docs/config.md`). No tool is called both ways.
+The tools of an MCP server are the functions of a Python module, `mcp_<server>`, and the model calls them from the code it passes to the `python` tool. The code can also read and write files, to move data between those functions and files. The model calls every other tool itself: `read`, `write`, `edit`, `bash`, `webfetch`, `websearch`, `agent`, and the tools of a server with `direct: true` (`docs/config.md`). An MCP tool is called one way, from code or by the model. A file the code reads or writes goes through `read` or `write` (Files).
 
 The model has `python` and `search_tools` when a connected server without `direct` has tools. Subagents follow the same rule.
 
@@ -134,7 +134,7 @@ Searches with the configured Tavily or Exa provider and returns matching pages w
 Each tool of a connected MCP server (`docs/config.md`, MCP Servers) is a tool named `mcp__<server>__<tool>`, with the server's description and input schema. The model calls it as a function in code (Code mode), where the nested call carries that name, or by that name itself when the server is `direct`.
 
 - **Result**: the tool's text content, or its structured content as JSON when it has no text. Text over 2000 lines or 50 KB is cut and saved in full under the session's tool output directory. Images are returned when the model takes image input. A result with `isError`, a call that exceeds the server's `timeout`, and a lost connection are `is_error=true`.
-- **In code** (Code mode): a tool that declares an output schema returns its structured content, typed by that schema; any other tool returns the text. An error result raises `RuntimeError`.
+- **In code** (Code mode): a tool that declares an output schema returns its structured content, typed by that schema; any other tool returns the text, whole however long it is. An error result raises `RuntimeError`.
 - **Parallel calls**: a tool the server marks read-only is parallel-safe.
 - **Permission**: the server's `permission` level (Permissions).
 
