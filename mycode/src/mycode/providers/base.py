@@ -251,7 +251,7 @@ class ProviderAdapter(ABC):
     def prepare_messages(self, request: ProviderRequest) -> list[ConversationMessage]:
         """Turn the request's canonical messages into provider-safe replay messages."""
 
-        repaired_messages = repair_messages_for_replay(
+        repaired_messages = _repair_messages_for_replay(
             request.messages,
             supports_image_input=request.supports_image_input,
             supports_pdf_input=request.supports_pdf_input,
@@ -337,7 +337,7 @@ class ProviderAdapter(ABC):
         return base.rstrip("/") or None
 
 
-def repair_messages_for_replay(
+def _repair_messages_for_replay(
     source_messages: list[ConversationMessage],
     *,
     supports_image_input: bool,

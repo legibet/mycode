@@ -160,7 +160,7 @@ class AnthropicLikeAdapter(ProviderAdapter):
 
         yield MessageDone(self._convert_final_message(final_message, request_model=request.model))
 
-    def _convert_final_message(self, message: Any, *, request_model: str | None = None) -> ConversationMessage:
+    def _convert_final_message(self, message: Any, *, request_model: str) -> ConversationMessage:
         blocks: list[ContentBlock] = []
         for block in getattr(message, "content", []) or []:
             block_type = getattr(block, "type", None)

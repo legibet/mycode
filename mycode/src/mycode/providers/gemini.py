@@ -71,10 +71,7 @@ def _to_json(value: Any) -> Any:
     if value is None:
         return None
     if hasattr(value, "model_dump"):
-        try:
-            return value.model_dump(mode="json", exclude_none=True)
-        except TypeError:
-            return _to_json(value.model_dump())
+        return value.model_dump(mode="json", exclude_none=True)
     if isinstance(value, list):
         return [_to_json(item) for item in value]
     if isinstance(value, dict):

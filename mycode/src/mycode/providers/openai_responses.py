@@ -281,8 +281,8 @@ class OpenAIResponsesAdapter(ProviderAdapter):
         self,
         response: Any,
         *,
-        output_items: list[Any] | None = None,
-        request_model: str | None = None,
+        output_items: list[Any] | None,
+        request_model: str,
     ) -> ConversationMessage:
         raw_output = output_items if output_items is not None else (getattr(response, "output", None) or [])
         # Persist received fields under their wire names; a full dump fills absent optionals with null.
@@ -403,8 +403,8 @@ class XAIAdapter(OpenAIResponsesAdapter):
         self,
         response: Any,
         *,
-        output_items: list[Any] | None = None,
-        request_model: str | None = None,
+        output_items: list[Any] | None,
+        request_model: str,
     ) -> ConversationMessage:
         message = super()._convert_final_response(
             response,
