@@ -303,14 +303,11 @@ class MoonshotAIAdapter(AnthropicLikeAdapter):
 class MiniMaxAdapter(AnthropicLikeAdapter):
     """MiniMax's Anthropic-compatible Messages endpoint.
 
-    MiniMax-M3 only reasons when the request includes
-    `thinking: {type: "adaptive"}`, so every request sends it.
-    MiniMax-M3.1-Flash always reasons and accepts the same field.
+    Current MiniMax models always reason and do not need a `thinking` field.
     """
 
     provider_id = "minimax"
     label = "MiniMax"
     default_base_url = "https://api.minimax.io/anthropic"
     env_api_key_names = ("MINIMAX_API_KEY",)
-    default_models = ("MiniMax-M3.1-Flash", "MiniMax-M3")
-    thinking = {"type": "adaptive"}
+    default_models = ("MiniMax-M4", "MiniMax-M3.1-Flash")

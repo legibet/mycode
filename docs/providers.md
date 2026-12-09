@@ -112,9 +112,9 @@ DeepSeek and Z.AI pin the legacy name via `max_tokens_field`. Generic `openai_ch
 - SDK: `anthropic` against MiniMax's Anthropic-compatible endpoint
 - Base URL: `https://api.minimax.io/anthropic`
 - API key env: `MINIMAX_API_KEY`
-- Default models: `MiniMax-M3.1-Flash`, `MiniMax-M3`
-- `supports_reasoning_effort`: true; explicit values pass unchanged through `output_config.effort`, which MiniMax-M3 ignores
-- Always sends `thinking: {type: "adaptive"}`, because MiniMax-M3 only reasons when the request asks for it
+- Default models: `MiniMax-M4`, `MiniMax-M3.1-Flash`
+- `supports_reasoning_effort`: true; explicit values pass unchanged through `output_config.effort`
+- Does not send a `thinking` field: current MiniMax models always reason
 - Replays native thinking blocks unchanged across tool loops
 - Shares Anthropic-like ephemeral cache markers and tool call ID projection
 - Same image format as `anthropic`
@@ -202,7 +202,7 @@ DeepSeek and Z.AI pin the legacy name via `max_tokens_field`. Generic `openai_ch
 - SDK: `openai` against Z.AI's OpenAI-compatible endpoint
 - Base URL: `https://api.z.ai/api/paas/v4/`
 - API key env: `ZAI_API_KEY`
-- Default models: `glm-5.3`, `glm-5.3-flash`
+- Default models: `glm-5.4`, `glm-5.3-flash`
 - `supports_reasoning_effort`: true; thinking enabled by default via `thinking: {type: "enabled", clear_thinking: false}`; explicit values pass through unchanged
 - `auto_discoverable`: true
 - `clear_thinking: false` preserves same-model reasoning across tool loops; historical `reasoning_content` is replayed unmodified

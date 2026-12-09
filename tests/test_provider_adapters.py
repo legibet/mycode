@@ -1975,7 +1975,7 @@ def test_openai_chat_legacy_max_tokens_opt_in() -> None:
 _ANTHROPIC_LIKE_THINKING = [
     pytest.param(AnthropicAdapter(), {"type": "adaptive", "display": "summarized"}, id="anthropic"),
     pytest.param(MoonshotAIAdapter(), None, id="moonshot"),
-    pytest.param(MiniMaxAdapter(), {"type": "adaptive"}, id="minimax"),
+    pytest.param(MiniMaxAdapter(), None, id="minimax"),
 ]
 
 
@@ -2368,7 +2368,7 @@ async def test_anthropic_classifies_stream_failures(
     [
         pytest.param(AnthropicAdapter(), "claude-sonnet-4-6", id="anthropic"),
         pytest.param(MoonshotAIAdapter(), "kimi-k2.7-code", id="moonshotai"),
-        pytest.param(MiniMaxAdapter(), "MiniMax-M3", id="minimax"),
+        pytest.param(MiniMaxAdapter(), "MiniMax-M4", id="minimax"),
     ],
 )
 async def test_anthropic_like_targets_replay_foreign_thinking_as_assistant_text(

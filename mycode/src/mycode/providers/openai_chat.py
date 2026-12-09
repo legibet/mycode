@@ -380,7 +380,7 @@ class ZAIAdapter(OpenAIChatAdapter):
     label = "Z.AI"
     default_base_url = "https://api.z.ai/api/paas/v4/"
     env_api_key_names = ("ZAI_API_KEY",)
-    default_models = ("glm-5.3", "glm-5.3-flash")
+    default_models = ("glm-5.4", "glm-5.3-flash")
     auto_discoverable = True
     supports_reasoning_effort = True
     # Z.AI only documents max_tokens; thinking tokens count inside its budget.
