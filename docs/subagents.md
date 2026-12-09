@@ -11,36 +11,32 @@ The `agent` tool hands a task to a subagent: a child agent that works in its own
 | `description` | string | Three to five words naming the task, shown in both UIs                     |
 | `prompt`      | string | The task; the child starts with an empty conversation                      |
 | `model`       | string | One of the usable `subagent.models`; the parameter is absent when none is |
-| `effort`      | string | `low`, `medium`, `high` or `xhigh`; defaults to the parent's effort       |
-| `permission`  | string | `readonly`, `safe`, `standard` or `yolo`, at most the parent's level; defaults to the parent's level |
+| `effort`      | string | `low`, `medium`, `high` or `xhigh`                                        |
+| `permission`  | string | `readonly`, `safe`, `standard` or `yolo`, at most the parent's level      |
 | `background`  | bool   | Return at once and deliver the result when the child finishes             |
 | `resume`      | string | Agent id from an earlier call: continue that child                         |
 
-A resume ignores `model`, `effort` and `permission`. The parameters and the tool description do not depend on the parent's permission, so changing it does not change the tool definition the parent's requests send.
+`model`, `effort` and `permission` set the child's settings (Child). A new child takes the defaults for those the call leaves out; a resumed one keeps its own. The parameters and the tool description do not depend on the parent's permission, so changing it does not change the tool definition the parent's requests send.
 
 ## Child
 
 The child's system prompt is the parent's (`AGENTS.md`, skills), with the base prompt replaced by a paragraph saying that the child carries out a task for another agent and that its final message goes to that agent instead of the user. Its first message is `prompt`.
 
-The child runs on the first of these that is set:
+Every turn of the child is built with three settings: each is the call's parameter when given, else on a resume the value its latest turn stored in `agent.json`, else the default below. Each turn stores the values it ran with.
 
-1. the call's `model`;
-2. the first usable entry of `subagent.models` (`docs/config.md`);
-3. the parent's provider and model.
+The child's model defaults to the first usable entry of `subagent.models` (`docs/config.md`), else the parent's provider and model. References resolve like `--model` (`docs/cli.md`, Model selection), preferring the parent's provider. When the parent agent is built, a `subagent.models` entry that does not resolve is dropped with a warning. A new model replays the child's history like a model switch (`docs/sdk.md`, Switching models).
 
-References resolve like `--model` (`docs/cli.md`, Model selection), preferring the parent's provider. When the parent agent is built, a `subagent.models` entry that does not resolve is dropped with a warning.
+The child's reasoning effort defaults to the parent's. When the child's model does not accept that value, the child uses the next higher effort the model accepts, or its highest. A model that accepts no effort, or no effort to start from, leaves it to the provider's default, stored as `null`; a resume keeps that too.
 
-The child's reasoning effort is the call's `effort`, else the parent's. When the child's model does not accept that value, the child uses the next higher effort the model accepts, or its highest. A model that accepts no effort, or a parent without one, leaves it to the provider's default.
+The child's permission level defaults to the parent's, and a higher one is lowered to the parent's level at the time of the turn. The child keeps the parent's mode, except that a background child always runs in `deny` mode, because nobody can answer its requests. The level and mode only decide which calls pass (`docs/tools.md`, Permissions): the child always has the parent's tools and MCP servers, and a call it may not make is denied with an error naming the level it needs. A blocking child's approval requests go to the user through the parent, labeled with the description. Denying one stops the parent's turn, and the child with it.
 
-The child's permission is the parent's, with the level lowered to the call's `permission` when that is lower; a higher one runs at the parent's level. The child keeps the parent's mode. The level it runs at is stored in `agent.json`, and a resume uses it again, lowered to the parent's level at that time. A background child always runs in `deny` mode, because nobody can answer its requests. In `deny` mode the child only gets tools that some call could pass at its level: `read` and `bash` from `readonly`, `write` and `edit` from `safe`, `webfetch` and `websearch` from `standard`, and an MCP server's tools from that server's level (`docs/tools.md`, Permissions). A blocking child's approval requests go to the user through the parent, labeled with the description. Denying one stops the parent's turn, and the child with it.
-
-The child has no job registry, so its `bash` cannot run in the background. There is no limit on running children and no timeout.
+The child has no `agent` tool and no job registry, so its `bash` cannot run in the background. There is no limit on running children and no timeout.
 
 The child uses the parent's MCP connections, and calls a server's tools the way the parent does (`docs/tools.md`, Code mode).
 
 ## Calls and results
 
-A new child gets a generated id (a uuid hex). As soon as the child exists, the call emits a `tool_output` with empty text and metadata `{"agent", "session_id", "background"}`, so a UI can link the running call to its child. Every result carries the same fields.
+A new child gets a generated id (a uuid hex). As soon as the child exists, the call emits a `tool_output` with empty text and metadata `{"session_id", "background"}`, so a UI can link the running call to its child. Every result carries the same fields.
 
 While a blocking call runs, it streams one line per child step: `Read <path>`, `Write <path>`, `Edit <path>`, `Bash <command>`, `WebFetch <url>`, `WebSearch <query>`, `Python <description>`, `SearchTools <query>`, the name of any other tool, and the first line of each text reply. A call made by the code of a `python` call is indented under its line. These lines are not persisted. A completed call returns the child's final reply and a notice:
 
@@ -70,9 +66,9 @@ With `background=true`, the call registers a background job (`docs/tools.md`, Ba
 
 ## Resume
 
-A resume of a running background child sends `prompt` to its current turn as a steer and returns `Message delivered to running agent <id>`. A child that is finishing its turn refuses with `error: agent <id> is finishing; wait for its result, then resume it`.
+A resume of a running background child sends `prompt` to its current turn as a steer and returns `Message delivered to running agent <id>`. A running turn keeps its settings, so a steer that gives `model`, `effort` or `permission` is refused. A child that is finishing its turn refuses with `error: agent <id> is finishing; wait for its result, then resume it`.
 
-Any other resume starts a new turn in the child session, blocking or in the background, on the provider, model and permission level stored when the child was created. Turns of one child run one at a time.
+Any other resume starts a new turn in the child session, blocking or in the background, with the settings described in Child. Turns of one child run one at a time.
 
 ## Errors
 
@@ -81,4 +77,5 @@ Any other resume starts a new turn in the child session, blocking or in the back
 | `error: invalid agent id: '<id>'`                         | `resume` does not match `^[A-Za-z0-9_-]{1,128}$` |
 | `error: unknown agent id: <id>`                           | `resume` names no child                     |
 | `error: unknown model: <model>; available: ...`           | `model` is not a usable `subagent.models` entry |
+| `error: agent <id> is running; its model, effort and permission can change once its turn has ended` | a steer gives `model`, `effort` or `permission` |
 | `error: session <id> is in use by ...`                    | another process holds the child             |

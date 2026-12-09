@@ -20,10 +20,7 @@ from mycode_cli.permissions import (
     classify_tool,
     narrow_permission,
     permission_decision,
-    usable_tools,
 )
-from mycode_cli.tools import DEFAULT_TOOLS
-from mycode_cli.web_tools import build_web_tools
 from mycode_cli.workspace import CliDeps
 
 _SPEC = ToolSpec(
@@ -80,22 +77,6 @@ def test_narrow_permission_never_widens(
     parent: PermissionConfig, level: PermissionLevel, expected: PermissionConfig
 ) -> None:
     assert narrow_permission(parent, level) == expected
-
-
-@pytest.mark.parametrize(
-    ("permission", "names"),
-    [
-        (PermissionConfig("readonly", "ask"), ["read", "write", "edit", "bash", "webfetch", "websearch", "test"]),
-        (PermissionConfig("readonly", "deny"), ["read", "bash"]),
-        (PermissionConfig("safe", "deny"), ["read", "write", "edit", "bash"]),
-        (PermissionConfig("standard", "deny"), ["read", "write", "edit", "bash", "webfetch", "websearch"]),
-        (PermissionConfig("yolo", "deny"), ["read", "write", "edit", "bash", "webfetch", "websearch", "test"]),
-    ],
-)
-def test_usable_tools_drop_tools_every_call_of_which_is_denied(permission: PermissionConfig, names: list[str]) -> None:
-    tools = [*DEFAULT_TOOLS, *build_web_tools(WebConfig(search="exa")), _SPEC]
-
-    assert [spec.name for spec in usable_tools(tools, permission, McpConfig())] == names
 
 
 @pytest.mark.parametrize(
@@ -436,12 +417,3 @@ def test_python_is_readonly_and_mcp_tools_take_their_server_level(tmp_path: Path
     )
     assert classify("mcp__github__list_issues", {}).preview == ""
     assert classify("mcp__other__get_issue", {}).tier == "yolo"
-
-    specs = [
-        ToolSpec(name=name, description="x", input_schema={}, runner=_SPEC.runner)
-        for name in ("python", "mcp__github__get_issue", "mcp__other__get_issue")
-    ]
-    assert [spec.name for spec in usable_tools(specs, PermissionConfig("standard", "deny"), mcp)] == [
-        "python",
-        "mcp__github__get_issue",
-    ]

@@ -40,20 +40,21 @@ POSIX only.
 
 Each child of the `agent` tool (`docs/subagents.md`) is a session in the parent's `agents/` directory, the `data_dir` of the children's `SessionStore`. The parent's history links an `agent` call to its child through the result's `metadata.session_id`. A child has no `meta.json`, so the catalog does not list it, and deleting the parent deletes its children.
 
-`agent.json` is written before the first turn and replaced whole on every change:
+`agent.json` is written before each turn and replaced whole on every change:
 
 ```json
 {
   "description": "Find the config loader",
   "provider": "anthropic",
   "model": "claude-sonnet-5",
+  "effort": "high",
   "permission": "safe",
   "created_at": "...",
   "last": {"status": "completed", "tool_calls": 12, "duration_ms": 45210, "usage": {...}, "cost": {...}, "finished_at": "..."}
 }
 ```
 
-Every field except `last` is fixed when the child is created; `provider` is the configured provider name, `permission` is the level the child runs at (`docs/subagents.md`, Child), and a resume runs on the stored provider, model and level. `last` is the latest finished turn's outcome, in the fields of the result metadata (`docs/subagents.md`), plus `finished_at`. A resumed turn removes `last` when it starts and writes it again when it ends, so a child with no running turn and no `last` was interrupted. An `agent.json` that lacks one of the string fields, or whose `last` lacks `status` or `finished_at`, counts as missing: the child cannot be resumed and the UIs do not show it.
+`description` and `created_at` are fixed when the child is created. `provider` (the configured provider name), `model`, `effort` (`null` for the provider's default) and `permission` are the settings of the latest turn, which a resume keeps unless its call gives new ones (`docs/subagents.md`, Child). `last` is the latest finished turn's outcome, in the fields of the result metadata (`docs/subagents.md`), plus `finished_at`. Each turn writes the file without `last` when it starts and writes `last` when it ends, so a child with no running turn and no `last` was interrupted. An `agent.json` that lacks one of the string fields (all but `effort`), or whose `last` lacks `status` or `finished_at`, counts as missing: the child cannot be resumed and the UIs do not show it.
 
 A child turn holds the child's own lock, with holder `a subagent turn`, from before it touches the child's files until it has written `last`.
 

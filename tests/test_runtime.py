@@ -9,7 +9,7 @@ from mycode import Agent, ToolExecutionResult, ToolSpec
 from mycode.models import resolve_model_metadata
 from mycode_cli.config import McpConfig, McpServerConfig, PermissionConfig, ResolvedProvider, Settings
 from mycode_cli.mcp import McpServer
-from mycode_cli.runtime import LocalAgentHost, build_agent, build_child_agent
+from mycode_cli.runtime import LocalAgentHost, build_agent
 from mycode_cli.sessions import SessionStore
 
 
@@ -83,29 +83,3 @@ def test_the_model_calls_the_tools_of_a_direct_server_itself(tmp_path: Path) -> 
     # With nothing left to call from code there is no python tool.
     every = _parent(tmp_path, direct=("github", "linear"))
     assert set(every.tools) == _LOCAL | {"mcp__github__get_issue", "mcp__linear__get_issue", "agent"}
-
-
-def test_a_child_in_deny_mode_gets_the_servers_its_level_allows(tmp_path: Path) -> None:
-    store = SessionStore(data_dir=tmp_path / "sessions")
-
-    def child(**options: Any) -> Agent:
-        agent, _, _ = build_child_agent(
-            store=store,
-            settings=_settings(tmp_path, permission=PermissionConfig(level="yolo", mode="deny"), **options),
-            resolved_provider=_RESOLVED,
-            parent_session_id="parent",
-            review=None,
-            session_id=f"child-{len(options)}",
-            description="look around",
-            background=False,
-            permission="standard",
-            mcp=_SERVERS,
-        )
-        return agent
-
-    # linear needs yolo, so the child has neither its tools nor its module.
-    assert set(child(direct=("github", "linear")).tools) == _LOCAL | {"mcp__github__get_issue"}
-
-    description = child().tools["python"].description
-    assert "`mcp_github`" in description
-    assert "`mcp_linear`" not in description

@@ -22,7 +22,6 @@ from mycode_cli.permissions import (
     ToolReviewRequest,
     build_permission_hooks,
     narrow_permission,
-    usable_tools,
 )
 from mycode_cli.sessions import SessionStore
 from mycode_cli.system_prompt import Skill, build_system_prompt, discover_skills
@@ -99,25 +98,22 @@ def build_child_agent(
 
     ``resolved_provider`` and ``review`` are the parent's. The child runs on
     ``endpoint``, a ``(provider name, model)``, else the parent's model. Its
-    effort is ``effort``, else the parent's, rounded up to one its model
-    accepts (``ResolvedProvider.with_effort_at_least``). It has no ``agent``
-    tool and no job registry. Its permission is the parent's with the level
-    lowered to ``permission``, in deny mode when it runs in the background,
-    since nobody can answer; of the parent's tools and ``mcp`` servers it gets
-    only those that permission can allow.
+    effort is ``effort`` rounded up to one its model accepts
+    (``ResolvedProvider.with_effort_at_least``); ``None`` leaves it to the
+    provider. Its permission is
+    the parent's with the level lowered to ``permission``, in deny mode when
+    it runs in the background, since nobody can answer. It has the parent's
+    tools and ``mcp`` servers, but no ``agent`` tool and no job registry.
     """
 
     resolved = resolved_provider
     if endpoint is not None:
         resolved = resolve_provider(settings, provider_name=endpoint[0], model=endpoint[1])
-    resolved = resolved.with_effort_at_least(effort or resolved_provider.reasoning_effort)
+    resolved = resolved.with_effort_at_least(effort)
 
     child_permission = narrow_permission(settings.permission, permission or settings.permission.level)
     if background:
         child_permission = replace(child_permission, mode="deny")
-    tools = usable_tools([*DEFAULT_TOOLS, *build_web_tools(settings.web)], child_permission, settings.mcp)
-    # A server's tools share one level, so a server is usable as a whole or not at all.
-    mcp = [server for server in mcp if usable_tools(server.tools, child_permission, settings.mcp)]
 
     child_review: ToolReviewCallback | None = None
     if review is not None:
@@ -135,7 +131,7 @@ def build_child_agent(
         session_id=session_id,
         skills=skills,
         system=build_system_prompt(settings.cwd, skills, subagent=True),
-        tools=tools,
+        tools=[*DEFAULT_TOOLS, *build_web_tools(settings.web)],
         mcp=mcp,
         agent=None,
         review=child_review,
@@ -232,6 +228,10 @@ class LocalAgentHost:
                 logger.warning("Subagent model %r is not available: %s", reference, exc)
                 continue
             self.models[reference] = endpoint
+
+    @property
+    def effort(self) -> str | None:
+        return self.resolved_provider.reasoning_effort
 
     @property
     def children(self) -> SessionStore:

@@ -702,6 +702,24 @@ class TestResume:
         )
         await jobs.close()
 
+    @pytest.mark.parametrize("setting", [{"model": "openai/gpt-5.5"}, {"effort": "high"}, {"permission": "standard"}])
+    async def test_a_steer_cannot_change_the_settings_of_the_running_child(
+        self, tmp_path: Path, provider: _Provider, setting: dict[str, Any]
+    ) -> None:
+        jobs = BackgroundJobs()
+        parent = _parent(tmp_path, jobs=jobs)
+        steered: list[str] = []
+        _add_agent_job(jobs, "child_a", steer=lambda message: steered.append(message) is None)
+
+        result = await _call_tool(parent, "call_r", resume="child_a", **setting)
+
+        assert result == ToolExecutionResult(
+            output="error: agent child_a is running; its model, effort and permission can change once its turn has ended",
+            is_error=True,
+        )
+        assert steered == []
+        await jobs.close()
+
     async def test_unknown_id_is_an_error(self, tmp_path: Path, provider: _Provider) -> None:
         parent = _parent(tmp_path)
 
@@ -758,18 +776,30 @@ class TestModelSelection:
         assert spec is not None
         assert "model" not in spec.input_schema["properties"]
 
-    async def test_a_chosen_model_runs_the_child_and_a_resume_keeps_it(
+    async def test_a_resume_keeps_the_childs_model_and_effort_unless_it_gives_them(
         self, tmp_path: Path, provider: _Provider
     ) -> None:
-        parent = self._parent(tmp_path, ("other/alternate", "other/plain"))
+        parent = self._parent(tmp_path, ("openai/gpt-5.5", "other/plain"), effort="low")
+        provider.script("child_a", _text("one"), _text("two"), _text("three"), _text("four"))
+
+        await _call_tool(parent, "call_a", effort="xhigh")
+        await _call_tool(parent, "call_b", resume="child_a")
+        await _call_tool(parent, "call_c", resume="child_a", effort="medium")
+        await _call_tool(parent, "call_d", resume="child_a", model="other/plain")
+
+        requests = [(request.model, request.reasoning_effort) for request in provider.requests_for("child_a")]
+        # The second turn keeps the child's xhigh rather than taking the parent's low.
+        assert requests == [("gpt-5.5", "xhigh"), ("gpt-5.5", "xhigh"), ("gpt-5.5", "medium"), ("plain", None)]
+        info = _info(parent, "child_a")
+        assert (info["provider"], info["model"], info["effort"]) == ("other", "plain", None)
+
+    async def test_a_resume_keeps_an_effort_left_to_the_provider(self, tmp_path: Path, provider: _Provider) -> None:
         provider.script("child_a", _text("one"), _text("two"))
 
-        await _call_tool(parent, "call_a", model="other/plain")
-        await _call_tool(parent, "call_r", resume="child_a", model="other/alternate")
+        await _call_tool(self._parent(tmp_path, (), effort=None), "call_a")
+        await _call_tool(self._parent(tmp_path, (), effort="low"), "call_b", resume="child_a")
 
-        info = _info(parent, "child_a")
-        assert (info["provider"], info["model"]) == ("other", "plain")
-        assert [request.model for request in provider.requests_for("child_a")] == ["plain", "plain"]
+        assert [request.reasoning_effort for request in provider.requests_for("child_a")] == [None, None]
 
     async def test_the_first_usable_model_is_the_default(
         self, tmp_path: Path, provider: _Provider, caplog: pytest.LogCaptureFixture
@@ -786,7 +816,7 @@ class TestModelSelection:
         assert (info["provider"], info["model"]) == ("other", "plain")
         model_param = parent.tools["agent"].input_schema["properties"]["model"]
         assert model_param["enum"] == ["other/plain", "other/alternate"]
-        assert model_param["description"].endswith("Defaults to other/plain.")
+        assert model_param["description"].endswith("A new agent defaults to other/plain.")
         assert "'missing/x' is not available" in caplog.text
         assert "'unlisted' is not available" in caplog.text
 
@@ -830,7 +860,7 @@ class TestModelSelection:
 
 
 class TestChildSetup:
-    async def test_a_readonly_child_in_deny_mode_has_read_and_bash_only_and_denies_writes(
+    async def test_a_readonly_child_in_deny_mode_has_its_writes_denied(
         self, tmp_path: Path, provider: _Provider
     ) -> None:
         parent = _parent(tmp_path, permission=PermissionConfig(level="yolo", mode="deny"))
@@ -847,38 +877,38 @@ class TestChildSetup:
         result = await _call_tool(parent, "call_e", permission="readonly")
 
         assert result.output.startswith("nothing changed")
-        request = provider.requests_for("child_a")[0]
-        assert [tool["name"] for tool in request.tools] == ["read", "bash"]
         results = _host(parent).children.load_messages_sync("child_a")[2]["content"]
         outputs = [block["output"] for block in results if block["type"] == "tool_result"]
-        assert outputs[0] == "error: unknown tool: write"
+        assert outputs[0] == f"{PERMISSION_DENIED_OUTPUT}: write call needs level safe, this agent allows readonly"
         assert outputs[1] == f"{PERMISSION_DENIED_OUTPUT}: bash call needs level standard, this agent allows readonly"
         assert not outputs[2].startswith(PERMISSION_DENIED_OUTPUT)
         assert not (tmp_path / "work" / "made.txt").exists()
 
-    async def test_a_level_above_the_parents_is_lowered_to_it_and_a_resume_keeps_it(
-        self, tmp_path: Path, provider: _Provider
-    ) -> None:
+    async def test_a_level_above_the_parents_is_lowered_to_it(self, tmp_path: Path, provider: _Provider) -> None:
         parent = _parent(tmp_path, permission=PermissionConfig(level="safe", mode="deny"))
-        provider.script("child_a", _text("one"), _text("two"))
+        provider.script("child_a", _text("one"))
 
         await _call_tool(parent, "call_a", permission="yolo")
-        await _call_tool(parent, "call_r", resume="child_a", permission="yolo")
 
         assert _info(parent, "child_a")["permission"] == "safe"
-        tools = [[tool["name"] for tool in request.tools] for request in provider.requests_for("child_a")]
-        assert tools == [["read", "write", "edit", "bash"]] * 2
 
-    def test_a_background_child_gets_only_the_tools_its_deny_mode_can_allow(
+    async def test_a_resume_keeps_the_childs_level_unless_it_gives_one(
         self, tmp_path: Path, provider: _Provider
     ) -> None:
-        host = _host(_parent(tmp_path, permission=PermissionConfig(level="safe", mode="ask")))
+        parent = _parent(tmp_path, permission=PermissionConfig(level="yolo", mode="deny"))
+        made = tmp_path / "work" / "made.txt"
 
-        blocking, _, _ = host.build(session_id="child_a", description="d", background=False)
-        background, _, _ = host.build(session_id="child_b", description="d", background=True)
+        def write(call_id: str) -> Turn:
+            return _call(call_id, "write", {"path": "made.txt", "content": "x"})
 
-        assert list(blocking.tools) == ["read", "write", "edit", "bash", "webfetch"]
-        assert list(background.tools) == ["read", "write", "edit", "bash"]
+        provider.script("child_a", _text("looked"), write("c1"), _text("denied"), write("c2"), _text("written"))
+
+        await _call_tool(parent, "call_a", permission="readonly")
+        await _call_tool(parent, "call_b", resume="child_a")
+        assert (_info(parent, "child_a")["permission"], made.exists()) == ("readonly", False)
+
+        await _call_tool(parent, "call_c", resume="child_a", permission="standard")
+        assert (_info(parent, "child_a")["permission"], made.read_text()) == ("standard", "x")
 
     async def test_child_lock_is_held_for_the_turn(self, tmp_path: Path, provider: _Provider) -> None:
         jobs = BackgroundJobs()

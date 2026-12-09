@@ -1119,6 +1119,7 @@ def _write_child(
         "description": description,
         "provider": "anthropic",
         "model": "claude-sonnet-4-6",
+        "effort": None,
         "permission": "safe",
         "created_at": created_at,
     }

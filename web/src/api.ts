@@ -228,10 +228,12 @@ export interface AgentSession {
   description: string;
   provider: string;
   model: string;
+  /** Absent when the provider decides. */
+  effort?: string;
   /** The permission level the agent runs at. */
   permission: string;
   created_at: string;
-  /** The last finished turn; absent while the first runs and after a crash. */
+  /** The last finished turn; absent while a turn runs and after a crash. */
   last?: AgentOutcome & { finished_at: string };
 }
 

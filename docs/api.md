@@ -428,7 +428,7 @@ Load a subagent session (`docs/sessions.md`, Subagent sessions) in the shape of 
 
 ```json
 {
-  "session": {"id": "<child id>", "description": "...", "provider": "...", "model": "...", "permission": "...", "created_at": "...", "last": {...}},
+  "session": {"id": "<child id>", "description": "...", "provider": "...", "model": "...", "effort": "...", "permission": "...", "created_at": "...", "last": {...}},
   "messages": [...],
   "session_usage": {...},
   "session_cost": {...},
@@ -439,7 +439,7 @@ Load a subagent session (`docs/sessions.md`, Subagent sessions) in the shape of 
 }
 ```
 
-- `session` is the child's `agent.json` plus its `id`; `last` is absent while the first turn runs and after a crash
+- `session` is the child's `agent.json` plus its `id`; `last` is absent while a turn runs and after a crash, and `effort` when the provider decides it
 - The totals are the child's own timeline
 - With a running turn, `active_run` is its `kind: "agent"` run and the active-run rules of the parent route apply
 - `child_id` must match `^[A-Za-z0-9_-]{1,128}$` (`422` otherwise); `404` when the child or its `agent.json` does not exist

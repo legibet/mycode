@@ -142,6 +142,11 @@ class AgentHost(Protocol):
     locks: dict[str, asyncio.Lock]
 
     @property
+    def effort(self) -> str | None:
+        """The parent's reasoning effort, a new child's default."""
+        ...
+
+    @property
     def children(self) -> SessionStore:
         """The store of the parent's child sessions (``<parent>/agents``)."""
         ...
@@ -159,11 +164,12 @@ class AgentHost(Protocol):
         """Build the child agent for ``session_id``, loading its history; return it, its provider name and
         permission level.
 
-        ``endpoint`` is the ``(provider name, model)`` to run on: the one a
-        resumed child keeps, or the model the call chose; otherwise the first
-        of ``models``, or the parent's, is used. ``effort``, else the parent's,
-        is rounded up to one that model accepts. The child runs at the
-        ``permission`` level, at most the parent's, and at the parent's by default.
+        ``endpoint`` is the ``(provider name, model)`` to run on: the model
+        the call chose, or the one a resumed child keeps; otherwise the first
+        of ``models``, or the parent's, is used. ``effort`` is rounded up to
+        one that model accepts; ``None`` leaves it to the provider. The child
+        runs at the ``permission`` level, at most the parent's, and at the
+        parent's by default.
         Raises ``ValueError`` when the model does not resolve.
         """
         ...

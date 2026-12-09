@@ -12,13 +12,12 @@ from __future__ import annotations
 import json
 import re
 import shlex
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal, NamedTuple
 
 from mycode import Hooks, ToolExecutionResult, ToolHookContext
-from mycode.tools import ToolSpec
 from mycode_cli.config import McpConfig, PermissionConfig, PermissionLevel, Settings
 from mycode_cli.system_prompt import Skill
 from mycode_cli.workspace import CliDeps, resolve_path
@@ -30,20 +29,6 @@ PERMISSION_DENIED_OUTPUT = "error: permission denied"
 PERMISSION_DENIED_BY_USER_OUTPUT = "error: permission denied by user"
 
 _LEVEL_RANK: dict[PermissionLevel, int] = {"readonly": 0, "safe": 1, "standard": 2, "yolo": 3}
-
-# The lowest tier ``classify_tool`` gives a call of each tool. An MCP tool has
-# the tier of its server; other tools are ``yolo``.
-_TOOL_LOWEST_LEVEL: dict[str, PermissionLevel] = {
-    "python": "readonly",
-    "search_tools": "readonly",
-    "read": "readonly",
-    "bash": "readonly",
-    "write": "safe",
-    "edit": "safe",
-    "agent": "safe",
-    "webfetch": "standard",
-    "websearch": "standard",
-}
 
 # An unquoted ``2>&1`` word or redirection to ``/dev/null`` writes nothing.
 _NO_WRITE_REDIRECT = re.compile(r"(?:2>&1|(?:[12]?>>?|&>) ?/dev/null)(?=[\s|;&]|$)")
@@ -161,22 +146,6 @@ def narrow_permission(permission: PermissionConfig, level: PermissionLevel) -> P
     return replace(permission, level=min(permission.level, level, key=_LEVEL_RANK.__getitem__))
 
 
-def usable_tools(tools: Sequence[ToolSpec], permission: PermissionConfig, mcp: McpConfig) -> list[ToolSpec]:
-    """``tools`` without those whose every call ``permission`` denies; in ``ask`` mode any call can be approved."""
-
-    if permission.mode == "ask":
-        return list(tools)
-    rank = _LEVEL_RANK[permission.level]
-    return [spec for spec in tools if _LEVEL_RANK[_lowest_level(spec.name, mcp)] <= rank]
-
-
-def _lowest_level(tool_name: str, mcp: McpConfig) -> PermissionLevel:
-    server = _mcp_server(tool_name)
-    if server is not None and server in mcp.servers:
-        return mcp.servers[server].permission
-    return _TOOL_LOWEST_LEVEL.get(tool_name, "yolo")
-
-
 def _mcp_server(tool_name: str) -> str | None:
     """The server of an MCP tool, named ``mcp__<server>__<tool>``; ``None`` for any other tool."""
 
@@ -200,7 +169,7 @@ def classify_tool(
     if name == "search_tools":
         return PermissionCheck("readonly", str(ctx.tool_input.get("query") or "").strip())
 
-    if _mcp_server(ctx.tool_name) is not None:
+    if (server := _mcp_server(ctx.tool_name)) is not None:
         # The hook context holds the input as read-only mappings, which are not JSON objects to ``json``.
         arguments = json.dumps(
             ctx.tool_input,
@@ -209,7 +178,9 @@ def classify_tool(
         )
         if len(arguments) > 200:
             arguments = arguments[:199] + "…"
-        return PermissionCheck(_lowest_level(ctx.tool_name, mcp), arguments if ctx.tool_input else "")
+        # Every call of a server's tools needs the server's level; an unconfigured server's need ``yolo``.
+        level = mcp.servers[server].permission if server in mcp.servers else "yolo"
+        return PermissionCheck(level, arguments if ctx.tool_input else "")
 
     if name == "bash":
         command = str(ctx.tool_input.get("command") or "").strip()

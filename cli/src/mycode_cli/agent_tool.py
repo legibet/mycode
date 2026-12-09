@@ -75,8 +75,8 @@ class _AgentError(Exception):
             "so include every detail it needs."
         ),
         "model": "Model to run the agent on.",
-        "effort": "Reasoning effort for the task. Defaults to yours.",
-        "permission": "Permission level for the agent, at most yours. Defaults to yours.",
+        "effort": "Reasoning effort for the task. A new agent defaults to yours.",
+        "permission": "Permission level for the agent, at most yours. A new agent defaults to yours.",
         "background": (
             "Run the agent in the background and return at once. You receive its result when it finishes: "
             "do not poll, and end your turn if nothing else is left to do. A background agent cannot ask "
@@ -84,6 +84,7 @@ class _AgentError(Exception):
         ),
         "resume": (
             "Agent id from an earlier call: continue that agent with prompt instead of starting a new one. "
+            "It keeps its own model, effort and permission unless you give them. "
             "A running background agent receives prompt as a message."
         ),
     },
@@ -119,6 +120,10 @@ async def _agent_tool(
     await lock.acquire()
     if resume is not None and jobs is not None and (job := jobs.find(resume)) is not None:
         lock.release()
+        if model is not None or effort is not None or permission is not None:
+            return _error(
+                f"agent {resume} is running; its model, effort and permission can change once its turn has ended"
+            )
         return _steer(job, resume, prompt)
 
     label = " ".join(description.split())
@@ -214,7 +219,7 @@ def agent_tool(models: list[str]) -> ToolSpec:
         properties["model"] = {
             "type": "string",
             "enum": models,
-            "description": f"{model['description']} Defaults to {models[0]}.",
+            "description": f"{model['description']} A new agent defaults to {models[0]}.",
         }
     return replace(_agent_tool, input_schema={**_agent_tool.input_schema, "properties": properties})
 
@@ -230,53 +235,44 @@ def _setup_child(
     description: str,
     background: bool,
 ) -> tuple[SessionLock, Agent, dict[str, Any]]:
-    """Take the child's lock, build the child, and write ``agent.json`` for a new one.
+    """Take the child's lock, build the child, and write its ``agent.json``.
 
-    The lock comes first: no other process writes the child while its
-    metadata and history are read and written here. Returns the lock, the
-    child, and its ``agent.json`` contents.
+    Each of ``model``, ``effort`` and ``permission`` the call leaves out is the
+    child's stored one on a resume, else the host's default. The lock comes
+    first: no other process writes the child while its metadata and history
+    are read and written here. Returns the lock, the child, and its
+    ``agent.json`` contents.
     """
 
     child_lock = host.children.lock(session_id, _LOCK_HOLDER)
     try:
         info_path = host.children.session_dir(session_id) / AGENT_INFO_FILE
-        if resume:
-            info = read_agent_info(info_path)
-            if info is None:
-                raise _AgentError(f"unknown agent id: {session_id}")
-            # A resumed child keeps its endpoint and permission level.
-            child, _, _ = host.build(
-                session_id=session_id,
-                description=description,
-                background=background,
-                endpoint=(info["provider"], info["model"]),
-                permission=info["permission"],
-            )
-            # The previous outcome is gone until this turn ends: a crash leaves the child interrupted.
-            if info.pop("last", None) is not None:
-                _write_json(info_path, info)
-        else:
-            endpoint = None
-            if model is not None:
-                endpoint = host.models.get(model)
-                if endpoint is None:
-                    raise _AgentError(f"unknown model: {model}; available: {', '.join(host.models) or 'none'}")
-            child, provider_name, level = host.build(
-                session_id=session_id,
-                description=description,
-                background=background,
-                endpoint=endpoint,
-                effort=effort,
-                permission=permission,
-            )
-            info = {
-                "description": description,
-                "provider": provider_name,
-                "model": child.model,
-                "permission": level,
-                "created_at": _now(),
-            }
-            _write_json(info_path, info)
+        stored = read_agent_info(info_path) if resume else {}
+        if stored is None:
+            raise _AgentError(f"unknown agent id: {session_id}")
+        endpoint = (stored["provider"], stored["model"]) if stored else None
+        if model is not None:
+            endpoint = host.models.get(model)
+            if endpoint is None:
+                raise _AgentError(f"unknown model: {model}; available: {', '.join(host.models) or 'none'}")
+        child, provider_name, level = host.build(
+            session_id=session_id,
+            description=description,
+            background=background,
+            endpoint=endpoint,
+            effort=effort or (stored["effort"] if stored else host.effort),
+            permission=permission or stored.get("permission"),
+        )
+        # Written without ``last`` until this turn ends: a crash leaves the child interrupted.
+        info = {
+            "description": stored.get("description", description),
+            "provider": provider_name,
+            "model": child.model,
+            "effort": child.reasoning_effort,
+            "permission": level,
+            "created_at": stored.get("created_at") or _now(),
+        }
+        _write_json(info_path, info)
     except BaseException:
         child_lock.release()
         raise
@@ -445,7 +441,12 @@ def read_agent_info(path: Path) -> dict[str, Any] | None:
 
     with suppress(OSError, ValueError):
         info = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(info, dict) and all(isinstance(info.get(key), str) for key in _INFO_FIELDS):
+        if (
+            isinstance(info, dict)
+            and all(isinstance(info.get(key), str) for key in _INFO_FIELDS)
+            and "effort" in info
+            and isinstance(info["effort"], str | None)
+        ):
             last = info.get("last")
             if "last" not in info or (
                 isinstance(last, dict) and all(isinstance(last.get(key), str) for key in _LAST_FIELDS)

@@ -130,9 +130,11 @@ class AgentSessionInfo(BaseModel):
     description: str
     provider: str
     model: str
+    # ``None`` leaves effort to the provider.
+    effort: str | None = None
     permission: str
     created_at: str
-    # The last finished turn; absent while the first turn runs and after a crash.
+    # The last finished turn; absent while a turn runs and after a crash.
     last: dict[str, Any] | None = None
 
 
