@@ -16,7 +16,6 @@ from openai.types.responses import ResponseFunctionToolCall, ResponseReasoningIt
 from mycode import Agent
 from mycode.messages import ConversationMessage
 from mycode.providers import (
-    AlibabaAdapter,
     AnthropicAdapter,
     DeepSeekAdapter,
     GoogleGeminiAdapter,
@@ -1939,15 +1938,6 @@ def test_deepseek_none_disables_thinking() -> None:
     assert "reasoning_effort" not in payload
 
 
-def test_alibaba_builds_provider_specific_payload() -> None:
-    payload = AlibabaAdapter()._build_request_payload(request_obj(reasoning_effort="xhigh"))
-
-    assert payload["extra_body"] == {"preserve_thinking": True}
-    assert payload["reasoning_effort"] == "xhigh"
-    assert payload["max_completion_tokens"] == 4096
-    assert "max_tokens" not in payload
-
-
 @pytest.mark.parametrize(
     ("adapter", "field"),
     [
@@ -1955,7 +1945,6 @@ def test_alibaba_builds_provider_specific_payload() -> None:
         pytest.param(DeepSeekAdapter(), "max_tokens", id="deepseek"),
         pytest.param(ZAIAdapter(), "max_tokens", id="zai"),
         pytest.param(OpenRouterAdapter(), "max_completion_tokens", id="openrouter"),
-        pytest.param(AlibabaAdapter(), "max_completion_tokens", id="alibaba"),
     ],
 )
 def test_chat_adapters_send_max_tokens_in_their_wire_field(adapter: OpenAIChatAdapter, field: str) -> None:

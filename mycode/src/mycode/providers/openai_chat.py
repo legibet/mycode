@@ -394,25 +394,6 @@ class ZAIAdapter(OpenAIChatAdapter):
         return payload
 
 
-class AlibabaAdapter(OpenAIChatAdapter):
-    """Alibaba Cloud Model Studio's OpenAI-compatible chat endpoint."""
-
-    provider_id = "alibaba"
-    label = "Alibaba Cloud"
-    default_base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
-    env_api_key_names = ("DASHSCOPE_API_KEY",)
-    default_models = ("qwen3.8-max", "qwen3.8-flash")
-    auto_discoverable = True
-    supports_reasoning_effort = True
-
-    @override
-    def _build_provider_payload_overrides(self, request: ProviderRequest) -> dict[str, Any]:
-        payload: dict[str, Any] = {"extra_body": {"preserve_thinking": True}}
-        if request.reasoning_effort:
-            payload["reasoning_effort"] = request.reasoning_effort
-        return payload
-
-
 class OpenRouterAdapter(OpenAIChatAdapter):
     """OpenRouter's OpenAI-compatible chat endpoint."""
 

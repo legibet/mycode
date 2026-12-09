@@ -72,7 +72,6 @@ Endpoints disagree on which wire field carries this cap, so each adapter sends t
 | `zai`         | `max_tokens`            | only documented field; thinking tokens count inside its budget                                 |
 | `openrouter`  | `max_completion_tokens` | OpenRouter's recommended field; `max_tokens` is deprecated there                               |
 | `xai`         | `max_output_tokens`     | the Responses cap covers reasoning and answer tokens together                                  |
-| `alibaba`     | `max_completion_tokens` | DashScope's `max_tokens` caps the answer only, excluding chain-of-thought                      |
 
 DeepSeek and Z.AI pin the legacy name via `max_tokens_field`. Generic `openai_chat` endpoints send `max_completion_tokens` by default; endpoints that only implement `max_tokens` (Ollama, older llama.cpp, Together, NVIDIA) silently drop it, so set `providers.<name>.legacy_max_tokens` on such providers (see `docs/config.md`).
 
@@ -219,15 +218,6 @@ DeepSeek and Z.AI pin the legacy name via `max_tokens_field`. Generic `openai_ch
 - Accepts `reasoning` and `reasoning_content`; foreign readable thinking uses `reasoning`
 - Same image format as `openai_chat`
 - Same PDF format as `openai_chat`
-
-### `alibaba` — `openai_chat.py`
-
-- SDK: `openai` against Alibaba Cloud Model Studio Chat Completions
-- Base URL: `https://dashscope.aliyuncs.com/compatible-mode/v1`
-- API key env: `DASHSCOPE_API_KEY`
-- Default models: `qwen3.8-max`, `qwen3.8-flash`
-- `supports_reasoning_effort`: true; explicit values pass through unchanged
-- Always sends `preserve_thinking: true`
 
 ### `xai` — `openai_responses.py`
 

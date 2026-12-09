@@ -512,13 +512,6 @@ class TestResolveProvider:
         [
             ("moonshotai", "MOONSHOT_API_KEY", "moonshot-env-key", "kimi-k2-thinking", "kimi-k2-thinking"),
             ("google", "GEMINI_API_KEY", "gemini-env-key", None, get_provider_adapter("google").default_models[0]),
-            (
-                "alibaba",
-                "DASHSCOPE_API_KEY",
-                "dashscope-env-key",
-                None,
-                get_provider_adapter("alibaba").default_models[0],
-            ),
         ],
     )
     def test_accepts_raw_supported_providers(

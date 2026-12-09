@@ -6,7 +6,6 @@ from mycode.providers.anthropic_like import AnthropicAdapter, MiniMaxAdapter, Mo
 from mycode.providers.base import ProviderAdapter
 from mycode.providers.gemini import GoogleGeminiAdapter, GoogleVertexAdapter
 from mycode.providers.openai_chat import (
-    AlibabaAdapter,
     DeepSeekAdapter,
     OpenAIChatAdapter,
     OpenRouterAdapter,
@@ -26,7 +25,6 @@ _PROVIDERS: dict[str, ProviderAdapter] = {
         MoonshotAIAdapter(),
         MiniMaxAdapter(),
         OpenRouterAdapter(),
-        AlibabaAdapter(),
         XAIAdapter(),
         OpenAIChatAdapter(),
     )
@@ -60,7 +58,6 @@ def get_provider_adapter(provider_name: str) -> ProviderAdapter:
 
 
 __all__ = [
-    "AlibabaAdapter",
     "AnthropicAdapter",
     "ProviderAdapter",
     "GoogleGeminiAdapter",

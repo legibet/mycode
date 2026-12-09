@@ -105,8 +105,6 @@ def infer_provider_from_model(model: str) -> str | None:
         return "moonshotai"
     if bare.startswith("minimax-"):
         return "minimax"
-    if bare.startswith(("qwen", "qvq-", "qwq-")):
-        return "alibaba"
     return None
 
 

@@ -28,7 +28,7 @@ mycode/src/mycode/        # SDK package
     anthropic_like.py     # anthropic, moonshotai, minimax
     gemini.py             # google, google_vertex
     openai_responses.py   # openai, xai
-    openai_chat.py        # alibaba, openai_chat, deepseek, zai, openrouter
+    openai_chat.py        # openai_chat, deepseek, zai, openrouter
 
 cli/src/mycode_cli/       # CLI + FastAPI web server
   main.py                 # Typer entrypoint: commands, options, `run` output formats
