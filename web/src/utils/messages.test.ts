@@ -354,7 +354,7 @@ describe("messages", () => {
           type: "tool_result",
           tool_use_id: "call-a",
           output: "Started agent in background: Map the config\nAgent id: call-a",
-          metadata: { agent: "reviewer", session_id: "call-a", background: true },
+          metadata: { session_id: "call-a", background: true },
           is_error: false,
         },
       ],
@@ -388,7 +388,6 @@ describe("messages", () => {
   it("marks a background agent's start card running, then with its job's outcome", () => {
     const running = startCard(buildRenderMessages(agentStart, {}, new Set(["call-a"])));
     expect(running.runtime?.metadata).toEqual({
-      agent: "reviewer",
       session_id: "call-a",
       background: true,
       running: true,
@@ -396,7 +395,6 @@ describe("messages", () => {
 
     const rendered = buildRenderMessages([...agentStart, agentFinished]);
     expect(startCard(rendered).runtime?.metadata).toEqual({
-      agent: "reviewer",
       session_id: "call-a",
       background: true,
       status: "completed",
@@ -428,7 +426,6 @@ describe("messages", () => {
 
   describe("a blocking agent's spend in its turn's stats", () => {
     const agentResult = {
-      agent: "reviewer",
       session_id: "call-a",
       background: false,
       status: "completed",

@@ -64,18 +64,13 @@ def build_system_prompt(
     skills: list[Skill],
     *,
     subagent: bool = False,
-    role: str = "",
 ) -> str:
     """Build the runtime system prompt for the workspace ``cwd`` and its discovered ``skills``.
 
-    With ``subagent`` it frames the prompt for a child agent and places ``role`` ahead of
-    project context.
+    With ``subagent`` it frames the prompt for a child agent.
     """
 
     parts = [_SUBAGENT_PROMPT if subagent else _BASE_PROMPT]
-
-    if role.strip():
-        parts.append(role.strip())
 
     instructions_prompt = load_instructions_prompt(cwd)
     if instructions_prompt:

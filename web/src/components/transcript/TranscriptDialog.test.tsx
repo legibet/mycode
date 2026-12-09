@@ -81,10 +81,10 @@ function childSnapshot(data: Record<string, unknown>) {
   return json({
     session: {
       id: "c1",
-      agent: "reviewer",
       description: "Map the config",
       provider: "anthropic",
       model: "claude-sonnet-5-5",
+      permission: "safe",
       created_at: "2026-11-06T10:00:00+00:00",
     },
     messages: [
@@ -114,7 +114,7 @@ const spawnTurn: ChatMessage[] = [
         type: "tool_use",
         id: "call-s",
         name: "agent",
-        input: { description: "Map the config", prompt: "…", agent: "reviewer" },
+        input: { description: "Map the config", prompt: "…" },
       },
     ],
   },
@@ -124,7 +124,7 @@ const runningCall = (childId: string) => ({
   pending: true,
   output: "",
   finalOutput: null,
-  metadata: { agent: "reviewer", session_id: childId, background: false },
+  metadata: { session_id: childId, background: false },
   isError: false,
 });
 /** The starting call still running. */
@@ -227,7 +227,6 @@ describe("TranscriptDialog", () => {
     });
 
     expect(await screen.findByText("running · 1m 5s")).toBeInTheDocument();
-    expect(screen.getByText("reviewer")).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "Stop" }));
     expect(onStopJob).toHaveBeenCalledWith("job-r");
@@ -276,10 +275,10 @@ describe("TranscriptDialog", () => {
         childSnapshot({
           session: {
             id: "c1",
-            agent: "reviewer",
             description: "Map the config",
             provider: "anthropic",
             model: "claude-sonnet-5-5",
+            permission: "safe",
             created_at: "2026-11-06T10:00:00+00:00",
             last,
           },
@@ -424,10 +423,10 @@ describe("TranscriptDialog", () => {
       "/api/sessions/p1/agents/c2": childSnapshot({
         session: {
           id: "c2",
-          agent: "reviewer",
           description: "Read the docs",
           provider: "anthropic",
           model: "claude-sonnet-5-5",
+          permission: "safe",
           created_at: "2026-11-06T10:00:00+00:00",
         },
       }),

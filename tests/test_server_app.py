@@ -1696,17 +1696,17 @@ async def test_blocking_agent_runs_as_a_child_run_of_the_session(
     [announced, *_] = [event for event in parent_running["pending_events"] if event["type"] == "tool_output"]
     assert (announced["tool_use_id"], announced["metadata"]) == (
         "toolu_agent",
-        {"agent": "general", "session_id": "child_a", "background": False},
+        {"session_id": "child_a", "background": False},
     )
 
     # While its turn runs, the child's snapshot overlays its own run.
     assert running["active_run"]["kind"] == "agent"
     assert running["active_run"]["session_id"] == "s1/child_a"
-    assert {key: running["session"][key] for key in ("id", "agent", "description", "provider")} == {
+    assert {key: running["session"][key] for key in ("id", "description", "provider", "permission")} == {
         "id": "child_a",
-        "agent": "general",
         "description": "Find things",
         "provider": "anthropic",
+        "permission": "safe",
     }
     assert "last" not in running["session"]
     assert [message["role"] for message in running["messages"]] == ["user", "assistant", "user"]
@@ -1785,7 +1785,7 @@ async def test_agent_snapshot_validates_and_finds_the_child(tmp_path: Path, monk
         # Hand-edited, without the fields its readers use.
         edited = app.store.agents_dir("s1") / "child_edited"
         edited.mkdir()
-        (edited / "agent.json").write_text(json.dumps({"agent": "general", "provider": "p", "model": "m"}))
+        (edited / "agent.json").write_text(json.dumps({"description": "d", "provider": "p", "model": "m"}))
         malformed = await app.client.get("/api/sessions/s1/agents/child_edited")
         invalid = await app.client.get("/api/sessions/s1/agents/bad.id")
 
@@ -1904,7 +1904,7 @@ async def test_a_resume_issued_with_a_background_resume_steers_the_same_turn(
 
     [resumed] = [event for event in parent.events if event.get("tool_use_id") == "toolu_more"]
     assert resumed["output"] == "Message delivered to running agent child_a"
-    assert resumed["metadata"] == {"agent": "general", "session_id": "child_a", "steered": True}
+    assert resumed["metadata"] == {"session_id": "child_a", "steered": True}
     # One turn took the prompt: its second request carries it, and its result has the second reply.
     steered = adapter.requests["child_a"][2][-1]
     assert steered["meta"].get("steer") is True

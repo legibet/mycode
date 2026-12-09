@@ -1108,10 +1108,10 @@ def _write_child(
     directory = store.agents_dir("s") / child_id
     directory.mkdir(parents=True)
     info: dict[str, Any] = {
-        "agent": "general",
         "description": description,
         "provider": "anthropic",
         "model": "claude-sonnet-4-6",
+        "permission": "safe",
         "created_at": created_at,
     }
     if last is not None:

@@ -14,9 +14,8 @@ from mycode.agent import Agent
 from mycode.events import CancelledEvent, ErrorEvent, Event
 from mycode.tools import ToolSpec
 from mycode_cli.agent_tool import agent_tool
-from mycode_cli.agents import AgentDefinition, discover_agents
 from mycode_cli.background import BackgroundJobs
-from mycode_cli.config import ResolvedProvider, Settings, find_model, resolve_provider
+from mycode_cli.config import PermissionLevel, ResolvedProvider, Settings, find_model, resolve_provider
 from mycode_cli.permissions import (
     ToolReviewCallback,
     ToolReviewDecision,
@@ -68,7 +67,7 @@ def build_agent(
         system=build_system_prompt(settings.cwd, skills),
         tools=[*DEFAULT_TOOLS, *build_web_tools(settings.web)],
         mcp=mcp,
-        agent=agent_tool(agents.definitions, list(agents.models)) if agents is not None else None,
+        agent=agent_tool(list(agents.models)) if agents is not None else None,
         review=review,
         max_turns=max_turns,
         deps=CliDeps(
@@ -88,46 +87,37 @@ def build_child_agent(
     resolved_provider: ResolvedProvider,
     parent_session_id: str,
     review: ToolReviewCallback | None,
-    definition: AgentDefinition,
     session_id: str,
     description: str,
     background: bool,
     endpoint: tuple[str, str] | None = None,
-    default_endpoint: tuple[str, str] | None = None,
     effort: str | None = None,
+    permission: PermissionLevel | None = None,
     mcp: Sequence[McpServer] = (),
-) -> tuple[Agent, str]:
-    """Build the subagent ``session_id`` of the parent session; return it and its provider name.
+) -> tuple[Agent, str, PermissionLevel]:
+    """Build the subagent ``session_id`` of the parent session; return it, its provider name and permission level.
 
     ``resolved_provider`` and ``review`` are the parent's. The child runs on
-    ``endpoint``, a ``(provider name, model)``, else the model
-    ``definition.model`` names (``ValueError`` when it does not resolve), else
-    ``default_endpoint``, else the parent's model. Its effort is ``effort``,
-    else the parent's, rounded up to one its model accepts
-    (``ResolvedProvider.with_effort_at_least``). It has no ``agent`` tool and
-    no job registry. Its permission is the parent's narrowed by the
-    definition's, in deny mode when it runs in the background, since nobody
-    can answer; of the parent's tools and ``mcp`` servers it gets only those
-    that permission can allow.
+    ``endpoint``, a ``(provider name, model)``, else the parent's model. Its
+    effort is ``effort``, else the parent's, rounded up to one its model
+    accepts (``ResolvedProvider.with_effort_at_least``). It has no ``agent``
+    tool and no job registry. Its permission is the parent's with the level
+    lowered to ``permission``, in deny mode when it runs in the background,
+    since nobody can answer; of the parent's tools and ``mcp`` servers it gets
+    only those that permission can allow.
     """
 
     resolved = resolved_provider
-    if endpoint is None and definition.model is not None:
-        found = find_model(settings, definition.model, prefer=resolved_provider.provider_name)
-        if found is None:
-            raise ValueError(f"model {definition.model!r} of agent {definition.name!r} is not available")
-        endpoint = found
-    endpoint = endpoint or default_endpoint
     if endpoint is not None:
         resolved = resolve_provider(settings, provider_name=endpoint[0], model=endpoint[1])
     resolved = resolved.with_effort_at_least(effort or resolved_provider.reasoning_effort)
 
-    permission = narrow_permission(settings.permission, definition.permission)
+    child_permission = narrow_permission(settings.permission, permission or settings.permission.level)
     if background:
-        permission = replace(permission, mode="deny")
-    tools = usable_tools([*DEFAULT_TOOLS, *build_web_tools(settings.web)], permission, settings.mcp)
+        child_permission = replace(child_permission, mode="deny")
+    tools = usable_tools([*DEFAULT_TOOLS, *build_web_tools(settings.web)], child_permission, settings.mcp)
     # A server's tools share one level, so a server is usable as a whole or not at all.
-    mcp = [server for server in mcp if usable_tools(server.tools, permission, settings.mcp)]
+    mcp = [server for server in mcp if usable_tools(server.tools, child_permission, settings.mcp)]
 
     child_review: ToolReviewCallback | None = None
     if review is not None:
@@ -138,27 +128,21 @@ def build_child_agent(
 
     children = SessionStore(data_dir=store.agents_dir(parent_session_id))
     skills = discover_skills(settings.cwd)
-    system = build_system_prompt(
-        settings.cwd,
-        skills,
-        subagent=True,
-        role=definition.body,
-    )
     agent = _new_agent(
         store=children,
-        settings=replace(settings, permission=permission),
+        settings=replace(settings, permission=child_permission),
         resolved_provider=resolved,
         session_id=session_id,
         skills=skills,
-        system=system,
+        system=build_system_prompt(settings.cwd, skills, subagent=True),
         tools=tools,
         mcp=mcp,
         agent=None,
         review=child_review,
-        max_turns=definition.max_turns,
+        max_turns=None,
         deps=CliDeps(cwd=Path(settings.cwd), tool_output_dir=children.tool_output_dir(session_id), web=settings.web),
     )
-    return agent, resolved.provider_name
+    return agent, resolved.provider_name, child_permission.level
 
 
 def _new_agent(
@@ -232,12 +216,10 @@ class LocalAgentHost:
     session_id: str
     review: ToolReviewCallback | None = None
     mcp: Sequence[McpServer] = ()
-    definitions: list[AgentDefinition] = field(init=False)
     models: dict[str, tuple[str, str]] = field(init=False)
     locks: dict[str, asyncio.Lock] = field(default_factory=dict, init=False)
 
     def __post_init__(self) -> None:
-        self.definitions = discover_agents(self.settings.cwd)
         self.models = {}
         for reference in self.settings.subagent.models:
             # Only models that resolve are offered.
@@ -257,28 +239,27 @@ class LocalAgentHost:
 
     def build(
         self,
-        definition: AgentDefinition,
         *,
         session_id: str,
         description: str,
         background: bool,
         endpoint: tuple[str, str] | None = None,
         effort: str | None = None,
-    ) -> tuple[Agent, str]:
+        permission: PermissionLevel | None = None,
+    ) -> tuple[Agent, str, PermissionLevel]:
         return build_child_agent(
             store=self.store,
             settings=self.settings,
             resolved_provider=self.resolved_provider,
             parent_session_id=self.session_id,
             review=self.review,
-            definition=definition,
             session_id=session_id,
             description=description,
             background=background,
-            endpoint=endpoint,
-            # The first usable model of ``subagent.models``.
-            default_endpoint=next(iter(self.models.values()), None),
+            # Else the first usable model of ``subagent.models``.
+            endpoint=endpoint or next(iter(self.models.values()), None),
             effort=effort,
+            permission=permission,
             mcp=self.mcp,
         )
 

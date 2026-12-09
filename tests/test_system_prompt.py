@@ -224,12 +224,11 @@ def test_uses_compat_global_agents_when_native_is_missing(tmp_path: Path, home: 
     assert "Compat global" in prompt
 
 
-def test_subagent_prompt_places_role_before_project_context_and_cwd(home: Path, workspace: Path) -> None:
+def test_subagent_prompt_frames_the_child_before_project_context_and_cwd(home: Path, workspace: Path) -> None:
     write_file(workspace / "AGENTS.md", "Project rule")
 
-    prompt = build_system_prompt(str(workspace), [], subagent=True, role="Review code changes.")
+    prompt = build_system_prompt(str(workspace), [], subagent=True)
 
-    assert "You are a subagent in mycode" in prompt
+    assert prompt.startswith("You are a subagent in mycode")
     assert "Files are ordered from global to project to cwd" not in prompt
-    assert prompt.index("Review code changes.") < prompt.index("<project_instructions>")
     assert prompt.index("<project_instructions>") < prompt.index("Current working directory:")

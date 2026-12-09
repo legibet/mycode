@@ -84,23 +84,9 @@ The CLI assembles the system prompt from instructions files and discovered skill
 
 ## Subagents
 
-The main agent can hand a self-contained task to a subagent. Subagents follow the session's permission settings, but one running in the background cannot ask for approval, so its calls that need approval are denied.
+The main agent can hand a self-contained task to a subagent. A subagent has the same tools as the main agent and follows the session's permission settings. The main agent can give it a lower permission level, such as `readonly` for research, but never a higher one. A subagent running in the background cannot ask for approval, so its calls that need approval are denied.
 
-The built-in `general` subagent has the same tools as the main agent. Add your own as markdown files in `~/.mycode/agents/` or in `.mycode/agents/` of the project. A file named `general.md` replaces the built-in.
-
-```markdown
----
-description: Reviews a diff for correctness bugs
-model: anthropic/claude-sonnet-5
-permission: readonly
-max_turns: 30
----
-You review code changes. Report bugs with file and line.
-```
-
-`description` is required: it tells the model what the subagent is for. The body is added to the subagent's system prompt. `permission` takes the same values as the config `permission` and can only restrict the session's.
-
-To run subagents on other models, list them in the config. The first is the default for subagents whose definition names no `model`, and the model can pick any of them for each subagent:
+To run subagents on other models, list them in the config. The first is the default, and the model can pick any of them for each subagent:
 
 ```json
 {"subagent": {"models": ["deepseek/deepseek-v4-flash", "anthropic/claude-opus-5"]}}

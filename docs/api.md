@@ -428,7 +428,7 @@ Load a subagent session (`docs/sessions.md`, Subagent sessions) in the shape of 
 
 ```json
 {
-  "session": {"id": "<child id>", "agent": "general", "description": "...", "provider": "...", "model": "...", "created_at": "...", "last": {...}},
+  "session": {"id": "<child id>", "description": "...", "provider": "...", "model": "...", "permission": "...", "created_at": "...", "last": {...}},
   "messages": [...],
   "session_usage": {...},
   "session_cost": {...},

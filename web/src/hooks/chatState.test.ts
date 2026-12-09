@@ -69,7 +69,7 @@ describe("chatReducer", () => {
   });
 
   describe("a running tool's metadata", () => {
-    const named = { agent: "general", session_id: "child-a", background: false };
+    const named = { session_id: "child-a", background: false };
     const agentStart = {
       type: "tool_start" as const,
       tool_call: { id: "call-a", name: "agent", input: { description: "Map", prompt: "…" } },
@@ -129,7 +129,6 @@ describe("chatReducer", () => {
         output: "done",
         is_error: false,
         metadata: {
-          agent: "general",
           session_id: "child-a",
           status: "completed",
           usage: { input_tokens: 40, output_tokens: 4 },

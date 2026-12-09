@@ -41,7 +41,6 @@ cli/src/mycode_cli/       # CLI + FastAPI web server
   codemode.py             # python tool: runs model-written code that calls tools as functions
   attachments.py          # files attached to a user message: what the model gets for each
   agent_tool.py           # agent tool: subagent turns, blocking or background, resume
-  agents.py               # subagent definitions: built-in general + agents/*.md discovery
   config.py               # layered JSON config, config validation, provider resolution, paths
   state.py                # remembered provider/model/effort (~/.mycode/cli.json)
   permissions.py          # tool permission policy + before_tool hook
@@ -93,7 +92,7 @@ Read the relevant doc before related changes.
 | `mycode/src/mycode/providers/*`                                                                              | `docs/providers.md`                           |
 | `cli/src/mycode_cli/main.py` (commands, options, `run` output)                                               | `docs/cli.md`                                 |
 | `cli/src/mycode_cli/tools.py`, `web_tools.py`, `mcp.py`, `codemode.py`, `attachments.py`, `permissions.py`   | `docs/tools.md`                               |
-| `cli/src/mycode_cli/agent_tool.py`, `agents.py`, subagent building in `runtime.py`                           | `docs/subagents.md`                           |
+| `cli/src/mycode_cli/agent_tool.py`, subagent building in `runtime.py`                                        | `docs/subagents.md`                           |
 | `cli/src/mycode_cli/server/**` or any SSE event / route                                                      | `docs/api.md`                                 |
 | `cli/src/mycode_cli/config.py`, `state.py`                                                                   | `docs/config.md`                              |
 | `cli/src/mycode_cli/system_prompt.py` (skills / instructions discovery)                                      | `cli/README.md`                               |

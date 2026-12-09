@@ -31,11 +31,11 @@ from mycode.providers.base import MessageDone, ProviderRequest, ProviderStreamEv
 from mycode.tools import ToolContext, ToolExecutionResult, ToolOutputCallback
 from mycode.usage import Usage
 from mycode_cli.agent_tool import _Summary
-from mycode_cli.agents import AgentDefinition
 from mycode_cli.background import BackgroundJob, BackgroundJobs
 from mycode_cli.config import (
     ModelConfig,
     PermissionConfig,
+    PermissionLevel,
     ProviderConfig,
     ResolvedProvider,
     Settings,
@@ -248,7 +248,6 @@ class TestBlocking:
         assert done.metadata is not None
         assert isinstance(done.metadata.pop("duration_ms"), int)
         assert done.metadata == {
-            "agent": "general",
             "session_id": "child_a",
             "background": False,
             "status": "completed",
@@ -259,7 +258,7 @@ class TestBlocking:
         # The call names its child before the child's first step.
         [announced, *summary] = [event for event in events if isinstance(event, ToolOutputEvent)]
         assert announced == ToolOutputEvent(
-            tool_use_id="call_a", output="", metadata={"agent": "general", "session_id": "child_a", "background": False}
+            tool_use_id="call_a", output="", metadata={"session_id": "child_a", "background": False}
         )
         assert "".join(event.output for event in summary) == "Read notes.txt\nFound it.\n"
 
@@ -268,16 +267,14 @@ class TestBlocking:
         assert prompt == text_block("summarize notes.txt")
         assert "You are a subagent in mycode" in first.system
         assert "agent" not in {tool["name"] for tool in first.tools}
-        parent_tools = {tool["name"]: tool for tool in provider.requests_for("parent")[0].tools}
-        assert "- general: " in parent_tools["agent"]["description"]
 
         assert _children(parent) == ["child_a"]
         info = _info(parent, "child_a")
-        assert {key: info[key] for key in ("agent", "description", "provider", "model")} == {
-            "agent": "general",
+        assert {key: info[key] for key in ("description", "provider", "model", "permission")} == {
             "description": "Read the notes",
             "provider": "openai",
             "model": "gpt-5.5",
+            "permission": "safe",
         }
         assert info["last"]["status"] == "completed"
         assert info["last"]["tool_calls"] == 1
@@ -397,7 +394,7 @@ class TestBlocking:
         assert blocking.metadata is not None
         assert blocking.metadata["session_id"] == "child_a"
         assert background.output == "Started agent in background: Find things\nAgent id: child_b"
-        assert background.metadata == {"agent": "general", "session_id": "child_b", "background": True}
+        assert background.metadata == {"session_id": "child_b", "background": True}
         [block] = jobs.pending
         assert (block["meta"]["job"]["tool_use_id"], block["meta"]["job"]["session_id"]) == (
             "functions.agent:0",
@@ -424,7 +421,7 @@ class TestBackground:
 
         assert result.is_error is False
         assert result.output == "Started agent in background: Find things\nAgent id: child_a"
-        assert result.metadata == {"agent": "general", "session_id": "child_a", "background": True}
+        assert result.metadata == {"session_id": "child_a", "background": True}
         [job] = jobs.jobs
         assert (job.name, job.label, job.session_id, job.pid) == ("agent", "Find things", "child_a", None)
         assert job.info() == {
@@ -648,7 +645,7 @@ class TestResume:
 
         assert result == ToolExecutionResult(
             output="Message delivered to running agent child_a",
-            metadata={"agent": "general", "session_id": "child_a", "steered": True},
+            metadata={"session_id": "child_a", "steered": True},
         )
         steered = provider.requests_for("child_a")[1].messages[-1]
         assert steered["meta"].get("steer") is True
@@ -682,7 +679,7 @@ class TestResume:
         [resumed] = [event for event in events if isinstance(event, ToolDoneEvent) and event.tool_use_id == "call_r"]
         assert (resumed.output, resumed.metadata) == (
             "Message delivered to running agent child_a",
-            {"agent": "general", "session_id": "child_a", "steered": True},
+            {"session_id": "child_a", "steered": True},
         )
         # One turn took the prompt: its second request carries it, and one result follows.
         steered = provider.requests_for("child_a")[2].messages[-1]
@@ -740,22 +737,6 @@ class TestValidation:
 
         assert result == ToolExecutionResult(output=message, is_error=True)
 
-    async def test_unknown_agent_and_unavailable_model_are_errors(self, tmp_path: Path, provider: _Provider) -> None:
-        parent = _parent(tmp_path)
-        host = _host(parent)
-        host.definitions = [*host.definitions, AgentDefinition(name="custom", description="d", model="no-such-model")]
-
-        unknown = await _call_tool(parent, "call_a", agent="nope")
-        unavailable = await _call_tool(parent, "call_b", agent="custom")
-
-        assert unknown == ToolExecutionResult(
-            output="error: unknown agent: nope; available: general, custom", is_error=True
-        )
-        assert unavailable == ToolExecutionResult(
-            output="error: model 'no-such-model' of agent 'custom' is not available", is_error=True
-        )
-        assert _children(parent) == []
-
 
 class TestModelSelection:
     @staticmethod
@@ -798,23 +779,16 @@ class TestModelSelection:
         assert (info["provider"], info["model"]) == ("other", "plain")
         assert [request.model for request in provider.requests_for("child_a")] == ["plain", "plain"]
 
-    async def test_the_first_usable_model_is_the_default_after_the_definitions_own(
-        self, tmp_path: Path, provider: _Provider
-    ) -> None:
+    async def test_the_first_usable_model_is_the_default(self, tmp_path: Path, provider: _Provider) -> None:
         parent = self._parent(tmp_path, ("missing/x", "other/plain"))
-        host = _host(parent)
-        host.definitions = [*host.definitions, AgentDefinition(name="own", description="d", model="openai/gpt-5.5")]
         provider.script("child_a", _text("one"))
-        provider.script("child_b", _text("two"))
 
         await _call_tool(parent, "call_a")
-        await _call_tool(parent, "call_b", agent="own")
 
         assert (_info(parent, "child_a")["provider"], _info(parent, "child_a")["model"]) == ("other", "plain")
-        assert (_info(parent, "child_b")["provider"], _info(parent, "child_b")["model"]) == ("openai", "gpt-5.5")
         spec = parent.tools.get("agent")
         assert spec is not None
-        assert spec.input_schema["properties"]["model"]["description"].endswith("else other/plain.")
+        assert spec.input_schema["properties"]["model"]["description"].endswith("Defaults to other/plain.")
 
     async def test_a_model_outside_the_list_is_an_error(self, tmp_path: Path, provider: _Provider) -> None:
         parent = self._parent(tmp_path, ("other/plain",))
@@ -828,15 +802,10 @@ class TestModelSelection:
 
 
 class TestChildSetup:
-    async def test_a_readonly_deny_definition_has_read_and_bash_only_and_denies_writes(
+    async def test_a_readonly_child_in_deny_mode_has_read_and_bash_only_and_denies_writes(
         self, tmp_path: Path, provider: _Provider
     ) -> None:
-        parent = _parent(tmp_path, permission=PermissionConfig(level="yolo"))
-        host = _host(parent)
-        readonly = AgentDefinition(
-            name="research", description="d", permission=PermissionConfig(level="readonly", mode="deny")
-        )
-        host.definitions = [*host.definitions, readonly]
+        parent = _parent(tmp_path, permission=PermissionConfig(level="yolo", mode="deny"))
         provider.script(
             "child_a",
             _assistant(
@@ -847,7 +816,7 @@ class TestChildSetup:
             _text("nothing changed"),
         )
 
-        result = await _call_tool(parent, "call_e", agent="research")
+        result = await _call_tool(parent, "call_e", permission="readonly")
 
         assert result.output.startswith("nothing changed")
         request = provider.requests_for("child_a")[0]
@@ -859,14 +828,26 @@ class TestChildSetup:
         assert not outputs[2].startswith(PERMISSION_DENIED_OUTPUT)
         assert not (tmp_path / "work" / "made.txt").exists()
 
+    async def test_a_level_above_the_parents_is_lowered_to_it_and_a_resume_keeps_it(
+        self, tmp_path: Path, provider: _Provider
+    ) -> None:
+        parent = _parent(tmp_path, permission=PermissionConfig(level="safe", mode="deny"))
+        provider.script("child_a", _text("one"), _text("two"))
+
+        await _call_tool(parent, "call_a", permission="yolo")
+        await _call_tool(parent, "call_r", resume="child_a", permission="yolo")
+
+        assert _info(parent, "child_a")["permission"] == "safe"
+        tools = [[tool["name"] for tool in request.tools] for request in provider.requests_for("child_a")]
+        assert tools == [["read", "write", "edit", "bash"]] * 2
+
     def test_a_background_child_gets_only_the_tools_its_deny_mode_can_allow(
         self, tmp_path: Path, provider: _Provider
     ) -> None:
         host = _host(_parent(tmp_path, permission=PermissionConfig(level="safe", mode="ask")))
-        general = host.definitions[0]
 
-        blocking, _ = host.build(general, session_id="child_a", description="d", background=False)
-        background, _ = host.build(general, session_id="child_b", description="d", background=True)
+        blocking, _, _ = host.build(session_id="child_a", description="d", background=False)
+        background, _, _ = host.build(session_id="child_b", description="d", background=True)
 
         assert list(blocking.tools) == ["read", "write", "edit", "bash", "webfetch"]
         assert list(background.tools) == ["read", "write", "edit", "bash"]
@@ -894,7 +875,7 @@ class TestChildSetup:
     ) -> None:
         parent = _parent(tmp_path)
         host = _host(parent)
-        child, _ = host.build(host.definitions[0], session_id="child_a", description="d", background=True)
+        child, _, _ = host.build(session_id="child_a", description="d", background=True)
         provider.script("child_a", _text("first"), _text("second"))
 
         async def on_complete(_outcome: ChildOutcome) -> None:
@@ -919,7 +900,7 @@ class TestChildSetup:
         building, proceed = threading.Event(), threading.Event()
         build = host.build
 
-        def slow_build(*args: Any, **kwargs: Any) -> tuple[Agent, str]:
+        def slow_build(*args: Any, **kwargs: Any) -> tuple[Agent, str, PermissionLevel]:
             building.set()
             proceed.wait(5)
             return build(*args, **kwargs)
@@ -943,7 +924,7 @@ class TestChildSetup:
     ) -> None:
         parent = _parent(tmp_path)
         host = _host(parent)
-        child, _ = host.build(host.definitions[0], session_id="child_a", description="d", background=False)
+        child, _, _ = host.build(session_id="child_a", description="d", background=False)
         outcomes: list[ChildOutcome] = []
 
         async def on_complete(outcome: ChildOutcome) -> None:
@@ -971,7 +952,9 @@ class TestChildSetup:
         )
         store = SessionStore(data_dir=tmp_path / "sessions")
 
-        def build(definition: AgentDefinition, effort: str | None = None) -> tuple[Agent, str]:
+        def build(
+            endpoint: tuple[str, str] | None = None, effort: str | None = None
+        ) -> tuple[Agent, str, PermissionLevel]:
             return build_child_agent(
                 store=store,
                 settings=settings,
@@ -979,16 +962,16 @@ class TestChildSetup:
                 resolved_provider=_resolved("low"),
                 parent_session_id="parent",
                 review=None,
-                definition=definition,
                 session_id="child",
                 description="d",
                 background=False,
+                endpoint=endpoint,
                 effort=effort,
             )
 
-        inherited, _ = build(AgentDefinition(name="a", description="d"))
-        raised, _ = build(AgentDefinition(name="a", description="d"), effort="medium")
-        other, other_provider = build(AgentDefinition(name="b", description="d", model="other/plain"), effort="high")
+        inherited, _, _ = build()
+        raised, _, _ = build(effort="medium")
+        other, other_provider, _ = build(("other", "plain"), effort="high")
 
         assert (inherited.model, inherited.reasoning_effort) == ("gpt-5.5", "low")
         assert (raised.model, raised.reasoning_effort) == ("gpt-5.5", "high")

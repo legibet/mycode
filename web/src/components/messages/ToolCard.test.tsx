@@ -158,7 +158,6 @@ describe("ToolCard agent", () => {
         finalOutput:
           'Config loads from **two** files.\n\n[Agent call-a finished. Continue it with resume="call-a".]',
         metadata: {
-          agent: "general",
           session_id: "call-a",
           background: false,
           status: "completed",
@@ -180,7 +179,6 @@ describe("ToolCard agent", () => {
         finalOutput: "partial\nerror: max_turns reached",
         isError: true,
         metadata: {
-          agent: "general",
           session_id: "call-a",
           background: false,
           status: "failed",
@@ -196,7 +194,7 @@ describe("ToolCard agent", () => {
 
   it("opens a background start only once its job has replied, and follows the job in the pill", async () => {
     const user = userEvent.setup();
-    const start = { agent: "general", session_id: "call-a", background: true };
+    const start = { session_id: "call-a", background: true };
     const card = (metadata: Record<string, unknown>) =>
       agent({ finalOutput: "Started agent in background: Map the config", metadata });
     const { rerender } = render(card(start));
@@ -229,7 +227,7 @@ describe("ToolCard agent", () => {
     const { rerender } = render(withLinks(agent({ pending: true, output: "" }), links));
     expect(screen.queryByRole("button", { name: "Open transcript" })).toBeNull();
 
-    const named = { agent: "general", session_id: "child-a", background: false };
+    const named = { session_id: "child-a", background: false };
     rerender(withLinks(agent({ pending: true, output: "Read a.py\n", metadata: named }), links));
     const row = screen.getByRole("button", { name: /Map the config/ });
     expect(row).toHaveAttribute("aria-expanded", "false");

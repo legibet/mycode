@@ -7,7 +7,6 @@ from typing import Any
 
 from mycode import Agent, ToolExecutionResult, ToolSpec
 from mycode.models import resolve_model_metadata
-from mycode_cli.agents import AgentDefinition
 from mycode_cli.config import McpConfig, McpServerConfig, PermissionConfig, ResolvedProvider, Settings
 from mycode_cli.mcp import McpServer
 from mycode_cli.runtime import LocalAgentHost, build_agent, build_child_agent
@@ -87,21 +86,18 @@ def test_the_model_calls_the_tools_of_a_direct_server_itself(tmp_path: Path) -> 
 
 def test_a_child_in_deny_mode_gets_the_servers_its_level_allows(tmp_path: Path) -> None:
     store = SessionStore(data_dir=tmp_path / "sessions")
-    definition = AgentDefinition(
-        name="research", description="d", permission=PermissionConfig(level="standard", mode="deny")
-    )
 
     def child(**options: Any) -> Agent:
-        agent, _ = build_child_agent(
+        agent, _, _ = build_child_agent(
             store=store,
-            settings=_settings(tmp_path, permission=PermissionConfig(level="standard"), **options),
+            settings=_settings(tmp_path, permission=PermissionConfig(level="yolo", mode="deny"), **options),
             resolved_provider=_RESOLVED,
             parent_session_id="parent",
             review=None,
-            definition=definition,
             session_id=f"child-{len(options)}",
             description="look around",
             background=False,
+            permission="standard",
             mcp=_SERVERS,
         )
         return agent

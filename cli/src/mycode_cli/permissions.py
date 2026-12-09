@@ -13,7 +13,7 @@ import json
 import re
 import shlex
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal, NamedTuple
 
@@ -155,11 +155,10 @@ def permission_decision(permission: PermissionConfig, tier: PermissionLevel) -> 
     return permission.mode
 
 
-def narrow_permission(permission: PermissionConfig, limit: PermissionConfig) -> PermissionConfig:
-    """The stricter of the two: the lower level, and ``deny`` when either denies."""
+def narrow_permission(permission: PermissionConfig, level: PermissionLevel) -> PermissionConfig:
+    """``permission`` with its level lowered to ``level`` when that is lower."""
 
-    level = min(permission.level, limit.level, key=_LEVEL_RANK.__getitem__)
-    return PermissionConfig(level=level, mode="deny" if "deny" in (permission.mode, limit.mode) else "ask")
+    return replace(permission, level=min(permission.level, level, key=_LEVEL_RANK.__getitem__))
 
 
 def usable_tools(tools: Sequence[ToolSpec], permission: PermissionConfig, mcp: McpConfig) -> list[ToolSpec]:

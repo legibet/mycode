@@ -225,11 +225,11 @@ export interface SessionResponse<S = SessionSummary | null> {
 /** A subagent's `agent.json`, with its id. */
 export interface AgentSession {
   id: string;
-  /** The agent definition's name. */
-  agent: string;
   description: string;
   provider: string;
   model: string;
+  /** The permission level the agent runs at. */
+  permission: string;
   created_at: string;
   /** The last finished turn; absent while the first runs and after a crash. */
   last?: AgentOutcome & { finished_at: string };

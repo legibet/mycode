@@ -137,7 +137,6 @@ def _agent_metadata(
     *, status: str = "completed", tool_calls: int = 1, duration_ms: int = 1000, cost: float | None = None
 ) -> dict[str, Any]:
     return {
-        "agent": "general",
         "session_id": "1",
         "background": False,
         "status": status,
@@ -508,7 +507,7 @@ class TestTurnRenderer:
                     tool_use_id="2",
                     output="Started agent in background: Scan the tests\nAgent id: 2",
                     is_error=False,
-                    metadata={"agent": "general", "session_id": "2", "background": True},
+                    metadata={"session_id": "2", "background": True},
                 ),
                 UsageEvent(context_tokens=None, turn_cost={"total": 0.01}, turn_usage={}, turn_duration_ms=None),
             ],

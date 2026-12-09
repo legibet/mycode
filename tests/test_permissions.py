@@ -10,7 +10,7 @@ import pytest
 from mycode import Agent, SessionStore, ToolHookContext, tool
 from mycode.providers.base import MessageDone
 from mycode.tools import ToolExecutionResult, ToolSpec
-from mycode_cli.config import McpConfig, McpServerConfig, PermissionConfig, Settings, WebConfig
+from mycode_cli.config import McpConfig, McpServerConfig, PermissionConfig, PermissionLevel, Settings, WebConfig
 from mycode_cli.permissions import (
     PERMISSION_DENIED_BY_USER_OUTPUT,
     PERMISSION_DENIED_OUTPUT,
@@ -67,22 +67,17 @@ def test_permission_decision_uses_level_then_mode() -> None:
 
 
 @pytest.mark.parametrize(
-    ("parent", "limit", "expected"),
+    ("parent", "level", "expected"),
     [
-        (PermissionConfig("standard", "ask"), PermissionConfig("readonly", "ask"), PermissionConfig("readonly", "ask")),
-        (PermissionConfig("safe", "ask"), PermissionConfig("yolo", "ask"), PermissionConfig("safe", "ask")),
-        (PermissionConfig("yolo", "ask"), PermissionConfig("yolo", "deny"), PermissionConfig("yolo", "deny")),
-        (
-            PermissionConfig("readonly", "deny"),
-            PermissionConfig("standard", "ask"),
-            PermissionConfig("readonly", "deny"),
-        ),
+        (PermissionConfig("standard", "ask"), "readonly", PermissionConfig("readonly", "ask")),
+        (PermissionConfig("safe", "ask"), "yolo", PermissionConfig("safe", "ask")),
+        (PermissionConfig("readonly", "deny"), "standard", PermissionConfig("readonly", "deny")),
     ],
 )
 def test_narrow_permission_never_widens(
-    parent: PermissionConfig, limit: PermissionConfig, expected: PermissionConfig
+    parent: PermissionConfig, level: PermissionLevel, expected: PermissionConfig
 ) -> None:
-    assert narrow_permission(parent, limit) == expected
+    assert narrow_permission(parent, level) == expected
 
 
 @pytest.mark.parametrize(

@@ -27,8 +27,8 @@ from mycode.agent import Agent
 from mycode.events import Event, TextEvent, ToolStartEvent, UsageEvent
 from mycode.messages import text_block
 from mycode.tools import ToolContext, ToolExecutionResult, ToolOutputCallback, ToolSpec, tool
-from mycode_cli.agents import AgentDefinition, format_agents
 from mycode_cli.background import BackgroundJob, BackgroundJobs
+from mycode_cli.config import PermissionLevel
 from mycode_cli.sessions import ID_PATTERN, SessionLock, SessionLockedError
 from mycode_cli.workspace import AgentHost, ChildOutcome, ChildTurn, CliDeps
 
@@ -38,7 +38,7 @@ logger = logging.getLogger(__name__)
 AGENT_ID_RE = re.compile(ID_PATTERN)
 AGENT_INFO_FILE = "agent.json"
 # The fields of agent.json, and of its ``last`` outcome, that readers index.
-_INFO_FIELDS = ("agent", "description", "provider", "model", "created_at")
+_INFO_FIELDS = ("description", "provider", "model", "permission", "created_at")
 _LAST_FIELDS = ("status", "finished_at")
 _LOCK_HOLDER = "a subagent turn"
 _SUMMARY_MAX_CHARS = 200
@@ -74,9 +74,9 @@ class _AgentError(Exception):
             "The task. The agent starts with an empty conversation and does not see yours, "
             "so include every detail it needs."
         ),
-        "agent": "Name of the agent to run.",
         "model": "Model to run the agent on.",
         "effort": "Reasoning effort for the task. Defaults to yours.",
+        "permission": "Permission level for the agent, at most yours. Defaults to yours.",
         "background": (
             "Run the agent in the background and return at once. You receive its result when it finishes: "
             "do not poll, and end your turn if nothing else is left to do. A background agent cannot ask "
@@ -94,9 +94,9 @@ async def _agent_tool(
     ctx: ToolContext[CliDeps],
     description: str,
     prompt: str,
-    agent: str = "general",
     model: str | None = None,
     effort: Literal["low", "medium", "high", "xhigh"] | None = None,
+    permission: PermissionLevel | None = None,
     background: bool = False,
     resume: str | None = None,
 ) -> ToolExecutionResult:
@@ -119,7 +119,7 @@ async def _agent_tool(
     await lock.acquire()
     if resume is not None and jobs is not None and (job := jobs.find(resume)) is not None:
         lock.release()
-        return await _steer(host, job, resume, prompt)
+        return _steer(job, resume, prompt)
 
     label = " ".join(description.split())
     # Reading and writing the child's files, its history and system prompt
@@ -129,9 +129,9 @@ async def _agent_tool(
             _setup_child,
             host,
             session_id=session_id,
-            agent_name=agent,
             model=model,
             effort=effort,
+            permission=permission,
             resume=resume is not None,
             description=label,
             background=background,
@@ -151,7 +151,7 @@ async def _agent_tool(
         raise
 
     # Names the child while the call runs; every result carries it too.
-    metadata = {"agent": info["agent"], "session_id": session_id, "background": background}
+    metadata = {"session_id": session_id, "background": background}
     if ctx.emit is not None:
         ctx.emit(metadata=metadata)
     info_path = host.children.session_dir(session_id) / AGENT_INFO_FILE
@@ -205,8 +205,8 @@ async def _agent_tool(
     )
 
 
-def agent_tool(definitions: list[AgentDefinition], models: list[str]) -> ToolSpec:
-    """The ``agent`` tool, its description listing ``definitions``; ``model`` takes one of ``models``, if any."""
+def agent_tool(models: list[str]) -> ToolSpec:
+    """The ``agent`` tool; ``model`` takes one of ``models``, and is absent when there are none."""
 
     properties = dict(_agent_tool.input_schema["properties"])
     model = properties.pop("model")
@@ -214,22 +214,18 @@ def agent_tool(definitions: list[AgentDefinition], models: list[str]) -> ToolSpe
         properties["model"] = {
             "type": "string",
             "enum": models,
-            "description": f"{model['description']} Defaults to the agent's own model, else {models[0]}.",
+            "description": f"{model['description']} Defaults to {models[0]}.",
         }
-    return replace(
-        _agent_tool,
-        description=f"{_DESCRIPTION}\n\nAvailable agents:\n{format_agents(definitions)}",
-        input_schema={**_agent_tool.input_schema, "properties": properties},
-    )
+    return replace(_agent_tool, input_schema={**_agent_tool.input_schema, "properties": properties})
 
 
 def _setup_child(
     host: AgentHost,
     *,
     session_id: str,
-    agent_name: str,
     model: str | None,
     effort: str | None,
+    permission: PermissionLevel | None,
     resume: bool,
     description: str,
     background: bool,
@@ -244,47 +240,40 @@ def _setup_child(
     child_lock = host.children.lock(session_id, _LOCK_HOLDER)
     try:
         info_path = host.children.session_dir(session_id) / AGENT_INFO_FILE
-        definitions = {definition.name: definition for definition in host.definitions}
         if resume:
             info = read_agent_info(info_path)
             if info is None:
                 raise _AgentError(f"unknown agent id: {session_id}")
-            definition = definitions.get(info["agent"])
-            if definition is None:
-                raise _AgentError(f"unknown agent: {info['agent']}")
-            # A resumed child keeps its endpoint; the definition body is the current one.
-            child, _ = host.build(
-                definition,
+            # A resumed child keeps its endpoint and permission level.
+            child, _, _ = host.build(
                 session_id=session_id,
                 description=description,
                 background=background,
                 endpoint=(info["provider"], info["model"]),
+                permission=info["permission"],
             )
             # The previous outcome is gone until this turn ends: a crash leaves the child interrupted.
             if info.pop("last", None) is not None:
                 _write_json(info_path, info)
         else:
-            definition = definitions.get(agent_name)
-            if definition is None:
-                raise _AgentError(f"unknown agent: {agent_name}; available: {', '.join(definitions)}")
             endpoint = None
             if model is not None:
                 endpoint = host.models.get(model)
                 if endpoint is None:
                     raise _AgentError(f"unknown model: {model}; available: {', '.join(host.models) or 'none'}")
-            child, provider_name = host.build(
-                definition,
+            child, provider_name, level = host.build(
                 session_id=session_id,
                 description=description,
                 background=background,
                 endpoint=endpoint,
                 effort=effort,
+                permission=permission,
             )
             info = {
-                "agent": definition.name,
                 "description": description,
                 "provider": provider_name,
                 "model": child.model,
+                "permission": level,
                 "created_at": _now(),
             }
             _write_json(info_path, info)
@@ -302,16 +291,15 @@ def _release_setup(setup: asyncio.Future[tuple[SessionLock, Agent, dict[str, Any
     lock.release()
 
 
-async def _steer(host: AgentHost, job: BackgroundJob, session_id: str, prompt: str) -> ToolExecutionResult:
+def _steer(job: BackgroundJob, session_id: str, prompt: str) -> ToolExecutionResult:
     """Hand ``prompt`` to the running background child ``session_id``."""
 
     assert job.steer is not None
     if not job.steer(prompt):
         return _error(f"agent {session_id} is finishing; wait for its result, then resume it")
-    info = await asyncio.to_thread(read_agent_info, host.children.session_dir(session_id) / AGENT_INFO_FILE)
     return ToolExecutionResult(
         output=f"Message delivered to running agent {session_id}",
-        metadata={"agent": info["agent"] if info else None, "session_id": session_id, "steered": True},
+        metadata={"session_id": session_id, "steered": True},
     )
 
 

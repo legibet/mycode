@@ -12,12 +12,11 @@ from mycode.events import CancelledEvent, ErrorEvent, Event
 from mycode.messages import ConversationMessage, flatten_message_text
 from mycode.usage import Cost, Usage
 from mycode_cli.background import BackgroundJobs
-from mycode_cli.config import WebConfig
+from mycode_cli.config import PermissionLevel, WebConfig
 from mycode_cli.sessions import SessionStore, sum_session_totals
 
 if TYPE_CHECKING:
     from mycode.agent import Agent
-    from mycode_cli.agents import AgentDefinition
 
 ChildStatus = Literal["completed", "failed", "cancelled"]
 
@@ -29,7 +28,7 @@ class ChildOutcome:
     status: ChildStatus
     # The text of the turn's last assistant message.
     text: str
-    # Why the turn did not complete: ``cancelled``, ``max_turns reached``, a provider error.
+    # Why the turn did not complete: ``cancelled`` or a provider error.
     error: str | None
     tool_calls: int
     duration_ms: int
@@ -137,7 +136,6 @@ OnChildComplete = Callable[[ChildOutcome], Awaitable[None]]
 class AgentHost(Protocol):
     """Builds and runs the subagents of one parent agent for the ``agent`` tool."""
 
-    definitions: list[AgentDefinition]
     # The models a call may choose, the first being the default: model reference -> ``(provider name, model)``.
     models: dict[str, tuple[str, str]]
     # Serializes the turns of each child session in this process.
@@ -150,20 +148,22 @@ class AgentHost(Protocol):
 
     def build(
         self,
-        definition: AgentDefinition,
         *,
         session_id: str,
         description: str,
         background: bool,
         endpoint: tuple[str, str] | None = None,
         effort: str | None = None,
-    ) -> tuple[Agent, str]:
-        """Build the child agent for ``session_id``, loading its history; return it and its provider name.
+        permission: PermissionLevel | None = None,
+    ) -> tuple[Agent, str, PermissionLevel]:
+        """Build the child agent for ``session_id``, loading its history; return it, its provider name and
+        permission level.
 
         ``endpoint`` is the ``(provider name, model)`` to run on: the one a
-        resumed child keeps, or the model the call chose; otherwise the
-        definition's model, the first of ``models``, or the parent's is used.
-        ``effort``, else the parent's, is rounded up to one that model accepts.
+        resumed child keeps, or the model the call chose; otherwise the first
+        of ``models``, or the parent's, is used. ``effort``, else the parent's,
+        is rounded up to one that model accepts. The child runs at the
+        ``permission`` level, at most the parent's, and at the parent's by default.
         Raises ``ValueError`` when the model does not resolve.
         """
         ...

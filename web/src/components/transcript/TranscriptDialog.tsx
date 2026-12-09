@@ -147,7 +147,6 @@ function AgentView({
   const job = jobs.find((item) => item.name === "agent" && item.session_id === childId);
   // The call that started the child names it until the child loads.
   const description = agent.session?.description ?? asString(calls[0]?.input["description"]);
-  const name = agent.session?.agent ?? asString(calls[0]?.input["agent"]);
   const last = agent.session?.last;
 
   // A child with no run and no finished turn is still starting while a call
@@ -192,8 +191,7 @@ function AgentView({
               {description || "Agent"}
             </h2>
           </div>
-          <div className="mt-0.5 flex h-4.5 min-w-0 items-center gap-1.5 pl-5 text-2xs text-muted-foreground">
-            {name && <span className="shrink-0 font-mono">{name}</span>}
+          <div className="mt-0.5 flex h-4.5 min-w-0 items-center pl-5 text-2xs text-muted-foreground">
             {status}
           </div>
         </div>

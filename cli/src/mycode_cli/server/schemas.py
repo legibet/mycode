@@ -127,10 +127,10 @@ class AgentSessionInfo(BaseModel):
     """The ``session`` of a subagent snapshot, read from the child's ``agent.json``."""
 
     id: str
-    agent: str
     description: str
     provider: str
     model: str
+    permission: str
     created_at: str
     # The last finished turn; absent while the first turn runs and after a crash.
     last: dict[str, Any] | None = None
