@@ -62,7 +62,7 @@ ContinueOption = Annotated[bool, typer.Option("--continue", "-c", help="Resume t
 OutputFormat = Literal["text", "json", "jsonl"]
 
 
-async def resolve_session_id(
+async def _resolve_session_id(
     *,
     store: SessionStore,
     cwd: str,
@@ -278,7 +278,7 @@ def _bootstrap(
         reasoning_effort = state.effort_for(resolved_provider)
     resolved_provider = resolved_provider.with_reasoning_effort(reasoning_effort)
     session_id = asyncio.run(
-        resolve_session_id(store=store, cwd=settings.cwd, requested_session_id=session, continue_last=continue_last)
+        _resolve_session_id(store=store, cwd=settings.cwd, requested_session_id=session, continue_last=continue_last)
     )
     return _BootstrapContext(
         store=store,

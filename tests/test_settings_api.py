@@ -9,6 +9,7 @@ settings write-normalisation edge cases that aren't already tested via
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -35,8 +36,9 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 @pytest.fixture
-def client() -> TestClient:
-    return TestClient(create_api_app())
+def client() -> Iterator[TestClient]:
+    with TestClient(create_api_app()) as client:
+        yield client
 
 
 def _write_config(home: Path, payload: dict[str, object]) -> None:
@@ -46,31 +48,39 @@ def _write_config(home: Path, payload: dict[str, object]) -> None:
 
 
 class TestSettingsApi:
-    def test_web_keys_are_masked_and_round_trip_without_revealing_secrets(
+    def test_masks_secrets_reports_env_presence_and_preserves_keys_on_save(
         self,
         client: TestClient,
         home: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "set")
         monkeypatch.setenv("EXA_API_KEY", "set")
         _write_config(
             home,
             {
+                "providers": {
+                    "anthropic": {"type": "anthropic", "api_key": "sk-secret"},
+                    "router": {"type": "openrouter", "api_key": "${MY_CUSTOM_KEY}"},
+                },
                 "web": {
                     "fetch": "exa",
                     "search": "tavily",
                     "exa": {"api_key": "exa-secret"},
                     "tavily": {"api_key": "${TAVILY_CUSTOM_KEY}"},
-                }
+                },
             },
         )
 
         body = client.get("/api/settings").json()
+        assert body["config"]["providers"]["anthropic"]["api_key"] is None
+        assert body["config"]["providers"]["anthropic"]["api_key_saved"] is True
+        assert body["config"]["providers"]["router"]["api_key"] == "${MY_CUSTOM_KEY}"
+        assert body["config"]["providers"]["router"]["api_key_saved"] is False
         assert body["config"]["web"]["exa"] == {"api_key": None, "api_key_saved": True}
-        assert body["config"]["web"]["tavily"] == {
-            "api_key": "${TAVILY_CUSTOM_KEY}",
-            "api_key_saved": False,
-        }
+        assert body["config"]["web"]["tavily"] == {"api_key": "${TAVILY_CUSTOM_KEY}", "api_key_saved": False}
+        assert body["env"]["ANTHROPIC_API_KEY"] is True
+        assert body["env"]["MY_CUSTOM_KEY"] is False
         assert body["env"]["EXA_API_KEY"] is True
         assert body["env"]["TAVILY_CUSTOM_KEY"] is False
 
@@ -78,17 +88,23 @@ class TestSettingsApi:
             "/api/settings",
             json={
                 "config": {
+                    "providers": {
+                        "anthropic": {"type": "anthropic", "api_key": None},
+                        "router": {"type": "openrouter", "api_key": None},
+                    },
                     "web": {
                         "fetch": "exa",
                         "search": "off",
                         "exa": {"api_key": None},
                         "tavily": {"api_key": None},
-                    }
+                    },
                 }
             },
         )
         assert response.status_code == 200
         on_disk = json.loads((home / "config.json").read_text(encoding="utf-8"))
+        assert on_disk["providers"]["anthropic"]["api_key"] == "sk-secret"
+        assert on_disk["providers"]["router"]["api_key"] == "${MY_CUSTOM_KEY}"
         assert on_disk["web"] == {
             "fetch": "exa",
             "search": "off",
@@ -100,32 +116,6 @@ class TestSettingsApi:
         body = client.get("/api/settings").json()
         assert body["exists"] is False
         assert body["config"] == {}
-
-    def test_get_masks_secret_and_preserves_env_ref(
-        self, client: TestClient, home: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("ANTHROPIC_API_KEY", "set")
-        _write_config(
-            home,
-            {
-                "providers": {
-                    "anthropic": {"type": "anthropic", "api_key": "sk-secret"},
-                    "router": {"type": "openrouter", "api_key": "${MY_CUSTOM_KEY}"},
-                }
-            },
-        )
-
-        body = client.get("/api/settings").json()
-        anthropic = body["config"]["providers"]["anthropic"]
-        router = body["config"]["providers"]["router"]
-        env = body["env"]
-
-        assert anthropic["api_key"] is None
-        assert anthropic["api_key_saved"] is True
-        assert router["api_key"] == "${MY_CUSTOM_KEY}"
-        assert router["api_key_saved"] is False
-        assert env["ANTHROPIC_API_KEY"] is True
-        assert env["MY_CUSTOM_KEY"] is False
 
     @pytest.mark.parametrize(
         ("entry", "expected"),
@@ -157,7 +147,7 @@ class TestSettingsApi:
         on_disk = json.loads((home / "config.json").read_text(encoding="utf-8"))
         assert on_disk.get(section, {}).get(provider, {}).get("api_key") == expected
 
-    def test_put_normalizes_ui_config_for_storage(self, client: TestClient, home: Path) -> None:
+    def test_presents_model_map_as_list_and_overrides_while_storing_map(self, client: TestClient, home: Path) -> None:
         response = client.put(
             "/api/settings",
             json={
@@ -201,23 +191,8 @@ class TestSettingsApi:
     @pytest.mark.parametrize(
         ("config", "error"),
         [
-            ({"providers": "anthropic"}, "providers must be an object"),
-            ({"providers": []}, "providers must be an object"),
+            ({"providers": {"weird": {"type": "not-a-real-provider"}}}, "unsupported type"),
             ({"compact_threshold": float("nan")}, "compact_threshold"),
-            ({"providers": {"weird": {"type": "not-a-real-provider"}}}, "unsupported"),
-            (
-                {"providers": {"custom": {"type": "openai_chat", "supports_reasoning_effort": "yes"}}},
-                "supports_reasoning_effort",
-            ),
-            (
-                {"providers": {"custom": {"type": "openai_chat", "legacy_max_tokens": "yes"}}},
-                "legacy_max_tokens",
-            ),
-            (
-                {"providers": {"openai": {"models": {"gpt-5": {"context_window": "128000"}}}}},
-                "context_window",
-            ),
-            ({"web": {"search": "google"}}, "web.search"),
         ],
     )
     def test_put_rejects_invalid_input(

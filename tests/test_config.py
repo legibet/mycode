@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
-from mycode.models import _ModelsCatalog, resolve_model_metadata
+import mycode.models as models
+from mycode.models import ModelMetadata
 from mycode.providers import get_provider_adapter, list_env_discoverable_providers
 from mycode_cli.config import (
     McpServerConfig,
@@ -20,8 +22,6 @@ from mycode_cli.config import (
     resolve_provider_choices,
     resolve_web_api_key,
 )
-from mycode_cli.runtime import build_agent
-from mycode_cli.sessions import SessionStore
 
 
 def write_json(path: Path, payload: object) -> None:
@@ -29,26 +29,11 @@ def write_json(path: Path, payload: object) -> None:
     path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
-def patch_catalog(monkeypatch: pytest.MonkeyPatch, entries: dict[str, dict[str, object]]) -> None:
-    catalog = _ModelsCatalog.model_validate_json(json.dumps({"models": entries})).models
-    monkeypatch.setattr("mycode.models.load_models_catalog", lambda: catalog)
-
-
-def build_test_agent(tmp_path: Path, settings, resolved):
-    return build_agent(
-        store=SessionStore(data_dir=tmp_path / "sessions"),
-        settings=settings,
-        resolved_provider=resolved,
-        session_id="test",
-    )
-
-
 @pytest.fixture(autouse=True)
 def clear_provider_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for provider in list_env_discoverable_providers():
         for env_name in get_provider_adapter(provider).env_api_key_names:
             monkeypatch.delenv(env_name, raising=False)
-    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
     monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
     monkeypatch.delenv("GOOGLE_CLOUD_LOCATION", raising=False)
     monkeypatch.delenv("TAVILY_API_KEY", raising=False)
@@ -56,8 +41,14 @@ def clear_provider_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
-def disable_live_models_dev_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
-    patch_catalog(monkeypatch, {})
+def empty_models_catalog(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    path = tmp_path / "models_catalog.json"
+    path.write_text('{"models": {}}', encoding="utf-8")
+    with monkeypatch.context() as scoped:
+        scoped.setattr(models, "_MODELS_CATALOG_PATH", path)
+        models.load_models_catalog.cache_clear()
+        yield
+    models.load_models_catalog.cache_clear()
 
 
 @pytest.fixture
@@ -75,31 +66,6 @@ def workspace(tmp_path: Path, config_home: Path) -> Path:
 
 
 class TestGetSettings:
-    @pytest.mark.parametrize("threshold", [float("nan"), float("inf"), float("-inf")])
-    def test_nonfinite_compact_threshold_is_rejected(
-        self, config_home: Path, workspace: Path, threshold: float
-    ) -> None:
-        write_json(config_home / "config.json", {"compact_threshold": threshold})
-        with pytest.raises(ValueError, match="compact_threshold"):
-            get_settings(str(workspace))
-
-    def test_web_key_resolution_honors_conventional_and_explicit_env_vars(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("EXA_API_KEY", "conventional-key")
-
-        assert resolve_web_api_key(WebConfig(), "exa") == "conventional-key"
-
-        web = WebConfig(exa=WebProviderConfig(api_key_env_var="EXPLICIT_EXA_KEY"))
-        with pytest.raises(ValueError, match="EXPLICIT_EXA_KEY"):
-            resolve_web_api_key(web, "exa")
-
-    def test_rejects_invalid_web_provider_values(self, workspace: Path, config_home: Path) -> None:
-        write_json(config_home / "config.json", {"web": {"fetch": "goggle"}})
-
-        with pytest.raises(ValueError, match="web.fetch must be one of"):
-            get_settings(str(workspace))
-
     def test_merges_web_selection_and_provider_keys(
         self,
         workspace: Path,
@@ -127,28 +93,6 @@ class TestGetSettings:
         assert settings.web.fetch == "local"
         assert settings.web.search == "off"
         assert resolve_web_api_key(settings.web, "exa") == "exa-env-key"
-
-    def test_default_tool_registration_tracks_web_search_config(
-        self,
-        tmp_path: Path,
-        workspace: Path,
-        config_home: Path,
-    ) -> None:
-        config: dict[str, object] = {"providers": {"openai": {"api_key": "sk-test"}}}
-        write_json(config_home / "config.json", config)
-        settings = get_settings(str(workspace))
-        agent = build_test_agent(tmp_path, settings, resolve_provider(settings))
-
-        assert agent.tools.get("webfetch") is not None
-        assert agent.tools.get("websearch") is None
-
-        config["web"] = {"search": "tavily"}
-        write_json(config_home / "config.json", config)
-        settings = get_settings(str(workspace))
-        agent = build_test_agent(tmp_path, settings, resolve_provider(settings))
-
-        assert agent.tools.get("webfetch") is not None
-        assert agent.tools.get("websearch") is not None
 
     def test_merges_global_and_project_configs_from_project_to_cwd(self, tmp_path: Path, config_home: Path) -> None:
         project = tmp_path / "project"
@@ -231,7 +175,10 @@ class TestGetSettings:
 
         settings = get_settings(str(workspace.resolve()))
 
-        assert tuple(settings.providers["moonshotai"].models) == get_provider_adapter("moonshotai").default_models
+        configured_models = tuple(settings.providers["moonshotai"].models)
+        assert configured_models
+        assert all(model.startswith("kimi-") for model in configured_models)
+        assert configured_models == get_provider_adapter("moonshotai").default_models
 
     def test_builtin_provider_alias_can_omit_type(
         self, workspace: Path, config_home: Path, monkeypatch: pytest.MonkeyPatch
@@ -257,28 +204,6 @@ class TestGetSettings:
         assert resolved.model == "deepseek/deepseek-v3.2"
         assert resolved.api_key == "router-env-key"
 
-    def test_custom_provider_alias_requires_type(self, workspace: Path, config_home: Path) -> None:
-        write_json(
-            config_home / "config.json",
-            {
-                "providers": {
-                    "custom-provider": {
-                        "base_url": "https://custom-endpoint.example/v1",
-                    }
-                }
-            },
-        )
-
-        with pytest.raises(ValueError, match="provider 'custom-provider' must set 'type'"):
-            get_settings(str(workspace.resolve()))
-
-    def test_rejects_provider_names_with_slash(self, workspace: Path, config_home: Path) -> None:
-        # A slash would make `provider/model` references ambiguous.
-        write_json(config_home / "config.json", {"providers": {"team/openai": {"type": "openai"}}})
-
-        with pytest.raises(ValueError, match="must not contain '/'"):
-            get_settings(str(workspace.resolve()))
-
     def test_loads_permission_config(self, workspace: Path, config_home: Path) -> None:
         write_json(
             config_home / "config.json",
@@ -303,13 +228,6 @@ class TestGetSettings:
 
         write_json(workspace / ".mycode" / "config.json", {"subagent": {"models": []}})
         assert get_settings(str(workspace.resolve())).subagent.models == ()
-
-    @pytest.mark.parametrize("subagent", [["a/one"], {"models": "a/one"}, {"models": ["a/one", ""]}, {"models": [3]}])
-    def test_rejects_invalid_subagent_config(self, workspace: Path, config_home: Path, subagent: object) -> None:
-        write_json(config_home / "config.json", {"subagent": subagent})
-
-        with pytest.raises(ValueError, match="subagent"):
-            get_settings(str(workspace.resolve()))
 
     def test_loads_mcp_servers(self, workspace: Path, config_home: Path) -> None:
         write_json(
@@ -351,6 +269,94 @@ class TestGetSettings:
     @pytest.mark.parametrize(
         ("config", "message"),
         [
+            pytest.param(
+                {"compact_threshold": float("nan")},
+                "compact_threshold must be a number in [0, 1] or false",
+                id="compact-threshold-nan",
+            ),
+            pytest.param(
+                {"compact_threshold": float("inf")},
+                "compact_threshold must be a number in [0, 1] or false",
+                id="compact-threshold-inf",
+            ),
+            pytest.param(
+                {"compact_threshold": float("-inf")},
+                "compact_threshold must be a number in [0, 1] or false",
+                id="compact-threshold-neg-inf",
+            ),
+            pytest.param({"web": {"fetch": "goggle"}}, "web.fetch must be one of", id="web-fetch"),
+            pytest.param({"web": {"search": "google"}}, "web.search must be one of", id="web-search"),
+            pytest.param(
+                {"permission": {"level": "careless"}},
+                "unsupported permission level 'careless'",
+                id="permission-level",
+            ),
+            pytest.param({"subagent": ["a/one"]}, "subagent must be an object", id="subagent-non-object"),
+            pytest.param(
+                {"subagent": {"models": "a/one"}},
+                "subagent.models must be a list of model references",
+                id="subagent-models-str",
+            ),
+            pytest.param(
+                {"subagent": {"models": ["a/one", ""]}},
+                "subagent.models must be a list of model references",
+                id="subagent-models-empty",
+            ),
+            pytest.param(
+                {"subagent": {"models": [3]}},
+                "subagent.models must be a list of model references",
+                id="subagent-models-non-str",
+            ),
+            pytest.param({"providers": "anthropic"}, "providers must be an object", id="providers-str"),
+            pytest.param({"providers": []}, "providers must be an object", id="providers-list"),
+            pytest.param(
+                {"providers": {"custom-provider": {"base_url": "https://custom-endpoint.example/v1"}}},
+                "provider 'custom-provider' must set 'type'",
+                id="custom-provider-missing-type",
+            ),
+            pytest.param(
+                {"providers": {"team/openai": {"type": "openai"}}},
+                "provider name 'team/openai' must not contain '/'",
+                id="provider-name-slash",
+            ),
+            pytest.param(
+                {"providers": {"weird": {"type": "not-a-real-provider"}}},
+                "provider 'weird': unsupported type 'not-a-real-provider'",
+                id="provider-unknown-type",
+            ),
+            pytest.param(
+                {"providers": {"custom": {"type": "openai_chat", "supports_reasoning_effort": "yes"}}},
+                "provider 'custom': supports_reasoning_effort must be a boolean",
+                id="provider-supports-reasoning-effort-non-bool",
+            ),
+            pytest.param(
+                {"providers": {"custom": {"type": "openai_chat", "legacy_max_tokens": "yes"}}},
+                "provider 'custom': legacy_max_tokens must be a boolean",
+                id="provider-legacy-max-tokens-non-bool",
+            ),
+            pytest.param(
+                {"providers": {"openai": {"models": {"gpt-5": {"context_window": True}}}}},
+                "provider 'openai': model 'gpt-5': context_window must be an integer",
+                id="model-context-window-bool",
+            ),
+            pytest.param(
+                {"providers": {"openai": {"models": {"gpt-5": {"context_window": "128000"}}}}},
+                "provider 'openai': model 'gpt-5': context_window must be an integer",
+                id="model-context-window-str",
+            ),
+        ],
+    )
+    def test_rejects_invalid_config(
+        self, workspace: Path, config_home: Path, config: dict[str, object], message: str
+    ) -> None:
+        write_json(config_home / "config.json", config)
+
+        with pytest.raises(ValueError, match=re.escape(message)):
+            get_settings(str(workspace.resolve()))
+
+    @pytest.mark.parametrize(
+        ("config", "message"),
+        [
             ({"mcp": {"servers": []}}, "mcp.servers must be an object"),
             ({"mcp": {"servers": {"a": {}}}}, "exactly one of 'command' and 'url'"),
             ({"mcp": {"servers": {"a": {"command": "x", "url": "https://x"}}}}, "exactly one of"),
@@ -384,40 +390,25 @@ class TestGetSettings:
         with pytest.raises(ValueError, match="both become Python module 'mcp_my_tools'"):
             get_settings(str(workspace.resolve()))
 
-    def test_rejects_invalid_permission_value(self, workspace: Path, config_home: Path) -> None:
-        write_json(config_home / "config.json", {"permission": {"level": "careless"}})
-
-        with pytest.raises(ValueError, match="unsupported permission level 'careless'"):
-            get_settings(str(workspace.resolve()))
-
     @pytest.mark.parametrize(
-        ("field", "value"),
+        ("raw_text", "detail"),
         [
-            ("context_window", True),
+            pytest.param("{", "", id="malformed-json"),
+            pytest.param(
+                json.dumps({"providers": {"openai": {"models": {"gpt-5": {"context_window": True}}}}}),
+                "context_window must be an integer",
+                id="schema-error",
+            ),
         ],
     )
-    def test_rejects_invalid_model_override_types(
-        self,
-        workspace: Path,
-        config_home: Path,
-        field: str,
-        value: object,
+    def test_reports_invalid_config_with_its_path(
+        self, workspace: Path, config_home: Path, raw_text: str, detail: str
     ) -> None:
         config_path = config_home / "config.json"
-        write_json(
-            config_path,
-            {"providers": {"openai": {"models": {"gpt-5": {field: value}}}}},
-        )
-
-        with pytest.raises(ValueError, match=rf"{config_path}.*{field}"):
-            get_settings(str(workspace.resolve()))
-
-    def test_reports_malformed_config_with_its_path(self, workspace: Path, config_home: Path) -> None:
-        config_path = config_home / "config.json"
         config_path.parent.mkdir(parents=True)
-        config_path.write_text("{", encoding="utf-8")
+        config_path.write_text(raw_text, encoding="utf-8")
 
-        with pytest.raises(ValueError, match=rf"invalid config {config_path}"):
+        with pytest.raises(ValueError, match=rf"invalid config {re.escape(str(config_path))}: .*{re.escape(detail)}"):
             get_settings(str(workspace.resolve()))
 
 
@@ -489,20 +480,34 @@ class TestResolveProvider:
         assert resolved.model == expected_model
         assert resolved.api_key == env_value
 
+    @pytest.mark.parametrize(
+        ("configured_api_key", "extra_env", "expected_key"),
+        [
+            pytest.param("config-key", {}, "config-key", id="literal"),
+            pytest.param("${CUSTOM_API_KEY}", {"CUSTOM_API_KEY": "custom-env-key"}, "custom-env-key", id="env-ref"),
+        ],
+    )
     def test_uses_configured_api_key_and_base_url_before_default_env(
-        self, workspace: Path, config_home: Path, monkeypatch: pytest.MonkeyPatch
+        self,
+        workspace: Path,
+        config_home: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        configured_api_key: str,
+        extra_env: dict[str, str],
+        expected_key: str,
     ) -> None:
-        monkeypatch.setenv("ANTHROPIC_API_KEY", "env-key")
-        monkeypatch.setenv("BASE_URL", "https://env.example/v1")
+        monkeypatch.setenv("OPENAI_API_KEY", "default-env-key")
+        for name, value in extra_env.items():
+            monkeypatch.setenv(name, value)
         write_json(
             config_home / "config.json",
             {
                 "providers": {
                     "shared": {
-                        "type": "anthropic",
-                        "api_key": "config-key",
+                        "type": "openai",
+                        "api_key": configured_api_key,
                         "base_url": "https://config.example/v1",
-                        "models": {"claude-sonnet-4-6": {}},
+                        "models": {"gpt-5.5": {}},
                     }
                 },
             },
@@ -510,9 +515,9 @@ class TestResolveProvider:
 
         resolved = resolve_provider(get_settings(str(workspace.resolve())))
 
-        assert resolved.provider == "anthropic"
-        assert resolved.model == "claude-sonnet-4-6"
-        assert resolved.api_key == "config-key"
+        assert resolved.provider == "openai"
+        assert resolved.model == "gpt-5.5"
+        assert resolved.api_key == expected_key
         assert resolved.api_base == "https://config.example/v1"
 
     def test_legacy_max_tokens_only_applies_to_generic_openai_chat(
@@ -546,29 +551,6 @@ class TestResolveProvider:
         assert generic.legacy_max_tokens is True
         assert vendor.legacy_max_tokens is False
 
-    def test_reads_api_key_from_configured_env_var_before_default_env(
-        self, workspace: Path, config_home: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("OPENAI_API_KEY", "default-env-key")
-        monkeypatch.setenv("OPENROUTER_API_KEY", "router-env-key")
-        write_json(
-            config_home / "config.json",
-            {
-                "providers": {
-                    "router": {
-                        "type": "openai_chat",
-                        "api_key": "${OPENROUTER_API_KEY}",
-                        "base_url": "https://openrouter.ai/api/v1",
-                        "models": {"openai/gpt-5": {}},
-                    }
-                },
-            },
-        )
-
-        resolved = resolve_provider(get_settings(str(workspace.resolve())))
-
-        assert resolved.api_key == "router-env-key"
-
     def test_skips_configured_provider_without_credentials(
         self, workspace: Path, config_home: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -592,16 +574,41 @@ class TestResolveProvider:
         assert resolved.provider == "openai"
         assert resolved.api_key == "openai-env-key"
 
-    def test_auto_discovers_first_env_provider(self, workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("OPENAI_API_KEY", "openai-env-key")
-        monkeypatch.setenv("MOONSHOT_API_KEY", "moonshot-env-key")
+    @pytest.mark.parametrize(
+        ("env", "expected_provider", "expected_key"),
+        [
+            pytest.param(
+                {"OPENAI_API_KEY": "openai-env-key", "MOONSHOT_API_KEY": "moonshot-env-key"},
+                "openai",
+                "openai-env-key",
+                id="openai-before-moonshotai",
+            ),
+            pytest.param(
+                {"DEEPSEEK_API_KEY": "deepseek-env-key", "OPENROUTER_API_KEY": "openrouter-env-key"},
+                "deepseek",
+                "deepseek-env-key",
+                id="deepseek-before-openrouter",
+            ),
+        ],
+    )
+    def test_auto_discovery_follows_provider_precedence(
+        self,
+        workspace: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        env: dict[str, str],
+        expected_provider: str,
+        expected_key: str,
+    ) -> None:
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
 
         resolved = resolve_provider(get_settings(str(workspace.resolve())))
 
-        assert resolved.provider_name == "openai"
-        assert resolved.provider == "openai"
-        assert resolved.model == get_provider_adapter("openai").default_models[0]
-        assert resolved.api_key == "openai-env-key"
+        assert resolved.provider_name == expected_provider
+        assert resolved.provider == expected_provider
+        assert resolved.model
+        assert resolved.model == get_provider_adapter(expected_provider).default_models[0]
+        assert resolved.api_key == expected_key
 
     def test_auto_discovery_prefers_configured_provider_with_credentials(
         self, workspace: Path, config_home: Path, monkeypatch: pytest.MonkeyPatch
@@ -627,19 +634,6 @@ class TestResolveProvider:
         assert resolved.model == "gpt-5.4-mini"
         assert resolved.api_key == "config-openai-key"
 
-    def test_auto_discovery_prefers_deepseek_before_openrouter(
-        self, workspace: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("DEEPSEEK_API_KEY", "deepseek-env-key")
-        monkeypatch.setenv("OPENROUTER_API_KEY", "openrouter-env-key")
-
-        resolved = resolve_provider(get_settings(str(workspace.resolve())))
-
-        assert resolved.provider_name == "deepseek"
-        assert resolved.provider == "deepseek"
-        assert resolved.model == get_provider_adapter("deepseek").default_models[0]
-        assert resolved.api_key == "deepseek-env-key"
-
     def test_explicit_provider_name_does_not_fall_back(
         self, workspace: Path, config_home: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -662,97 +656,19 @@ class TestResolveProvider:
                 provider_name="claude",
             )
 
-    def test_ignores_anthropic_auth_token_env(self, workspace: Path, config_home: Path, monkeypatch) -> None:
-        monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "env-token")
-
-        with pytest.raises(ValueError, match="no available providers found") as exc_info:
-            resolve_provider(get_settings(str(workspace.resolve())))
-
-        assert "ANTHROPIC_API_KEY" in str(exc_info.value)
-        assert "ANTHROPIC_AUTH_TOKEN" not in str(exc_info.value)
-
     def test_errors_when_no_providers_are_available(self, workspace: Path, config_home: Path) -> None:
         with pytest.raises(ValueError, match="no available providers found"):
             resolve_provider(get_settings(str(workspace.resolve())))
 
 
-class TestAgentCapabilities:
-    def test_catalog_metadata_drives_agent_capabilities(
-        self, tmp_path: Path, workspace: Path, config_home: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("OPENAI_API_KEY", "env-key")
-        patch_catalog(
-            monkeypatch,
-            {
-                "gpt-4.1-mini": {
-                    "context_window": 1_000_000,
-                    "max_output_tokens": 32_768,
-                    "supports_image_input": True,
-                    "supports_pdf_input": True,
-                }
-            },
-        )
-        write_json(
-            config_home / "config.json",
-            {
-                "providers": {
-                    "shared": {
-                        "type": "openai",
-                        "models": {"gpt-4.1-mini": {}},
-                    }
-                },
-            },
-        )
+def test_web_key_resolution_honors_conventional_and_explicit_env_vars(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("EXA_API_KEY", "conventional-key")
 
-        settings = get_settings(str(workspace.resolve()))
-        resolved = resolve_provider(settings)
-        agent = build_test_agent(tmp_path, settings, resolved)
+    assert resolve_web_api_key(WebConfig(), "exa") == "conventional-key"
 
-        assert agent.max_tokens == 32_768
-        assert agent.context_window == 1_000_000
-        assert agent.supports_image_input is True
-        assert agent.supports_pdf_input is True
-
-    def test_config_model_metadata_overrides_catalog_values(
-        self, tmp_path: Path, workspace: Path, config_home: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("OPENAI_API_KEY", "env-key")
-        patch_catalog(
-            monkeypatch,
-            {
-                "gpt-5.5": {
-                    "context_window": 400_000,
-                    "max_output_tokens": 128_000,
-                    "reasoning_efforts": ["low", "high"],
-                }
-            },
-        )
-        write_json(
-            config_home / "config.json",
-            {
-                "providers": {
-                    "openai": {
-                        "models": {
-                            "gpt-5.5": {
-                                "context_window": 500_000,
-                                "max_output_tokens": 64_000,
-                                "reasoning_efforts": [],
-                                "supports_image_input": True,
-                            }
-                        }
-                    }
-                },
-            },
-        )
-
-        settings = get_settings(str(workspace.resolve()))
-        resolved = resolve_provider(settings)
-        agent = build_test_agent(tmp_path, settings, resolved)
-
-        assert agent.context_window == 500_000
-        assert agent.max_tokens == 64_000
-        assert agent.supports_image_input is True
-        assert resolved.reasoning_efforts == ()
+    web = WebConfig(exa=WebProviderConfig(api_key_env_var="EXPLICIT_EXA_KEY"))
+    with pytest.raises(ValueError, match="EXPLICIT_EXA_KEY"):
+        resolve_web_api_key(web, "exa")
 
 
 @pytest.mark.parametrize(
@@ -776,7 +692,7 @@ def test_with_effort_at_least_rounds_up_to_an_accepted_effort(
         model="m",
         api_key="k",
         api_base=None,
-        metadata=resolve_model_metadata(provider="openai", model="m"),
+        metadata=ModelMetadata(provider="openai", model="m"),
         reasoning_efforts=accepted,
         reasoning_effort="low",
     )

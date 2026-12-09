@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from base64 import b64decode
+from collections.abc import Callable
 from io import BytesIO
 from pathlib import Path
 
@@ -70,22 +71,58 @@ def test_image_that_stays_over_the_byte_limit_is_named_by_its_path(
 
 
 @pytest.mark.parametrize(
-    ("filename", "data", "supports", "reason"),
+    ("filename", "make_data", "supports", "reason"),
     [
-        ("shot.png", image_bytes((10, 10)), {"supports_image": False}, "does not accept image input"),
-        ("shot.png", image_bytes((100, 100), compress_level=0)[:1000], {}, "could not be decoded"),
-        ("report.pdf", pdf_bytes(1), {"supports_pdf": False}, "does not accept PDF input"),
-        ("report.pdf", pdf_bytes(21), {}, "has 21 pages and the limit is 20"),
-        ("report.pdf", b"%PDF-1.7\nnot a pdf", {}, "could not be parsed"),
-        ("blob.bin", b"\x00\x01\x02\xff\xfe", {}, "not text, an image or a PDF"),
+        pytest.param(
+            "shot.png",
+            lambda: image_bytes((10, 10)),
+            {"supports_image": False},
+            "does not accept image input",
+            id="image-unsupported",
+        ),
+        pytest.param(
+            "shot.png",
+            lambda: image_bytes((100, 100), compress_level=0)[:1000],
+            {},
+            "could not be decoded",
+            id="image-corrupt",
+        ),
+        pytest.param(
+            "report.pdf",
+            lambda: pdf_bytes(1),
+            {"supports_pdf": False},
+            "does not accept PDF input",
+            id="pdf-unsupported",
+        ),
+        pytest.param(
+            "report.pdf",
+            lambda: pdf_bytes(21),
+            {},
+            "has 21 pages and the limit is 20",
+            id="pdf-too-many-pages",
+        ),
+        pytest.param(
+            "report.pdf",
+            lambda: b"%PDF-1.7\nnot a pdf",
+            {},
+            "could not be parsed",
+            id="pdf-corrupt",
+        ),
+        pytest.param(
+            "blob.bin",
+            lambda: b"\x00\x01\x02\xff\xfe",
+            {},
+            "not text, an image or a PDF",
+            id="binary-file",
+        ),
     ],
 )
 def test_file_that_is_not_included_is_named_by_its_path(
-    tmp_path: Path, filename: str, data: bytes, supports: dict[str, bool], reason: str
+    tmp_path: Path, filename: str, make_data: Callable[[], bytes], supports: dict[str, bool], reason: str
 ) -> None:
     path = tmp_path / filename
 
-    block = _attach(path, data, **supports)
+    block = _attach(path, make_data(), **supports)
 
     assert block["type"] == "text"
     assert block.get("meta") == {"attachment": True, "path": str(path)}

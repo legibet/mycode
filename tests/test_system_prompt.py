@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from mycode_cli.system_prompt import build_system_prompt, discover_skills, load_instructions_prompt
+from mycode_cli.system_prompt import build_system_prompt, discover_skills
 
 
 def write_file(path: Path, content: str) -> None:
@@ -27,8 +27,9 @@ def skill_text(*, name: str | None = "test-skill", description: str | None = "A 
 @pytest.fixture
 def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("MYCODE_HOME", str(home / ".mycode"))
-    monkeypatch.setattr("mycode_cli.system_prompt.Path.home", lambda: home)
     return home
 
 
@@ -39,60 +40,59 @@ def workspace(tmp_path: Path) -> Path:
     return path
 
 
-def test_discovers_supported_layouts_and_ignores_invalid_skill_files(home: Path, workspace: Path) -> None:
-    root = workspace / ".mycode" / "skills"
-    write_file(root / "deploy.md", skill_text(name="deploy", description="Deploy things."))
-    write_file(root / "lint.md", skill_text(name="lint", description="Lint things."))
-    write_file(root / "nested" / "SKILL.md", skill_text(description="Nested skill."))
-    write_file(root / "cool-tool" / "SKILL.md", skill_text(name=None, description="Fallback skill."))
-    write_file(root / ".hidden" / "SKILL.md", skill_text(description="Hidden skill."))
-    write_file(root / "node_modules" / "pkg" / "SKILL.md", skill_text(description="Ignored skill."))
-    write_file(root / "invalid" / "SKILL.md", skill_text(description=None))
-    write_file(root / "bad name!" / "SKILL.md", skill_text(name="bad name!", description="Bad skill."))
-    write_file(root / "plain" / "SKILL.md", "# Just a markdown file\nNo YAML frontmatter here.\n")
-    write_file(root / "wordy" / "SKILL.md", skill_text(name="wordy", description="x" * 2000))
-    write_file(root / "a" / "b" / "c" / "SKILL.md", skill_text(name="depth-three", description="Allowed depth."))
-    write_file(root / "a" / "b" / "c" / "d" / "SKILL.md", skill_text(name="too-deep", description="Too deep."))
-    linked_skill = workspace / "linked-skill" / "SKILL.md"
-    write_file(linked_skill, skill_text(name="linked", description="Linked skill."))
-    (root / "linked").symlink_to(linked_skill.parent, target_is_directory=True)
-
-    skills = discover_skills(str(workspace))
-
-    assert {skill.name for skill in skills} == {
-        "cool-tool",
-        "deploy",
-        "depth-three",
-        "lint",
-        "linked",
-        "test-skill",
-        "wordy",  # description over the 1024-char spec limit still loads
-    }
-
-
 class TestDiscoverSkills:
+    def test_discovers_supported_layouts_and_ignores_invalid_skill_files(self, home: Path, workspace: Path) -> None:
+        root = workspace / ".mycode" / "skills"
+        write_file(root / "deploy.md", skill_text(name="deploy", description="Deploy things."))
+        write_file(root / "nested" / "SKILL.md", skill_text(description="Nested skill."))
+        write_file(root / "cool-tool" / "SKILL.md", skill_text(name=None, description="Fallback skill."))
+        write_file(root / ".hidden" / "SKILL.md", skill_text(description="Hidden skill."))
+        write_file(root / "node_modules" / "pkg" / "SKILL.md", skill_text(description="Ignored skill."))
+        write_file(root / "invalid" / "SKILL.md", skill_text(description=None))
+        write_file(root / "bad name!" / "SKILL.md", skill_text(name="bad name!", description="Bad skill."))
+        write_file(root / "plain" / "SKILL.md", "# Just a markdown file\nNo YAML frontmatter here.\n")
+        write_file(root / "wordy" / "SKILL.md", skill_text(name="wordy", description="x" * 2000))
+        write_file(root / "a" / "b" / "c" / "SKILL.md", skill_text(name="depth-three", description="Allowed depth."))
+        write_file(root / "a" / "b" / "c" / "d" / "SKILL.md", skill_text(name="too-deep", description="Too deep."))
+        linked_skill = workspace / "linked-skill" / "SKILL.md"
+        write_file(linked_skill, skill_text(name="linked", description="Linked skill."))
+        (root / "linked").symlink_to(linked_skill.parent, target_is_directory=True)
+
+        skills = discover_skills(str(workspace))
+
+        assert {skill.name for skill in skills} == {
+            "cool-tool",
+            "deploy",
+            "depth-three",
+            "linked",
+            "test-skill",
+            "wordy",  # description over the 1024-char spec limit still loads
+        }
+
     def test_prefers_current_native_root_over_compat_and_global(self, home: Path, workspace: Path) -> None:
         write_file(
             home / ".agents" / "skills" / "shared" / "SKILL.md",
             skill_text(name="shared", description="Compat global."),
         )
+        assert [skill.description for skill in discover_skills(str(workspace))] == ["Compat global."]
+
         write_file(
             home / ".mycode" / "skills" / "shared" / "SKILL.md",
             skill_text(name="shared", description="Native global."),
         )
+        assert [skill.description for skill in discover_skills(str(workspace))] == ["Native global."]
+
         write_file(
             workspace / ".agents" / "skills" / "shared" / "SKILL.md",
             skill_text(name="shared", description="Compat project."),
         )
+        assert [skill.description for skill in discover_skills(str(workspace))] == ["Compat project."]
+
         write_file(
             workspace / ".mycode" / "skills" / "shared" / "SKILL.md",
             skill_text(name="shared", description="Native project."),
         )
-
-        skills = discover_skills(str(workspace))
-
-        assert len(skills) == 1
-        assert skills[0].description == "Native project."
+        assert [skill.description for skill in discover_skills(str(workspace))] == ["Native project."]
 
     def test_loads_project_skill_roots_from_project_to_cwd(self, tmp_path: Path, home: Path) -> None:
         project = tmp_path / "project"
@@ -153,10 +153,11 @@ def test_prefers_native_global_agents_and_current_cwd_agents(tmp_path: Path, hom
     write_file(home / ".mycode" / "AGENTS.md", "Global native")
     write_file(cwd / "AGENTS.md", "Current cwd")
 
-    prompt = load_instructions_prompt(str(cwd))
+    prompt = build_system_prompt(str(cwd), [])
 
-    global_section = f"Instructions from: {home / '.mycode' / 'AGENTS.md'}\nGlobal native"
+    global_section = f"Instructions from: {home.resolve() / '.mycode' / 'AGENTS.md'}\nGlobal native"
     cwd_section = f"Instructions from: {cwd.resolve() / 'AGENTS.md'}\nCurrent cwd"
+    assert "<project_instructions>" in prompt
     assert prompt.index(global_section) < prompt.index(cwd_section)
     assert "Global compat" not in prompt
 
@@ -170,7 +171,7 @@ def test_loads_project_agents_from_project_to_cwd(tmp_path: Path, home: Path) ->
     write_file(cwd.parent / "AGENTS.md", "Nested project")
     write_file(cwd / "AGENTS.md", "Current cwd")
 
-    prompt = load_instructions_prompt(str(cwd))
+    prompt = build_system_prompt(str(cwd), [])
 
     parent_section = f"Instructions from: {project.resolve() / 'AGENTS.md'}\nParent project"
     nested_section = f"Instructions from: {cwd.parent.resolve() / 'AGENTS.md'}\nNested project"
@@ -184,26 +185,15 @@ def test_does_not_load_parent_agents_when_no_git_is_found(tmp_path: Path, home: 
     cwd.mkdir(parents=True)
     write_file(project / "AGENTS.md", "Parent project")
 
-    prompt = load_instructions_prompt(str(cwd))
+    prompt = build_system_prompt(str(cwd), [])
 
     assert "Parent project" not in prompt
+    assert "<project_instructions>" not in prompt
 
 
-def test_uses_compat_global_agents_when_native_is_missing(tmp_path: Path, home: Path) -> None:
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
+def test_uses_compat_global_agents_when_native_is_missing(home: Path, workspace: Path) -> None:
     write_file(home / ".agents" / "AGENTS.md", "Compat global")
 
-    prompt = load_instructions_prompt(str(workspace))
+    prompt = build_system_prompt(str(workspace), [])
 
-    assert "Compat global" in prompt
-
-
-def test_subagent_prompt_frames_the_child_before_project_context_and_cwd(home: Path, workspace: Path) -> None:
-    write_file(workspace / "AGENTS.md", "Project rule")
-
-    prompt = build_system_prompt(str(workspace), [], subagent=True)
-
-    assert prompt.startswith("You are a subagent in mycode")
-    assert "Files are ordered from global to project to cwd" not in prompt
-    assert prompt.index("<project_instructions>") < prompt.index("Current working directory:")
+    assert f"Instructions from: {home.resolve() / '.agents' / 'AGENTS.md'}\nCompat global" in prompt

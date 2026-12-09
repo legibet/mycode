@@ -61,7 +61,6 @@ def test_lock_taken_on_a_lock_file_its_holder_removed_is_retried(
 
     monkeypatch.setattr(fcntl, "flock", release_then_flock)
     lock = store.lock("fresh", "the terminal UI")
-    monkeypatch.setattr(fcntl, "flock", flock)
 
     with pytest.raises(SessionLockedError, match="in use by the terminal UI"):
         store.lock("fresh", "the web server")
@@ -147,7 +146,19 @@ async def test_record_user_turn_without_text_keeps_default_title(store: SessionS
     assert promoted["title"] == "real question"
 
 
-async def test_session_listing_filters_and_orders_by_recent_activity(store: SessionStore, tmp_path: Path) -> None:
+async def test_session_listing_filters_and_orders_by_recent_activity(
+    store: SessionStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    timestamps = iter(
+        [
+            "2026-01-01T00:00:01+00:00",
+            "2026-01-01T00:00:02+00:00",
+            "2026-01-01T00:00:03+00:00",
+            "2026-01-01T00:00:04+00:00",
+        ]
+    )
+    monkeypatch.setattr("mycode_cli.sessions._now", lambda: next(timestamps))
+
     current_cwd = str(tmp_path / "project-a")
     other_cwd = str(tmp_path / "project-b")
     await store.create_session("first", cwd=current_cwd)
@@ -179,8 +190,8 @@ async def test_session_listing_matches_a_workspace_reached_through_a_symlink(
     legacy_meta.parent.mkdir()
     legacy_meta.write_text(json.dumps({**new_meta, "cwd": str(link)}))
 
-    for cwd in (link, real):
-        assert {session["id"] for session in await store.list_sessions(cwd=str(cwd))} == {"new", "legacy"}
+    assert {session["id"] for session in await store.list_sessions(cwd=str(link))} == {"new", "legacy"}
+    assert {session["id"] for session in await store.list_sessions(cwd=str(real))} == {"new", "legacy"}
 
 
 async def test_listing_skips_sessions_without_a_valid_catalog_entry(store: SessionStore) -> None:
@@ -215,15 +226,18 @@ async def test_delete_session_refuses_while_a_subagent_turn_holds_its_lock(store
     children = SessionStore(data_dir=store.agents_dir("s1"))
     await children.append_message("c1", {"role": "user", "content": [{"type": "text", "text": "hi"}]})
     await children.append_message("c2", {"role": "user", "content": [{"type": "text", "text": "hi"}]})
+    # Lock the second child in filesystem directory order so delete acquires the first before refusing.
+    first, locked = [entry.name for entry in store.agents_dir("s1").iterdir() if entry.is_dir()]
 
-    with store.lock("s1", "the web server"), children.lock("c2", "a subagent turn"):
-        with pytest.raises(SessionLockedError, match="session c2 is in use by a subagent turn"):
+    with store.lock("s1", "the web server"), children.lock(locked, "a subagent turn"):
+        with pytest.raises(SessionLockedError, match=f"session {locked} is in use by a subagent turn"):
             await store.delete_session("s1")
 
         assert (await store.load_metadata("s1")) is not None
-        assert children.session_exists("c1")
+        assert children.session_exists(first)
+        assert children.session_exists(locked)
         # The locks taken before the refusal were released.
-        children.lock("c1", "test").release()
+        children.lock(first, "test").release()
 
 
 def test_a_holder_arriving_while_a_delete_removes_the_lock_file_keeps_its_session(

@@ -72,7 +72,7 @@ def build_system_prompt(
 
     parts = [_SUBAGENT_PROMPT if subagent else _BASE_PROMPT]
 
-    instructions_prompt = load_instructions_prompt(cwd)
+    instructions_prompt = _load_instructions_prompt(cwd)
     if instructions_prompt:
         parts.append(instructions_prompt)
 
@@ -111,7 +111,7 @@ def discover_instruction_files(cwd: str) -> list[Path]:
     return files
 
 
-def load_instructions_prompt(cwd: str) -> str:
+def _load_instructions_prompt(cwd: str) -> str:
     """Load AGENTS.md files into one prompt block ordered by specificity."""
 
     sections: list[str] = []

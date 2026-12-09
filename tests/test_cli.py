@@ -1,18 +1,28 @@
-"""Tests for the CLI entrypoint: non-interactive runs, session resolution, and commands."""
+"""Tests for the CLI entrypoint: non-interactive runs, session selection, commands, and startup imports."""
 
 from __future__ import annotations
 
+import asyncio
+import itertools
 import json
+import subprocess
+import sys
+import textwrap
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+import uvicorn
+from typer.testing import CliRunner
 
 from mycode import ErrorEvent, ReasoningEvent, TextEvent, ToolDoneEvent, ToolStartEvent, UsageEvent
-from mycode_cli.config import Settings
-from mycode_cli.main import app, resolve_session_id, run_noninteractive
-from mycode_cli.permissions import PERMISSION_DENIED_BY_USER_OUTPUT, PERMISSION_DENIED_OUTPUT
+from mycode.messages import build_message, text_block
+from mycode.providers import ProviderAdapter, get_provider_adapter, list_env_discoverable_providers
+from mycode.providers.base import MessageDone, ProviderRequest, ProviderStreamEvent, TextDelta
+from mycode_cli.main import app, run_noninteractive
 from mycode_cli.sessions import SessionStore
 
 _TOOL_CALL = {"type": "tool_use", "id": "call-1", "name": "bash", "input": {"command": "rm -rf build"}}
@@ -61,7 +71,7 @@ class _PermissionDeniedAgent(_BaseAgent):
 class _PermissionDeniedThenReplyAgent(_BaseAgent):
     async def achat(self, message: str, *, on_persist=None):
         yield ToolStartEvent(tool_call=cast(Any, _TOOL_CALL))
-        yield ToolDoneEvent(tool_use_id="call-1", output=PERMISSION_DENIED_OUTPUT, is_error=True)
+        yield ToolDoneEvent(tool_use_id="call-1", output="error: permission denied", is_error=True)
         if on_persist:
             await on_persist(
                 {
@@ -99,9 +109,55 @@ class _NestedDenialAgent(_BaseAgent):
         yield ToolStartEvent(tool_call=cast(Any, python))
         yield ToolStartEvent(tool_call=cast(Any, {**_TOOL_CALL, "id": "p1/1"}), parent_tool_use_id="p1")
         yield ToolDoneEvent(
-            tool_use_id="p1/1", output=PERMISSION_DENIED_BY_USER_OUTPUT, is_error=True, parent_tool_use_id="p1"
+            tool_use_id="p1/1", output="error: permission denied by user", is_error=True, parent_tool_use_id="p1"
         )
         yield ToolDoneEvent(tool_use_id="p1", output="RuntimeError: denied", is_error=True)
+
+
+class _FakeProviderAdapter(ProviderAdapter):
+    provider_id = "openai"
+    label = "Fake OpenAI"
+
+    def __init__(self, reply: str = "ok") -> None:
+        self.reply = reply
+        self.requests: list[ProviderRequest] = []
+
+    async def stream_turn(self, request: ProviderRequest) -> AsyncIterator[ProviderStreamEvent]:
+        self.requests.append(replace(request, messages=list(request.messages)))
+        yield TextDelta(self.reply)
+        yield MessageDone(
+            build_message(
+                "assistant",
+                [text_block(self.reply)],
+                meta={"stop_reason": "stop"},
+            )
+        )
+
+
+@dataclass(frozen=True)
+class _CliEnv:
+    workspace: Path
+    store: SessionStore
+    provider: _FakeProviderAdapter
+
+
+@pytest.fixture
+def cli_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _CliEnv:
+    home = tmp_path / "home"
+    mycode_home = home / ".mycode"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(parents=True)
+    mycode_home.mkdir(parents=True)
+    for provider in list_env_discoverable_providers():
+        for env_name in get_provider_adapter(provider).env_api_key_names:
+            monkeypatch.delenv(env_name, raising=False)
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("MYCODE_HOME", str(mycode_home))
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    provider = _FakeProviderAdapter()
+    monkeypatch.setattr("mycode.agent.get_provider_adapter", lambda _provider: provider)
+    return _CliEnv(workspace=workspace, store=SessionStore(data_dir=mycode_home / "sessions"), provider=provider)
 
 
 def _settings(tmp_path: Path) -> Any:
@@ -120,7 +176,6 @@ async def _run(agent: Any, tmp_path: Path, output_format: Any = "text") -> int:
 
 
 class TestRunNoninteractive:
-    @pytest.mark.asyncio
     async def test_prints_only_final_reply(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         code = await _run(_FakeAgent(), tmp_path)
 
@@ -129,7 +184,6 @@ class TestRunNoninteractive:
         assert captured.out == "Persisted final answer\n"
         assert captured.err == ""
 
-    @pytest.mark.asyncio
     async def test_prints_errors_to_stderr(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         code = await _run(_ErrorAgent(), tmp_path)
 
@@ -141,8 +195,8 @@ class TestRunNoninteractive:
     @pytest.mark.parametrize(
         "output",
         [
-            f"{PERMISSION_DENIED_OUTPUT}: bash call needs level yolo, this agent allows safe",
-            PERMISSION_DENIED_BY_USER_OUTPUT,
+            "error: permission denied: bash call needs level yolo, this agent allows safe",
+            "error: permission denied by user",
         ],
     )
     async def test_prints_permission_denials_to_stderr(
@@ -155,7 +209,6 @@ class TestRunNoninteractive:
         assert captured.out == ""
         assert captured.err == f"{output}\n"
 
-    @pytest.mark.asyncio
     async def test_prints_final_reply_after_permission_denial(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
@@ -166,7 +219,6 @@ class TestRunNoninteractive:
         assert captured.out == "Permission was denied. Use --permission standard.\n"
         assert captured.err == ""
 
-    @pytest.mark.asyncio
     async def test_jsonl_streams_init_events_and_result(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
@@ -182,7 +234,6 @@ class TestRunNoninteractive:
         assert result["usage"] == {"input_tokens": 8, "output_tokens": 2}
         assert result["cost"] == {"total": 0.01}
 
-    @pytest.mark.asyncio
     async def test_jsonl_keeps_the_parent_of_nested_calls_and_reports_their_denials(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
@@ -196,7 +247,6 @@ class TestRunNoninteractive:
             {"tool_use_id": "p1/1", "name": "bash", "input": {"command": "rm -rf build"}}
         ]
 
-    @pytest.mark.asyncio
     async def test_json_usage_and_cost_include_subagents(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
@@ -207,7 +257,6 @@ class TestRunNoninteractive:
         assert result["usage"] == {"input_tokens": 108, "output_tokens": 12}
         assert result["cost"] == {"total": pytest.approx(0.06)}
 
-    @pytest.mark.asyncio
     async def test_json_reports_permission_denials(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         code = await _run(_PermissionDeniedThenReplyAgent(), tmp_path, "json")
 
@@ -215,13 +264,12 @@ class TestRunNoninteractive:
         result = json.loads(line)
         assert code == 1
         assert result["is_error"] is True
-        assert result["error"] == PERMISSION_DENIED_OUTPUT
+        assert result["error"] == "error: permission denied"
         assert result["result"] == "Permission was denied. Use --permission standard."
         assert result["permission_denials"] == [
             {"tool_use_id": "call-1", "name": "bash", "input": {"command": "rm -rf build"}}
         ]
 
-    @pytest.mark.asyncio
     async def test_json_reports_session_write_failures(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
@@ -245,40 +293,35 @@ class TestRunNoninteractive:
         assert result["session_id"] == "session"
 
 
-@pytest.mark.asyncio
-class TestResolveSessionId:
-    async def test_defaults_to_new_session(self, tmp_path: Path) -> None:
-        store = SessionStore(data_dir=tmp_path / "sessions")
+class TestRunSessionSelection:
+    def test_defaults_to_new_session(self, cli_env: _CliEnv) -> None:
+        asyncio.run(cli_env.store.create_session("existing", cwd=str(cli_env.workspace)))
 
-        session_id = await resolve_session_id(
-            store=store,
-            cwd=str(tmp_path),
-            requested_session_id=None,
-            continue_last=False,
-        )
+        result = CliRunner().invoke(app, ["run", "--format", "json", "hello"], input="")
 
+        assert result.exit_code == 0, result.output
+        record = json.loads(result.stdout)
+        session_id = record["session_id"]
         assert session_id
-        assert await store.load_metadata(session_id) is None
-        assert await store.list_sessions() == []
+        assert session_id != "existing"
+        assert asyncio.run(cli_env.store.load_metadata(session_id)) is not None
+        assert [request.session_id for request in cli_env.provider.requests] == [session_id]
 
-    async def test_continue_reuses_latest_session(self, tmp_path: Path) -> None:
-        store = SessionStore(data_dir=tmp_path / "sessions")
-        await store.create_session("first", cwd=str(tmp_path))
-        await store.create_session("second", cwd=str(tmp_path))
+    def test_continue_reuses_latest_session(self, cli_env: _CliEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+        ticks = itertools.count(1)
+        monkeypatch.setattr("mycode_cli.sessions._now", lambda: f"2026-01-01T00:00:{next(ticks):02d}+00:00")
+        asyncio.run(cli_env.store.create_session("first", cwd=str(cli_env.workspace)))
+        asyncio.run(cli_env.store.create_session("second", cwd=str(cli_env.workspace)))
+        asyncio.run(cli_env.store.create_session("other", cwd=str(cli_env.workspace.parent / "other")))
 
-        session_id = await resolve_session_id(
-            store=store,
-            cwd=str(tmp_path),
-            requested_session_id=None,
-            continue_last=True,
-        )
+        result = CliRunner().invoke(app, ["run", "--continue", "--format", "json", "hello"], input="")
 
-        assert session_id == "second"
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout)["session_id"] == "second"
+        assert [request.session_id for request in cli_env.provider.requests] == ["second"]
 
 
 def test_cli_rejects_non_positive_max_turns() -> None:
-    from typer.testing import CliRunner
-
     result = CliRunner().invoke(app, ["run", "--max-turns", "0", "hello"])
 
     assert result.exit_code == 2
@@ -287,29 +330,24 @@ def test_cli_rejects_non_positive_max_turns() -> None:
     assert "greater than or equal to 1" in result.stderr
 
 
-def test_web_dev_enables_backend_reload(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    import uvicorn
-    from typer.testing import CliRunner
-
+def test_web_dev_enables_backend_reload(monkeypatch: pytest.MonkeyPatch) -> None:
     run_args: dict[str, Any] = {}
 
     def fake_run(app_ref: Any, **kwargs: Any) -> None:
         run_args.update({"app_ref": app_ref, **kwargs})
 
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(uvicorn, "run", fake_run)
 
     result = CliRunner().invoke(app, ["web", "--dev", "--port", "8765"])
 
     assert result.exit_code == 0, result.output
     assert run_args["app_ref"] == "mycode_cli.server.app:create_api_app"
+    assert run_args["port"] == 8765
     assert run_args["reload"] is True
     assert run_args["factory"] is True
 
 
 def test_cli_rejects_session_options_before_subcommand() -> None:
-    from typer.testing import CliRunner
-
     result = CliRunner().invoke(app, ["--model", "foo", "run", "hello"])
 
     assert result.exit_code == 2
@@ -324,89 +362,44 @@ def test_cli_rejects_session_options_before_subcommand() -> None:
         (["review", "this"], "diff --git a b\n", "review this\n\ndiff --git a b"),
     ],
 )
-def test_run_reads_prompt_from_args_and_stdin(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, args: list[str], stdin: str, expected: str
-) -> None:
-    from typer.testing import CliRunner
-
-    import mycode_cli.main as main
-
-    sent: list[str] = []
-
-    async def fake_run(agent: Any, message: str, **kwargs: Any) -> int:
-        sent.append(message)
-        return 0
-
-    monkeypatch.setattr(main, "build_agent", lambda **kwargs: None)
-    monkeypatch.setattr(main, "LocalAgentHost", lambda **kwargs: None)
-    monkeypatch.setattr(main, "run_noninteractive", fake_run)
-    monkeypatch.setattr(
-        main,
-        "_bootstrap",
-        lambda **kwargs: SimpleNamespace(
-            store=SessionStore(tmp_path),
-            settings=Settings(providers={}, cwd=str(tmp_path), project=str(tmp_path)),
-            resolved_provider=SimpleNamespace(provider_name="test"),
-            session_id="s",
-        ),
-    )
-
+def test_run_reads_prompt_from_args_and_stdin(cli_env: _CliEnv, args: list[str], stdin: str, expected: str) -> None:
     result = CliRunner().invoke(app, ["run", *args], input=stdin)
 
     assert result.exit_code == 0, result.output
-    assert sent == [expected]
+    assert result.stdout == "ok\n"
+    [request] = cli_env.provider.requests
+    _date_notice, prompt = request.messages[0]["content"]
+    assert prompt == {"type": "text", "text": expected}
 
 
-def test_run_refuses_a_session_open_in_another_process(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    from typer.testing import CliRunner
+def test_run_refuses_a_session_open_in_another_process(cli_env: _CliEnv) -> None:
+    asyncio.run(cli_env.store.create_session("s", cwd=str(cli_env.workspace)))
 
-    import mycode_cli.main as main
-
-    store = SessionStore(tmp_path)
-    monkeypatch.setattr(
-        main,
-        "_bootstrap",
-        lambda **kwargs: SimpleNamespace(
-            store=store, settings=None, resolved_provider=SimpleNamespace(provider_name="test"), session_id="s"
-        ),
-    )
-
-    with store.lock("s", "the terminal UI"):
-        result = CliRunner().invoke(app, ["run", "--format", "json", "hello"], input="")
+    with cli_env.store.lock("s", "the terminal UI"):
+        result = CliRunner().invoke(app, ["run", "--session", "s", "--format", "json", "hello"], input="")
 
     assert result.exit_code == 1
     record = json.loads(result.stdout)
+    assert record["is_error"] is True
     assert record["error"].startswith("session s is in use by the terminal UI (pid ")
+    assert cli_env.provider.requests == []
 
 
 def test_run_requires_a_prompt() -> None:
-    from typer.testing import CliRunner
-
     result = CliRunner().invoke(app, ["run"], input="")
 
     assert result.exit_code == 2
     assert "provide a prompt" in result.output
 
 
-def test_run_reports_unknown_session_as_json(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    from typer.testing import CliRunner
-
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("MYCODE_HOME", str(tmp_path / ".mycode"))
-    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
-
-    def unexpected_request(*args: Any, **kwargs: Any) -> None:
-        pytest.fail("An unknown session must not reach the provider")
-
-    monkeypatch.setattr("mycode.providers.openai_responses.OpenAIResponsesAdapter.stream_turn", unexpected_request)
-
+def test_run_reports_unknown_session_as_json(cli_env: _CliEnv) -> None:
     result = CliRunner().invoke(
         app, ["run", "--provider", "openai", "--session", "nope", "--format", "json", "hello"], input=""
     )
 
     assert result.exit_code == 1
     assert result.stderr == ""
+    assert cli_env.provider.requests == []
     assert json.loads(result.stdout) == {
         "type": "result",
         "is_error": True,
@@ -420,3 +413,43 @@ def test_run_reports_unknown_session_as_json(monkeypatch: pytest.MonkeyPatch, tm
         "cost": None,
         "permission_denials": [],
     }
+
+
+def test_cli_and_server_startup_stay_lazy_preserve_root_logger_and_handle_version_and_help() -> None:
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            textwrap.dedent("""
+                import sys
+                import logging
+                from mycode import Agent
+                from mycode.providers import get_provider_adapter, list_supported_providers
+                from mycode_cli.main import app
+
+                assert "mycode_cli.server.app" not in sys.modules
+
+                root = logging.getLogger()
+                handlers, level = list(root.handlers), root.level
+                from mycode_cli.server.app import create_api_app
+                assert root.handlers == handlers and root.level == level
+                from typer.testing import CliRunner
+
+                for provider in list_supported_providers():
+                    adapter = get_provider_adapter(provider)
+                    adapter.api_key_from_env()
+                    adapter.can_authenticate_from_env()
+                    Agent(provider=provider, model="test-model", api_key="test-key")
+                create_api_app()
+                for option in ("--version", "--help"):
+                    result = CliRunner().invoke(app, [option])
+                    assert result.exit_code == 0, result.output
+                loaded = {name for name in ("openai", "anthropic", "google.genai") if name in sys.modules}
+                assert not loaded, loaded
+            """),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
