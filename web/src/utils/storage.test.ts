@@ -11,23 +11,13 @@ import {
 } from "@/utils/storage";
 
 describe("storage", () => {
-  it("stores active sessions per workspace", () => {
+  it("stores and removes active sessions per workspace", () => {
     saveActiveSession("/workspace/a", "session-a");
     saveActiveSession("/workspace/b", "session-b");
 
     expect(loadActiveSession("/workspace/a")).toBe("session-a");
     expect(loadActiveSession("/workspace/b")).toBe("session-b");
-  });
-
-  it("returns empty for workspaces without a saved session", () => {
-    saveActiveSession("/workspace/a", "session-a");
-
-    expect(loadActiveSession("/workspace/b")).toBe("");
-  });
-
-  it("removes the saved active session for a workspace", () => {
-    saveActiveSession("/workspace/a", "session-a");
-    saveActiveSession("/workspace/b", "session-b");
+    expect(loadActiveSession("/workspace/c")).toBe("");
 
     removeActiveSession("/workspace/a");
 

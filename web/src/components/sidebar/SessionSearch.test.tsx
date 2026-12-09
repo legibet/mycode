@@ -1,6 +1,6 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { SessionSearchHit } from "@/api";
 import { SessionSearch } from "@/components/sidebar/SessionSearch";
@@ -23,6 +23,7 @@ function jsonResponse(results: SessionSearchHit[]): Response {
 }
 
 function renderSearch() {
+  const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime.bind(vi) });
   const onSelect = vi.fn();
   const onClose = vi.fn();
   render(
@@ -34,39 +35,36 @@ function renderSearch() {
       onSelect={onSelect}
     />,
   );
-  return { onSelect, onClose, input: screen.getByRole("combobox") };
+  return { user, onSelect, onClose, input: screen.getByRole("combobox") };
 }
 
-const fetchMock = vi.fn<typeof fetch>();
-
-beforeEach(() => {
-  fetchMock.mockReset();
-  vi.stubGlobal("fetch", fetchMock);
-  vi.stubGlobal(
-    "matchMedia",
-    vi.fn(() => ({
-      matches: true,
-      addEventListener() {},
-      removeEventListener() {},
-    })),
-  );
-});
+async function flushDebounce() {
+  await act(() => vi.advanceTimersByTimeAsync(250));
+}
 
 describe("SessionSearch", () => {
-  it("does not fetch for a whitespace-only query", async () => {
+  let fetchMock: ReturnType<typeof vi.fn<typeof fetch>>;
+
+  beforeEach(() => {
     vi.useFakeTimers();
-    try {
-      const { input } = renderSearch();
-      fireEvent.change(input, { target: { value: "   " } });
-      expect(input).toHaveValue("   ");
-      await act(async () => {
-        await vi.runAllTimersAsync();
-      });
-      expect(screen.getByText("Type to search titles and messages")).toBeInTheDocument();
-      expect(fetchMock).not.toHaveBeenCalled();
-    } finally {
-      vi.useRealTimers();
-    }
+    // RTL's asyncWrapper checks globalThis.jest to drain its 0ms timer under fake timers.
+    vi.stubGlobal("jest", { advanceTimersByTime: vi.advanceTimersByTime.bind(vi) });
+    fetchMock = vi.fn<typeof fetch>();
+    vi.stubGlobal("fetch", fetchMock);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("does not fetch for a whitespace-only query", async () => {
+    const { user, input } = renderSearch();
+    await user.type(input, "   ");
+    expect(input).toHaveValue("   ");
+    await act(() => vi.advanceTimersByTimeAsync(500));
+
+    expect(screen.getByText("Type to search titles and messages")).toBeInTheDocument();
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("fetches with encoded q and cwd after the debounce and highlights the match", async () => {
@@ -79,19 +77,20 @@ describe("SessionSearch", () => {
         }),
       ]),
     );
-    const { input } = renderSearch();
-    await userEvent.type(input, "retry & more");
+    const { user, input } = renderSearch();
+    await user.type(input, "retry & more");
+    await flushDebounce();
 
-    await screen.findByText("Fix login");
+    const option = screen.getByRole("option", { name: /Fix login/ });
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const url = new URL(String(fetchMock.mock.calls[0]?.[0]), "http://x");
     expect(url.pathname).toBe("/api/sessions/search");
     expect(url.searchParams.get("q")).toBe("retry & more");
     expect(url.searchParams.get("cwd")).toBe("/work/my app");
 
-    const match = screen.getByText("Retry");
+    const match = within(option).getByText("Retry");
     expect(match.tagName).toBe("MARK");
-    expect(match.parentElement).toHaveTextContent("we should Retry the request");
+    expect(option).toHaveTextContent("we should Retry the request");
   });
 
   it("keeps the match visible by trimming long leading context", async () => {
@@ -104,41 +103,52 @@ describe("SessionSearch", () => {
         }),
       ]),
     );
-    const { input } = renderSearch();
-    await userEvent.type(input, "needle");
-    const match = await screen.findByText("needle");
-    const line = match.parentElement?.textContent ?? "";
-    expect(line).toMatch(/^…x+tail needle$/);
-    expect(line.length).toBeLessThan("x".repeat(60).length);
+    const { user, input } = renderSearch();
+    await user.type(input, "needle");
+    await flushDebounce();
+
+    const option = screen.getByRole("option", { name: /Long/ });
+    const match = within(option).getByText("needle");
+    expect(match.tagName).toBe("MARK");
+    const snippet = option.textContent?.match(/…x+tail needle/)?.[0];
+    expect(snippet).toBeDefined();
+    expect(snippet!.length).toBeLessThan("x".repeat(60).length);
   });
 
   it("selecting a result calls onSelect and onClose", async () => {
     fetchMock.mockResolvedValue(jsonResponse([hit("s42", "Pick me")]));
-    const { input, onSelect, onClose } = renderSearch();
-    await userEvent.type(input, "pick");
-    await userEvent.click(await screen.findByText("Pick me"));
+    const { user, input, onSelect, onClose } = renderSearch();
+    await user.type(input, "pick");
+    await flushDebounce();
+
+    await user.click(screen.getByRole("option", { name: /Pick me/ }));
     expect(onSelect).toHaveBeenCalledWith("s42");
     expect(onClose).toHaveBeenCalled();
   });
 
   it("shows the empty message only after a query finishes with no results", async () => {
     fetchMock.mockResolvedValue(jsonResponse([]));
-    const { input } = renderSearch();
+    const { user, input } = renderSearch();
     expect(screen.queryByText("No matching chats")).not.toBeInTheDocument();
-    await userEvent.type(input, "nothing");
-    expect(await screen.findByText("No matching chats")).toBeInTheDocument();
+
+    await user.type(input, "nothing");
+    await flushDebounce();
+    expect(screen.getByText("No matching chats")).toBeInTheDocument();
   });
 
   it("ignores a stale response for an older query", async () => {
     const old = Promise.withResolvers<Response>();
     const newer = Promise.withResolvers<Response>();
     fetchMock.mockReturnValueOnce(old.promise).mockReturnValueOnce(newer.promise);
-    const { input } = renderSearch();
+    const { user, input } = renderSearch();
 
-    await userEvent.type(input, "old");
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
-    await userEvent.type(input, "er");
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    await user.type(input, "old");
+    await flushDebounce();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    await user.type(input, "er");
+    await flushDebounce();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
 
     await act(async () => {
       newer.resolve(jsonResponse([hit("new", "Newer result")]));
@@ -155,17 +165,18 @@ describe("SessionSearch", () => {
     fetchMock
       .mockResolvedValueOnce(jsonResponse([hit("a", "Alpha"), hit("b", "Beta")]))
       .mockResolvedValueOnce(jsonResponse([hit("c", "Gamma")]));
-    const { input, onSelect } = renderSearch();
+    const { user, input, onSelect } = renderSearch();
 
-    await userEvent.type(input, "ab");
-    await screen.findByText("Beta");
-    await userEvent.keyboard("{ArrowDown}");
+    await user.type(input, "ab");
+    await flushDebounce();
+    await user.keyboard("{ArrowDown}");
     expect(screen.getByRole("option", { name: /Beta/ })).toHaveAttribute("aria-selected", "true");
 
-    await userEvent.type(input, "c");
-    const gamma = await screen.findByRole("option", { name: /Gamma/ });
-    await waitFor(() => expect(gamma).toHaveAttribute("aria-selected", "true"));
-    await userEvent.keyboard("{Enter}");
+    await user.type(input, "c");
+    await flushDebounce();
+    const gamma = screen.getByRole("option", { name: /Gamma/ });
+    expect(gamma).toHaveAttribute("aria-selected", "true");
+    await user.keyboard("{Enter}");
     expect(onSelect).toHaveBeenCalledWith("c");
   });
 
@@ -177,29 +188,35 @@ describe("SessionSearch", () => {
           release = () => resolve(jsonResponse([hit("b", "Beta")]));
         }),
     );
-    const { input, onSelect } = renderSearch();
+    const { user, input, onSelect } = renderSearch();
 
-    await userEvent.type(input, "a");
-    await screen.findByText("Alpha");
-    await userEvent.type(input, "b");
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    await user.type(input, "a");
+    await flushDebounce();
+    expect(screen.getByRole("option", { name: /Alpha/ })).toBeInTheDocument();
+
+    await user.type(input, "b");
+    await flushDebounce();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
 
     const alpha = screen.getByRole("option", { name: /Alpha/ });
     expect(alpha).toHaveAttribute("aria-disabled", "true");
-    await userEvent.keyboard("{Enter}");
+    await user.keyboard("{Enter}");
     expect(onSelect).not.toHaveBeenCalled();
 
-    release?.();
-    const beta = await screen.findByRole("option", { name: /Beta/ });
+    await act(async () => {
+      release?.();
+    });
+    const beta = screen.getByRole("option", { name: /Beta/ });
     expect(beta).not.toHaveAttribute("aria-disabled", "true");
-    await userEvent.keyboard("{Enter}");
+    await user.keyboard("{Enter}");
     expect(onSelect).toHaveBeenCalledWith("b");
   });
 
   it("shows a quiet error when the request fails", async () => {
     fetchMock.mockResolvedValue(new Response("boom", { status: 500 }));
-    const { input } = renderSearch();
-    await userEvent.type(input, "x");
-    expect(await screen.findByText("Search failed")).toBeInTheDocument();
+    const { user, input } = renderSearch();
+    await user.type(input, "x");
+    await flushDebounce();
+    expect(screen.getByText("Search failed")).toBeInTheDocument();
   });
 });

@@ -1,7 +1,7 @@
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ComponentProps } from "react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { BackgroundJobInfo } from "@/api";
 import { InFlightCard } from "@/components/composer/InFlightCard";
@@ -88,19 +88,20 @@ function history(exitCode?: number) {
   return buildRenderMessages(messages);
 }
 
-const links = {
-  openAgent: vi.fn(),
-  logUrl: (id: string) => `/api/sessions/s1/logs/${id}`,
-};
-
 type CardProps = ComponentProps<typeof InFlightCard>;
 
-function card(props: Partial<CardProps>) {
-  return (
+function renderCard(initialProps: Partial<CardProps> = {}) {
+  const openAgent = vi.fn();
+  const onStopJob = initialProps.onStopJob ?? vi.fn();
+  const links = {
+    openAgent,
+    logUrl: (id: string) => `/api/sessions/s1/logs/${id}`,
+  };
+  const ui = (props: Partial<CardProps>) => (
     <SessionLinksContext value={links}>
       <InFlightCard
         jobs={[]}
-        onStopJob={vi.fn()}
+        onStopJob={onStopJob}
         messages={history()}
         queued={[]}
         onSteerQueued={vi.fn()}
@@ -110,24 +111,26 @@ function card(props: Partial<CardProps>) {
       />
     </SessionLinksContext>
   );
+  const result = render(ui(initialProps));
+  return {
+    ...result,
+    openAgent,
+    onStopJob,
+    rerenderCard: (props: Partial<CardProps>) => result.rerender(ui(props)),
+  };
 }
 
 describe("InFlightCard background jobs", () => {
   beforeEach(() => {
-    links.openAgent.mockClear();
     vi.stubGlobal(
       "fetch",
       vi.fn(async () => new Response("tick 1\ntick 2\n")),
     );
   });
 
-  afterEach(() => {
-    vi.unstubAllGlobals();
-  });
-
   it("sums up the running jobs in one bar that opens a list of them", async () => {
     const user = userEvent.setup();
-    render(card({ jobs: [bashJob, lintJob, agentJob] }));
+    renderCard({ jobs: [bashJob, lintJob, agentJob] });
 
     const bar = screen.getByRole("button", { name: "Background: 2 commands, 1 agent" });
     expect(screen.queryByRole("list", { name: "Background jobs" })).toBeNull();
@@ -142,25 +145,25 @@ describe("InFlightCard background jobs", () => {
 
   it("stops a job from its row", async () => {
     const user = userEvent.setup();
-    const onStopJob = vi.fn();
-    render(card({ jobs: [lintJob, agentJob], onStopJob }));
+    const { onStopJob } = renderCard({ jobs: [lintJob, agentJob] });
 
     await user.click(screen.getByRole("button", { name: /^Background/ }));
     const list = await screen.findByRole("list", { name: "Background jobs" });
-    const agentRow = within(list).getByText("Map the config").closest("li")!;
-    await user.click(within(agentRow).getByRole("button", { name: "Stop" }));
+    const [, agentRow] = within(list).getAllByRole("listitem");
+    expect(agentRow).toHaveTextContent("Map the config");
+    await user.click(within(agentRow!).getByRole("button", { name: "Stop" }));
 
     expect(onStopJob).toHaveBeenCalledWith("job-r");
   });
 
   it("opens an agent's transcript from its row and closes the panel", async () => {
     const user = userEvent.setup();
-    render(card({ jobs: [lintJob, agentJob] }));
+    const { openAgent } = renderCard({ jobs: [lintJob, agentJob] });
 
     await user.click(screen.getByRole("button", { name: /^Background/ }));
     await user.click(await screen.findByRole("button", { name: /Map the config/ }));
 
-    expect(links.openAgent).toHaveBeenCalledWith("call-a");
+    expect(openAgent).toHaveBeenCalledWith("call-a");
     expect(screen.queryByRole("list", { name: "Background jobs" })).toBeNull();
   });
 
@@ -169,33 +172,36 @@ describe("InFlightCard background jobs", () => {
     // The window is where App stops the run on Esc.
     const windowKeys = vi.fn();
     window.addEventListener("keydown", windowKeys);
-    render(card({ jobs: [bashJob] }));
+    try {
+      renderCard({ jobs: [bashJob] });
 
-    await user.click(screen.getByRole("button", { name: /^Background/ }));
+      await user.click(screen.getByRole("button", { name: /^Background/ }));
 
-    expect(await screen.findByText(LONG_COMMAND)).toBeInTheDocument();
-    expect(await screen.findByText(/tick 2/)).toBeInTheDocument();
-    expect(screen.queryByRole("list", { name: "Background jobs" })).toBeNull();
+      expect(await screen.findByText(LONG_COMMAND)).toBeInTheDocument();
+      expect(await screen.findByText(/tick 2/)).toBeInTheDocument();
+      expect(screen.queryByRole("list", { name: "Background jobs" })).toBeNull();
 
-    await user.keyboard("{Escape}");
-    expect(screen.getByRole("list", { name: "Background jobs" })).toBeInTheDocument();
+      await user.keyboard("{Escape}");
+      expect(screen.getByRole("list", { name: "Background jobs" })).toBeInTheDocument();
 
-    await user.keyboard("{Escape}");
-    expect(screen.queryByRole("list", { name: "Background jobs" })).toBeNull();
-    expect(windowKeys).not.toHaveBeenCalled();
-    window.removeEventListener("keydown", windowKeys);
+      await user.keyboard("{Escape}");
+      expect(screen.queryByRole("list", { name: "Background jobs" })).toBeNull();
+      expect(windowKeys).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener("keydown", windowKeys);
+    }
   });
 
   it("keeps a finished command on screen until the reader leaves it", async () => {
     const user = userEvent.setup();
-    const { rerender } = render(card({ jobs: [bashJob] }));
+    const { rerenderCard } = renderCard({ jobs: [bashJob] });
     await user.click(screen.getByRole("button", { name: /^Background/ }));
     expect(await screen.findByText(/running ·/)).toBeInTheDocument();
 
-    rerender(card({ jobs: [] }));
+    rerenderCard({ jobs: [] });
     expect(screen.getByText("finished")).toBeInTheDocument();
 
-    rerender(card({ jobs: [], messages: history(0) }));
+    rerenderCard({ jobs: [], messages: history(0) });
     expect(screen.getByText("exit 0")).toBeInTheDocument();
     expect(screen.getByText(LONG_COMMAND)).toBeInTheDocument();
 

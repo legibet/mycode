@@ -105,7 +105,7 @@ export function useChat(
   // A rejected send is a request failure, not the outcome of any turn.
   const [sendError, setSendError] = useState<string | null>(null);
   const loading = runKind !== null;
-  const [sessionLoading, setSessionLoading] = useState(false);
+  const sessionLoadingRef = useRef(false);
   // Set once the init effect has run for the current cwd, so a rerun
   // without a cwd change (StrictMode's double mount) does not load twice.
   const initRef = useRef(false);
@@ -757,14 +757,14 @@ export function useChat(
   );
 
   const createSession = useCallback(() => {
-    if (sessionLoading) return;
+    if (sessionLoadingRef.current) return;
 
     stopStreaming();
     sessionRequestTokenRef.current += 1;
     showDraft();
     // Refresh from server to get accurate is_running, then prepend the new draft
     void fetchSessions();
-  }, [fetchSessions, sessionLoading, showDraft, stopStreaming]);
+  }, [fetchSessions, showDraft, stopStreaming]);
 
   const selectSession = useCallback(
     async (sessionId: string) => {
@@ -773,7 +773,7 @@ export function useChat(
       stopStreaming();
       const requestToken = ++sessionRequestTokenRef.current;
       const requestCwd = config.cwd;
-      setSessionLoading(true);
+      sessionLoadingRef.current = true;
 
       const summary = sessions.find((session) => session.id === sessionId);
       if (summary) {
@@ -788,7 +788,7 @@ export function useChat(
         console.error("Failed to load session:", e);
       } finally {
         if (sessionRequestTokenRef.current === requestToken && cwdRef.current === requestCwd) {
-          setSessionLoading(false);
+          sessionLoadingRef.current = false;
         }
       }
     },
@@ -814,7 +814,7 @@ export function useChat(
           ? remainingSessions[deletedIndex] || remainingSessions[deletedIndex - 1] || null
           : null;
 
-      setSessionLoading(true);
+      sessionLoadingRef.current = true;
       try {
         const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`, {
           method: "DELETE",
@@ -851,7 +851,7 @@ export function useChat(
       } catch (e) {
         console.error("Failed to delete session:", e);
       } finally {
-        setSessionLoading(false);
+        sessionLoadingRef.current = false;
       }
     },
     [
@@ -884,7 +884,7 @@ export function useChat(
 
     const requestCwd = config.cwd;
     const requestToken = ++sessionRequestTokenRef.current;
-    setSessionLoading(true);
+    sessionLoadingRef.current = true;
 
     const isStillCurrent = () =>
       sessionRequestTokenRef.current === requestToken && cwdRef.current === requestCwd;
@@ -919,7 +919,7 @@ export function useChat(
       } catch (e) {
         console.error("Failed to initialize sessions:", e);
       } finally {
-        if (isStillCurrent()) setSessionLoading(false);
+        if (isStillCurrent()) sessionLoadingRef.current = false;
       }
     })();
   }, [config.cwd, setActiveSessionSummary, showDraft, stopStreaming, dispatch]);
@@ -1011,7 +1011,6 @@ export function useChat(
     sendError,
     sessions,
     activeSession,
-    sessionLoading,
     pendingPermission,
     pending: chatState.pending,
     jobs: chatState.jobs,

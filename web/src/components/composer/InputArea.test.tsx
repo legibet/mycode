@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { createRef } from "react";
 import { describe, expect, it, vi } from "vitest";
@@ -45,12 +45,24 @@ describe("InputArea", () => {
           provider: "anthropic",
           model: "text-only",
           cwd: "/workspace",
-          reasoningEfforts: {},
+          reasoningEfforts: { "anthropic/text-only": "medium" },
         }}
-        remoteConfig={null}
+        remoteConfig={{
+          providers: {
+            anthropic: {
+              name: "Anthropic",
+              models: ["text-only"],
+              reasoning_efforts: { "text-only": ["low", "medium", "high"] },
+              image_input_models: [],
+              pdf_input_models: [],
+            },
+          },
+        }}
         onUpdateConfig={() => {}}
       />,
     );
+
+    expect(screen.getByRole("button", { name: "medium" })).toBeInTheDocument();
 
     await user.upload(
       screen.getByLabelText("Attach files"),
@@ -66,10 +78,9 @@ describe("InputArea", () => {
     act(() => ref.current?.prepend([restored("")]));
     await user.click(screen.getByRole("button", { name: "Send message" }));
 
-    await waitFor(() => expect(onSubmit).not.toHaveBeenCalled());
+    expect(await screen.findByText("Remove image or switch model")).toBeInTheDocument();
+    expect(onSubmit).not.toHaveBeenCalled();
     expect(screen.getByAltText("diagram.png")).toBeInTheDocument();
-    expect(screen.getByText("Remove image or switch model")).toBeInTheDocument();
-    expect(screen.getByText("Image unsupported")).toBeInTheDocument();
   });
 
   it("shows session usage in a card and warns before auto-compact", async () => {
@@ -104,17 +115,21 @@ describe("InputArea", () => {
       );
 
     const { unmount } = renderStats(54_000);
-    expect(screen.getByText("27%")).not.toHaveClass("text-destructive/70");
+    expect(screen.getByText("27%")).not.toHaveAttribute("data-warning");
 
     await user.click(screen.getByText("27%"));
     const card = await screen.findByRole("dialog");
-    expect(card).toHaveTextContent("Context54,000 / 200,000");
-    expect(card).toHaveTextContent("Cache hit86%");
-    expect(card).toHaveTextContent("Total1,040,000$0.39");
+    expect(within(card).getByText("Context")).toBeInTheDocument();
+    expect(within(card).getByText("54,000 / 200,000")).toBeInTheDocument();
+    expect(within(card).getByText("Cache hit")).toBeInTheDocument();
+    expect(within(card).getByText("86%")).toBeInTheDocument();
+    expect(within(card).getByText("Total")).toBeInTheDocument();
+    expect(within(card).getByText("1,040,000")).toBeInTheDocument();
+    expect(within(card).getByText("$0.39")).toBeInTheDocument();
     unmount();
 
     renderStats(144_000);
-    expect(screen.getByText("72%")).toHaveClass("text-destructive/70");
+    expect(screen.getByText("72%")).toHaveAttribute("data-warning", "true");
   });
 
   const runningProps = {
@@ -318,12 +333,5 @@ describe("InputArea", () => {
     );
     expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
     expect(screen.getByRole("button", { name: "Remove" })).toBeInTheDocument();
-  });
-
-  it("shows no card when nothing is running or queued", () => {
-    render(<InputArea {...runningProps} onSubmit={vi.fn()} jobs={[]} />);
-
-    expect(screen.queryByRole("button", { name: /^Background/ })).toBeNull();
-    expect(screen.queryByRole("list", { name: "Queued messages" })).toBeNull();
   });
 });

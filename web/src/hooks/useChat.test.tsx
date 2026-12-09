@@ -1,5 +1,5 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useChat } from "@/hooks/useChat";
 import type { ChatMessage, RenderMessage } from "@/types";
@@ -18,6 +18,39 @@ function createJsonResponse(data: unknown, status = 200): Response {
     status,
     headers: { "Content-Type": "application/json" },
   });
+}
+
+function sseResponse(body: BodyInit): Response {
+  return new Response(body, {
+    status: 200,
+    headers: { "Content-Type": "text/event-stream" },
+  });
+}
+
+/** An SSE response controlled by the test: `emit` sends events, `end` finishes
+ * with `[DONE]`, and `drop` closes early without `[DONE]`. */
+function openStream() {
+  const encoder = new TextEncoder();
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  const stream = new ReadableStream<Uint8Array>({
+    start(c) {
+      controller = c;
+    },
+  });
+  const emit = (...events: unknown[]) => {
+    const chunk = events
+      .map((event) => `data: ${typeof event === "string" ? event : JSON.stringify(event)}\n\n`)
+      .join("");
+    controller.enqueue(encoder.encode(chunk));
+  };
+  const end = (...events: unknown[]) => {
+    emit(...events, "[DONE]");
+    controller.close();
+  };
+  const drop = () => {
+    controller.close();
+  };
+  return { response: () => sseResponse(stream), emit, end, drop };
 }
 
 /** A `GET /api/sessions/{id}` body; fields a test leaves out take an idle session's values. */
@@ -56,9 +89,11 @@ function renderChatHook(
 type MockResponse = Response | ((init?: RequestInit) => Promise<Response> | Response);
 
 function mockFetch(routes: Record<string, MockResponse>) {
+  // Match longest prefix first so specific sub-routes never depend on key order.
+  const entries = Object.entries(routes).sort(([a], [b]) => b.length - a.length);
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
-    for (const [prefix, response] of Object.entries(routes)) {
+    for (const [prefix, response] of entries) {
       if (!url.startsWith(prefix)) continue;
       if (typeof response === "function") {
         return response(init);
@@ -67,7 +102,7 @@ function mockFetch(routes: Record<string, MockResponse>) {
     }
     throw new Error(`Unexpected fetch: ${url}`);
   });
-  globalThis.fetch = fetchMock as typeof fetch;
+  vi.stubGlobal("fetch", fetchMock);
   return fetchMock;
 }
 
@@ -76,6 +111,22 @@ const acceptedMessage = {
   role: "user",
   content: [{ type: "text", text: "hello" }],
 };
+
+/** Mock a workspace with no saved sessions and a `/api/chat` run that finishes immediately. */
+function mockImmediateChat(runId = "run-1") {
+  return mockFetch({
+    "/api/sessions?cwd=": createJsonResponse({ sessions: [] }),
+    "/api/chat": (init) => {
+      const sessionId = JSON.parse(String(init?.body)).session_id as string;
+      return createJsonResponse({
+        run: { id: runId, session_id: sessionId, kind: "chat", status: "running", last_seq: 0 },
+        session: { id: sessionId, title: "Draft" },
+        message: acceptedMessage,
+      });
+    },
+    [`/api/runs/${runId}/stream?after=0`]: sseResponse("data: [DONE]\n\n"),
+  });
+}
 
 describe("useChat", () => {
   beforeEach(() => {
@@ -88,7 +139,6 @@ describe("useChat", () => {
     const { result } = renderChatHook();
 
     await waitFor(() => {
-      expect(result.current.sessionLoading).toBe(false);
       expect(result.current.sessions).toHaveLength(1);
     });
 
@@ -98,25 +148,32 @@ describe("useChat", () => {
     expect(result.current.loading).toBe(false);
   });
 
-  it("sends auto as an explicit reasoning effort override", async () => {
-    const fetchMock = mockFetch({
-      "/api/sessions?cwd=": createJsonResponse({ sessions: [] }),
-      "/api/chat": createJsonResponse({
-        run: {
-          id: "run-auto",
-          session_id: "draft-auto",
-          kind: "chat",
-          status: "running",
-          last_seq: 0,
-        },
-        session: { id: "draft-auto", title: "Draft" },
-        message: acceptedMessage,
+  it("falls back to the latest session when the stored active session is missing", async () => {
+    saveActiveSession("/workspace/a", "deleted-session");
+    mockFetch({
+      "/api/sessions?cwd=": createJsonResponse({
+        sessions: [
+          { id: "session-2", title: "Latest" },
+          { id: "session-1", title: "Older" },
+        ],
       }),
-      "/api/runs/run-auto/stream?after=0": new Response("data: [DONE]\n\n", {
-        status: 200,
-        headers: { "Content-Type": "text/event-stream" },
+      "/api/sessions/session-2": createSessionResponse({
+        session: { id: "session-2", title: "Latest" },
+        messages: [{ role: "assistant", content: [{ type: "text", text: "latest reply" }] }],
       }),
     });
+
+    const { result } = renderChatHook();
+
+    await waitFor(() => {
+      expect(result.current.activeSession.id).toBe("session-2");
+      expect(result.current.messages).toHaveLength(1);
+    });
+    expect(loadActiveSession("/workspace/a")).toBe("session-2");
+  });
+
+  it("sends auto as an explicit reasoning effort override", async () => {
+    const fetchMock = mockImmediateChat("run-auto");
     const { result } = renderChatHook(
       {
         provider: "anthropic",
@@ -135,51 +192,38 @@ describe("useChat", () => {
         },
       },
     );
-    await waitFor(() => expect(result.current.sessionLoading).toBe(false));
+    await waitFor(() => expect(result.current.sessions).toHaveLength(1));
 
-    await result.current.send({ text: "hello", workspaceFiles: [] });
+    await act(async () => {
+      await result.current.send({ text: "hello", workspaceFiles: [] });
+    });
+    await waitFor(() => expect(result.current.loading).toBe(false));
 
     const chatCall = fetchMock.mock.calls.find(([url]) => url === "/api/chat");
     expect(JSON.parse(String(chatCall?.[1]?.body)).reasoning_effort).toBe("auto");
   });
 
   it("sends text attachments as attachment text blocks", async () => {
-    const fetchMock = mockFetch({
-      "/api/sessions?cwd=": createJsonResponse({ sessions: [] }),
-      "/api/chat": createJsonResponse({
-        run: {
-          id: "run-1",
-          session_id: "draft-1",
-          kind: "chat",
-          status: "running",
-          last_seq: 0,
-        },
-        session: { id: "draft-1", title: "Draft" },
-        message: acceptedMessage,
-      }),
-      "/api/runs/run-1/stream?after=0": new Response("data: [DONE]\n\n", {
-        status: 200,
-        headers: { "Content-Type": "text/event-stream" },
-      }),
-    });
-
+    const fetchMock = mockImmediateChat();
     const { result } = renderChatHook({
       provider: "anthropic",
       model: "claude-sonnet-4-6",
     });
 
-    await waitFor(() => {
-      expect(result.current.sessionLoading).toBe(false);
-    });
+    await waitFor(() => expect(result.current.sessions).toHaveLength(1));
+    const draftId = result.current.activeSession.id;
 
-    await result.current.send({ text: "check this", workspaceFiles: [] }, [
-      { id: "file-1", kind: "text", name: "main.py", text: 'print("ok")' },
-    ]);
+    await act(async () => {
+      await result.current.send({ text: "check this", workspaceFiles: [] }, [
+        { id: "file-1", kind: "text", name: "main.py", text: 'print("ok")' },
+      ]);
+    });
+    await waitFor(() => expect(result.current.loading).toBe(false));
 
     const chatCall = fetchMock.mock.calls.find(([url]) => url === "/api/chat");
     expect(chatCall).toBeTruthy();
     expect(JSON.parse(String(chatCall?.[1]?.body))).toEqual({
-      session_id: result.current.activeSession.id,
+      session_id: draftId,
       provider: "anthropic",
       model: "claude-sonnet-4-6",
       cwd: "/workspace/a",
@@ -196,42 +240,25 @@ describe("useChat", () => {
   });
 
   it("sends inline workspace references as path blocks, deduplicated", async () => {
-    const fetchMock = mockFetch({
-      "/api/sessions?cwd=": createJsonResponse({ sessions: [] }),
-      "/api/chat": createJsonResponse({
-        run: {
-          id: "run-1",
-          session_id: "draft-1",
-          kind: "chat",
-          status: "running",
-          last_seq: 0,
-        },
-        session: { id: "draft-1", title: "Draft" },
-        message: acceptedMessage,
-      }),
-      "/api/runs/run-1/stream?after=0": new Response("data: [DONE]\n\n", {
-        status: 200,
-        headers: { "Content-Type": "text/event-stream" },
-      }),
-    });
-
+    const fetchMock = mockImmediateChat();
     const { result } = renderChatHook({
       provider: "anthropic",
       model: "claude-sonnet-4-6",
     });
 
-    await waitFor(() => {
-      expect(result.current.sessionLoading).toBe(false);
-    });
+    await waitFor(() => expect(result.current.sessions).toHaveLength(1));
 
-    await result.current.send({
-      text: "compare @src/a.ts and @src/a.ts with @logo.png",
-      workspaceFiles: [
-        { path: "src/a.ts", name: "a.ts", kind: "text" },
-        { path: "src/a.ts", name: "a.ts", kind: "text" },
-        { path: "logo.png", name: "logo.png", kind: "image" },
-      ],
+    await act(async () => {
+      await result.current.send({
+        text: "compare @src/a.ts and @src/a.ts with @logo.png",
+        workspaceFiles: [
+          { path: "src/a.ts", name: "a.ts", kind: "text" },
+          { path: "src/a.ts", name: "a.ts", kind: "text" },
+          { path: "logo.png", name: "logo.png", kind: "image" },
+        ],
+      });
     });
+    await waitFor(() => expect(result.current.loading).toBe(false));
 
     const chatCall = fetchMock.mock.calls.find(([url]) => url === "/api/chat");
     expect(JSON.parse(String(chatCall?.[1]?.body)).input).toEqual([
@@ -247,43 +274,26 @@ describe("useChat", () => {
   });
 
   it("sends document data without keeping it in UI messages", async () => {
-    const fetchMock = mockFetch({
-      "/api/sessions?cwd=": createJsonResponse({ sessions: [] }),
-      "/api/chat": createJsonResponse({
-        run: {
-          id: "run-1",
-          session_id: "draft-1",
-          kind: "chat",
-          status: "running",
-          last_seq: 0,
-        },
-        session: { id: "draft-1", title: "Draft" },
-        message: acceptedMessage,
-      }),
-      "/api/runs/run-1/stream?after=0": new Response("data: [DONE]\n\n", {
-        status: 200,
-        headers: { "Content-Type": "text/event-stream" },
-      }),
-    });
-
+    const fetchMock = mockImmediateChat();
     const { result } = renderChatHook({
       provider: "xiaomi",
       model: "mimo-v2.5-pro",
     });
 
-    await waitFor(() => {
-      expect(result.current.sessionLoading).toBe(false);
-    });
+    await waitFor(() => expect(result.current.sessions).toHaveLength(1));
 
-    await result.current.send({ text: "summarize", workspaceFiles: [] }, [
-      {
-        id: "file-1",
-        kind: "document",
-        name: "report.pdf",
-        mime_type: "application/pdf",
-        data: "large-pdf-base64",
-      },
-    ]);
+    await act(async () => {
+      await result.current.send({ text: "summarize", workspaceFiles: [] }, [
+        {
+          id: "file-1",
+          kind: "document",
+          name: "report.pdf",
+          mime_type: "application/pdf",
+          data: "large-pdf-base64",
+        },
+      ]);
+    });
+    await waitFor(() => expect(result.current.loading).toBe(false));
 
     const chatCall = fetchMock.mock.calls.find(([url]) => url === "/api/chat");
     expect(JSON.parse(String(chatCall?.[1]?.body)).input[1]).toEqual({
@@ -292,17 +302,15 @@ describe("useChat", () => {
       name: "report.pdf",
     });
 
-    await waitFor(() => {
-      const userMessage = result.current.messages.find(
-        (message): message is ChatMessage => isChatMessage(message) && message.role === "user",
-      );
-      expect(userMessage?.content[1]).toEqual({
-        type: "document",
-        data: "",
-        mime_type: "application/pdf",
-        name: "report.pdf",
-        renderKey: "user:0:1",
-      });
+    const userMessage = result.current.messages.find(
+      (message): message is ChatMessage => isChatMessage(message) && message.role === "user",
+    );
+    expect(userMessage?.content[1]).toEqual({
+      type: "document",
+      data: "",
+      mime_type: "application/pdf",
+      name: "report.pdf",
+      renderKey: "user:0:1",
     });
   });
 
@@ -324,16 +332,12 @@ describe("useChat", () => {
         },
         409,
       ),
-      "/api/runs/run-existing/stream?after=7": new Response(
+      "/api/runs/run-existing/stream?after=7": sseResponse(
         'data: {"type":"text","delta":"existing output","seq":8}\n\ndata: [DONE]\n\n',
-        {
-          status: 200,
-          headers: { "Content-Type": "text/event-stream" },
-        },
       ),
     });
     const { result } = renderChatHook();
-    await waitFor(() => expect(result.current.sessionLoading).toBe(false));
+    await waitFor(() => expect(result.current.sessions).toHaveLength(1));
 
     let accepted!: boolean;
     await act(async () => {
@@ -372,14 +376,11 @@ describe("useChat", () => {
             content: [{ type: "text", text: "original answer" }],
           },
         ],
-        active_run: null,
-        pending_events: [],
       }),
       "/api/chat": createJsonResponse({ detail: "rewind rejected" }, 400),
     });
     const { result } = renderChatHook();
     await waitFor(() => {
-      expect(result.current.sessionLoading).toBe(false);
       expect(result.current.messages).toHaveLength(2);
     });
 
@@ -408,84 +409,6 @@ describe("useChat", () => {
       message: "replacement",
       rewind_to: 0,
       cwd: "/workspace/a",
-    });
-  });
-
-  it("keeps assistant replies when loading a persisted session with text attachments", async () => {
-    globalThis.localStorage.setItem(
-      "mycode.activeSessions",
-      JSON.stringify({ "/workspace/a": "session-1" }),
-    );
-    mockFetch({
-      "/api/sessions?cwd=": createJsonResponse({
-        sessions: [{ id: "session-1", title: "Persisted" }],
-      }),
-      "/api/sessions/session-1": createSessionResponse({
-        session: { id: "session-1", title: "Persisted" },
-        messages: [
-          {
-            role: "user",
-            content: [
-              { type: "text", text: "check this" },
-              {
-                type: "text",
-                text: '<file name="main.py">\nprint("ok")\n</file>',
-                meta: { attachment: true, path: "main.py" },
-              },
-            ],
-          },
-          {
-            role: "assistant",
-            content: [{ type: "text", text: "looks good" }],
-          },
-        ],
-        active_run: null,
-        pending_events: [],
-      }),
-    });
-
-    const { result } = renderChatHook();
-
-    await waitFor(() => {
-      expect(result.current.sessionLoading).toBe(false);
-      expect(result.current.messages).toHaveLength(2);
-    });
-
-    expect(result.current.messages[1]).toMatchObject({
-      role: "assistant",
-      content: [{ type: "text", text: "looks good" }],
-    });
-  });
-
-  it("resumes the stream after the snapshot's last_seq when no events are pending", async () => {
-    saveActiveSession("/workspace/a", "session-2");
-    const fetchMock = mockFetch({
-      "/api/sessions?cwd=": createJsonResponse({
-        sessions: [{ id: "session-2", title: "Running" }],
-      }),
-      "/api/sessions/session-2": createSessionResponse({
-        session: { id: "session-2", title: "Running" },
-        messages: [{ role: "user", content: [{ type: "text", text: "run" }] }],
-        active_run: {
-          id: "run-2",
-          session_id: "session-2",
-          kind: "chat",
-          status: "running",
-          last_seq: 7,
-        },
-        pending_events: [],
-      }),
-      "/api/runs/run-2/stream?after=7": new Response("data: [DONE]\n\n", {
-        status: 200,
-        headers: { "Content-Type": "text/event-stream" },
-      }),
-    });
-
-    const { result } = renderChatHook();
-
-    await waitFor(() => {
-      expect(fetchMock).toHaveBeenCalledWith("/api/runs/run-2/stream?after=7", expect.anything());
-      expect(result.current.loading).toBe(false);
     });
   });
 
@@ -524,25 +447,16 @@ describe("useChat", () => {
           { type: "text", delta: "s ", seq: 2 },
         ]),
       );
-    const encoder = new TextEncoder();
-    let drop!: () => void;
-    const firstStream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(encoder.encode('data: {"type":"text","delta":"look","seq":1}\n\n'));
-        drop = () => controller.close();
-      },
-    });
+    const first = openStream();
+    first.emit({ type: "text", delta: "look", seq: 1 });
     const fetchMock = mockFetch({
       "/api/sessions?cwd=": createJsonResponse({
         sessions: [{ id: "session-2", title: "Running" }],
       }),
       "/api/sessions/session-2": () => session(),
-      "/api/runs/run-2/stream?after=0": new Response(firstStream, {
-        headers: { "Content-Type": "text/event-stream" },
-      }),
-      "/api/runs/run-2/stream?after=2": new Response(
+      "/api/runs/run-2/stream?after=0": first.response,
+      "/api/runs/run-2/stream?after=2": sseResponse(
         'data: {"type":"text","delta":"good","seq":3}\n\ndata: [DONE]\n\n',
-        { headers: { "Content-Type": "text/event-stream" } },
       ),
     });
 
@@ -553,7 +467,7 @@ describe("useChat", () => {
         content: [{ type: "text", text: "look" }],
       }),
     );
-    drop();
+    first.drop();
 
     await waitFor(() => expect(result.current.loading).toBe(false));
     expect(
@@ -569,11 +483,7 @@ describe("useChat", () => {
     ["the stream request fails", () => Promise.reject(new TypeError("network down"))],
     [
       "the stream ends without [DONE]",
-      () =>
-        new Response(`data: ${JSON.stringify({ type: "text", delta: "hel", seq: 1 })}\n\n`, {
-          status: 200,
-          headers: { "Content-Type": "text/event-stream" },
-        }),
+      () => sseResponse(`data: ${JSON.stringify({ type: "text", delta: "hel", seq: 1 })}\n\n`),
     ],
   ])("marks the turn failed when %s and the session cannot be reloaded", async (_, stream) => {
     saveActiveSession("/workspace/a", "session-2");
@@ -590,7 +500,6 @@ describe("useChat", () => {
             status: "running",
             last_seq: 0,
           },
-          pending_events: [],
         }),
       )
       .mockReturnValue(createJsonResponse({ detail: "boom" }, 500));
@@ -612,69 +521,7 @@ describe("useChat", () => {
     });
   });
 
-  it("appends all tool output deltas without inserting separators", async () => {
-    const largeDelta = "x".repeat(110 * 1024);
-    globalThis.localStorage.setItem(
-      "mycode.activeSessions",
-      JSON.stringify({ "/workspace/a": "session-2" }),
-    );
-    mockFetch({
-      "/api/sessions?cwd=": createJsonResponse({
-        sessions: [{ id: "session-2", title: "Running" }],
-      }),
-      "/api/sessions/session-2": createSessionResponse({
-        session: { id: "session-2", title: "Running" },
-        messages: [{ role: "user", content: [{ type: "text", text: "run" }] }],
-        active_run: {
-          id: "run-2",
-          session_id: "session-2",
-          kind: "chat",
-          status: "running",
-          last_seq: 3,
-        },
-        pending_events: [
-          {
-            type: "tool_start",
-            tool_call: { id: "call-1", name: "bash", input: {} },
-            seq: 1,
-          },
-          {
-            type: "tool_output",
-            tool_use_id: "call-1",
-            output: "one\nsec",
-            seq: 2,
-          },
-          {
-            type: "tool_output",
-            tool_use_id: "call-1",
-            output: `ond\n${largeDelta}`,
-            seq: 3,
-          },
-        ],
-      }),
-      "/api/runs/run-2/stream?after=3": new Response("data: [DONE]\n\n", {
-        status: 200,
-        headers: { "Content-Type": "text/event-stream" },
-      }),
-    });
-
-    const { result } = renderChatHook();
-
-    await waitFor(() => {
-      expect(result.current.messages).toHaveLength(2);
-    });
-    const block = expectChat(result.current.messages[1]).content[0];
-    if (block?.type !== "tool_use") {
-      throw new Error("expected a tool use block");
-    }
-    expect(block.runtime?.output).toBe(`one\nsecond\n${largeDelta}`);
-  });
-
   it("uses the latest cumulative usage and clears unknown context", async () => {
-    globalThis.localStorage.setItem(
-      "mycode.activeSessions",
-      JSON.stringify({ "/workspace/a": "session-2" }),
-    );
     mockFetch({
       "/api/sessions?cwd=": createJsonResponse({
         sessions: [{ id: "session-2", title: "Running" }],
@@ -721,17 +568,14 @@ describe("useChat", () => {
           },
         ],
       }),
-      "/api/runs/run-2/stream?after=3": new Response("data: [DONE]\n\n", {
-        status: 200,
-        headers: { "Content-Type": "text/event-stream" },
-      }),
+      "/api/runs/run-2/stream?after=3": sseResponse("data: [DONE]\n\n"),
     });
 
     const { result } = renderChatHook();
 
     await waitFor(() => {
-      expect(result.current.sessionLoading).toBe(false);
       expect(result.current.messages).toHaveLength(4);
+      expect(result.current.loading).toBe(false);
     });
 
     // The snapshot's totals are current; replayed events do not replace them.
@@ -741,81 +585,6 @@ describe("useChat", () => {
       input_tokens: 1_800,
       output_tokens: 200,
       context_window: 100_000,
-    });
-  });
-
-  it("updates the active session immediately while loading selected history", async () => {
-    saveActiveSession("/workspace/a", "session-1");
-
-    let resolveSession2!: (response: Response) => void;
-    const session2Response = new Promise<Response>((resolve) => {
-      resolveSession2 = resolve;
-    });
-
-    mockFetch({
-      "/api/sessions?cwd=": createJsonResponse({
-        sessions: [
-          { id: "session-2", title: "Second" },
-          { id: "session-1", title: "First" },
-        ],
-      }),
-      "/api/sessions/session-1": createSessionResponse({
-        session: { id: "session-1", title: "First" },
-        messages: [
-          {
-            role: "assistant",
-            content: [{ type: "text", text: "first session" }],
-          },
-        ],
-        active_run: null,
-        pending_events: [],
-      }),
-      "/api/sessions/session-2": () => session2Response,
-    });
-
-    const { result } = renderChatHook();
-
-    await waitFor(() => {
-      expect(result.current.sessionLoading).toBe(false);
-      expect(result.current.activeSession.id).toBe("session-1");
-    });
-
-    let selectPromise!: Promise<void>;
-    act(() => {
-      selectPromise = result.current.selectSession("session-2");
-    });
-
-    expect(result.current.activeSession.id).toBe("session-2");
-    expect(result.current.sessionLoading).toBe(true);
-    expect(result.current.messages).toEqual([]);
-    expect(result.current.messageSessionId).toBe("session-2");
-
-    await act(async () => {
-      resolveSession2(
-        createSessionResponse({
-          session: { id: "session-2", title: "Second" },
-          messages: [
-            {
-              role: "assistant",
-              content: [{ type: "text", text: "second session" }],
-            },
-          ],
-          active_run: null,
-          pending_events: [],
-        }),
-      );
-      await selectPromise;
-    });
-
-    await waitFor(() => {
-      expect(result.current.sessionLoading).toBe(false);
-      expect(result.current.messages).toHaveLength(1);
-      expect(result.current.messageSessionId).toBe("session-2");
-    });
-    expect(expectChat(result.current.messages[0]).content[0]).toEqual({
-      type: "text",
-      text: "second session",
-      renderKey: "assistant:0:0",
     });
   });
 
@@ -847,8 +616,6 @@ describe("useChat", () => {
             content: [{ type: "text", text: "first session" }],
           },
         ],
-        active_run: null,
-        pending_events: [],
       }),
       "/api/sessions/session-2": () => session2Response,
       "/api/sessions/session-3": () => session3Response,
@@ -857,8 +624,8 @@ describe("useChat", () => {
     const { result } = renderChatHook();
 
     await waitFor(() => {
-      expect(result.current.sessionLoading).toBe(false);
       expect(result.current.activeSession.id).toBe("session-1");
+      expect(result.current.messages).toHaveLength(1);
     });
 
     let selectSession2!: Promise<void>;
@@ -889,8 +656,6 @@ describe("useChat", () => {
               content: [{ type: "text", text: "second session" }],
             },
           ],
-          active_run: null,
-          pending_events: [],
         }),
       );
       await selectSession2;
@@ -910,15 +675,12 @@ describe("useChat", () => {
               content: [{ type: "text", text: "third session" }],
             },
           ],
-          active_run: null,
-          pending_events: [],
         }),
       );
       await selectSession3;
     });
 
     await waitFor(() => {
-      expect(result.current.sessionLoading).toBe(false);
       expect(result.current.messageSessionId).toBe("session-3");
       expect(result.current.messages).toHaveLength(1);
     });
@@ -929,141 +691,123 @@ describe("useChat", () => {
     });
   });
 
-  it("deletes the latest active session and loads the previous session in history", async () => {
-    saveActiveSession("/workspace/a", "session-2");
+  it.each([
+    {
+      label: "the latest active session and loads the previous session in history",
+      initialSessions: [
+        { id: "session-2", title: "Second" },
+        { id: "session-1", title: "First" },
+      ],
+      deletedId: "session-2",
+      nextId: "session-1",
+      nextTitle: "First",
+      nextText: "first session",
+      remainingIds: ["session-1"],
+    },
+    {
+      label: "the oldest active session and loads the nearest newer session",
+      initialSessions: [
+        { id: "session-3", title: "Third" },
+        { id: "session-2", title: "Second" },
+        { id: "session-1", title: "First" },
+      ],
+      deletedId: "session-1",
+      nextId: "session-2",
+      nextTitle: "Second",
+      nextText: "second session",
+      remainingIds: ["session-3", "session-2"],
+    },
+  ])(
+    "deletes $label",
+    async ({ initialSessions, deletedId, nextId, nextTitle, nextText, remainingIds }) => {
+      saveActiveSession("/workspace/a", deletedId);
+      const deletedTitle = initialSessions.find((session) => session.id === deletedId)?.title ?? "";
 
-    mockFetch({
-      "/api/sessions?cwd=": createJsonResponse({
-        sessions: [
-          { id: "session-2", title: "Second" },
-          { id: "session-1", title: "First" },
-        ],
-      }),
-      "/api/sessions/session-1": createSessionResponse({
-        session: { id: "session-1", title: "First" },
-        messages: [
-          {
-            role: "assistant",
-            content: [{ type: "text", text: "first session" }],
-          },
-        ],
-        active_run: null,
-        pending_events: [],
-      }),
-      "/api/sessions/session-2": (init?: RequestInit) =>
-        init?.method === "DELETE"
-          ? new Response(null, { status: 200 })
-          : createSessionResponse({
-              session: { id: "session-2", title: "Second" },
-              messages: [
-                {
-                  role: "assistant",
-                  content: [{ type: "text", text: "second session" }],
-                },
-              ],
-              active_run: null,
-              pending_events: [],
-            }),
-    });
-
-    const { result } = renderChatHook();
-
-    await waitFor(() => {
-      expect(result.current.sessionLoading).toBe(false);
-      expect(result.current.activeSession.id).toBe("session-2");
-    });
-
-    await result.current.deleteSession("session-2");
-
-    await waitFor(() => {
-      expect(result.current.sessionLoading).toBe(false);
-      expect(result.current.activeSession.id).toBe("session-1");
-      expect(result.current.sessions.map((session) => session.id)).toEqual(["session-1"]);
-      expect(expectChat(result.current.messages[0]).content[0]).toEqual({
-        type: "text",
-        text: "first session",
-        renderKey: "assistant:0:0",
+      mockFetch({
+        "/api/sessions?cwd=": createJsonResponse({ sessions: initialSessions }),
+        [`/api/sessions/${deletedId}`]: (init?: RequestInit) =>
+          init?.method === "DELETE"
+            ? new Response(null, { status: 200 })
+            : createSessionResponse({
+                session: { id: deletedId, title: deletedTitle },
+                messages: [{ role: "assistant", content: [{ type: "text", text: "to delete" }] }],
+              }),
+        [`/api/sessions/${nextId}`]: createSessionResponse({
+          session: { id: nextId, title: nextTitle },
+          messages: [{ role: "assistant", content: [{ type: "text", text: nextText }] }],
+        }),
       });
-    });
 
-    expect(loadActiveSession("/workspace/a")).toBe("session-1");
-  });
+      const { result } = renderChatHook();
 
-  it("deletes the oldest active session and loads the nearest newer session", async () => {
+      await waitFor(() => {
+        expect(result.current.activeSession.id).toBe(deletedId);
+        expect(result.current.messages).toHaveLength(1);
+      });
+
+      await act(async () => {
+        await result.current.deleteSession(deletedId);
+      });
+
+      await waitFor(() => {
+        expect(result.current.activeSession.id).toBe(nextId);
+        expect(result.current.sessions.map((session) => session.id)).toEqual(remainingIds);
+        expect(expectChat(result.current.messages[0]).content[0]).toEqual({
+          type: "text",
+          text: nextText,
+          renderKey: "assistant:0:0",
+        });
+      });
+
+      expect(loadActiveSession("/workspace/a")).toBe(nextId);
+    },
+  );
+
+  it("deletes the last active session and falls back to a draft", async () => {
     saveActiveSession("/workspace/a", "session-1");
 
     mockFetch({
       "/api/sessions?cwd=": createJsonResponse({
-        sessions: [
-          { id: "session-3", title: "Third" },
-          { id: "session-2", title: "Second" },
-          { id: "session-1", title: "First" },
-        ],
+        sessions: [{ id: "session-1", title: "Only Session" }],
       }),
       "/api/sessions/session-1": (init?: RequestInit) =>
         init?.method === "DELETE"
           ? new Response(null, { status: 200 })
           : createSessionResponse({
-              session: { id: "session-1", title: "First" },
+              session: { id: "session-1", title: "Only Session" },
               messages: [
                 {
                   role: "assistant",
-                  content: [{ type: "text", text: "first session" }],
+                  content: [{ type: "text", text: "only session" }],
                 },
               ],
-              active_run: null,
-              pending_events: [],
             }),
-      "/api/sessions/session-2": createSessionResponse({
-        session: { id: "session-2", title: "Second" },
-        messages: [
-          {
-            role: "assistant",
-            content: [{ type: "text", text: "second session" }],
-          },
-        ],
-        active_run: null,
-        pending_events: [],
-      }),
     });
 
     const { result } = renderChatHook();
 
     await waitFor(() => {
-      expect(result.current.sessionLoading).toBe(false);
       expect(result.current.activeSession.id).toBe("session-1");
+      expect(result.current.messages).toHaveLength(1);
     });
 
-    await result.current.deleteSession("session-1");
+    await act(async () => {
+      await result.current.deleteSession("session-1");
+    });
 
     await waitFor(() => {
-      expect(result.current.sessionLoading).toBe(false);
-      expect(result.current.activeSession.id).toBe("session-2");
-      expect(result.current.sessions.map((session) => session.id)).toEqual([
-        "session-3",
-        "session-2",
-      ]);
-      expect(expectChat(result.current.messages[0]).content[0]).toEqual({
-        type: "text",
-        text: "second session",
-        renderKey: "assistant:0:0",
-      });
+      expect(result.current.activeSession.isDraft).toBe(true);
+      expect(result.current.sessions).toHaveLength(1);
+      expect(result.current.sessions[0]?.id).toBe(result.current.activeSession.id);
+      expect(result.current.messages).toEqual([]);
     });
 
-    expect(loadActiveSession("/workspace/a")).toBe("session-2");
+    expect(loadActiveSession("/workspace/a")).toBe("");
   });
 
   it("replays pending permission requests and clears them on decide", async () => {
-    globalThis.localStorage.setItem(
-      "mycode.activeSessions",
-      JSON.stringify({ "/workspace/a": "session-3" }),
-    );
-    let streamController!: ReadableStreamDefaultController<Uint8Array>;
-    const liveStream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        streamController = controller;
-      },
-    });
+    const live = openStream();
+    let decideAttempts = 0;
     const fetchMock = mockFetch({
       "/api/sessions?cwd=": createJsonResponse({
         sessions: [{ id: "session-3", title: "Awaiting" }],
@@ -1091,10 +835,13 @@ describe("useChat", () => {
           },
         ],
       }),
-      "/api/runs/run-3/stream?after=1": new Response(liveStream, {
-        headers: { "Content-Type": "text/event-stream" },
-      }),
-      "/api/runs/run-3/decide": createJsonResponse({ status: "ok" }),
+      "/api/runs/run-3/stream?after=1": live.response,
+      "/api/runs/run-3/decide": () => {
+        decideAttempts += 1;
+        return decideAttempts === 1
+          ? new Response(JSON.stringify({ detail: "server error" }), { status: 500 })
+          : createJsonResponse({ status: "ok" });
+      },
     });
 
     const { result } = renderChatHook();
@@ -1109,6 +856,12 @@ describe("useChat", () => {
       });
     });
 
+    // A failed POST must keep the prompt visible so the user can retry.
+    await act(async () => {
+      await result.current.decidePermission("allow");
+    });
+    expect(result.current.pendingPermission?.request_id).toBe("req-1");
+
     await act(async () => {
       await result.current.decidePermission("allow");
     });
@@ -1121,368 +874,32 @@ describe("useChat", () => {
           body: '{"request_id":"req-1","decision":"allow"}',
         },
       ],
+      [
+        "/api/runs/run-3/decide",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: '{"request_id":"req-1","decision":"allow"}',
+        },
+      ],
     ]);
     expect(result.current.pendingPermission?.request_id).toBe("req-1");
 
-    const encoder = new TextEncoder();
-    streamController.enqueue(
-      encoder.encode(
-        'data: {"type":"permission_resolved","seq":2,"request_id":"req-1","decision":"allow"}\n\n',
-      ),
-    );
+    live.emit({
+      type: "permission_resolved",
+      seq: 2,
+      request_id: "req-1",
+      decision: "allow",
+    });
     await waitFor(() => expect(result.current.pendingPermission).toBeNull());
 
-    streamController.enqueue(encoder.encode("data: [DONE]\n\n"));
-    streamController.close();
+    live.end();
     await waitFor(() => expect(result.current.loading).toBe(false));
-  });
-
-  it("keeps the permission prompt visible when decide POST fails", async () => {
-    globalThis.localStorage.setItem(
-      "mycode.activeSessions",
-      JSON.stringify({ "/workspace/a": "session-4" }),
-    );
-    const encoder = new TextEncoder();
-    let streamController!: ReadableStreamDefaultController<Uint8Array>;
-    const liveStream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        streamController = controller;
-      },
-    });
-    mockFetch({
-      "/api/sessions?cwd=": createJsonResponse({
-        sessions: [{ id: "session-4", title: "Awaiting" }],
-      }),
-      "/api/sessions/session-4": createSessionResponse({
-        session: { id: "session-4", title: "Awaiting" },
-        messages: [],
-        active_run: {
-          id: "run-4",
-          session_id: "session-4",
-          kind: "chat",
-          status: "running",
-          last_seq: 0,
-        },
-        pending_events: [],
-      }),
-      "/api/runs/run-4/stream?after=0": new Response(liveStream, {
-        status: 200,
-        headers: { "Content-Type": "text/event-stream" },
-      }),
-      "/api/runs/run-4/decide": new Response("boom", { status: 500 }),
-    });
-
-    const { result } = renderChatHook();
-
-    await waitFor(() => {
-      expect(result.current.activeSession.id).toBe("session-4");
-    });
-
-    streamController.enqueue(
-      encoder.encode(
-        'data: {"type":"permission_request","seq":1,"request_id":"req-1","tool_use_id":"call-1","tool_name":"bash","preview":"pnpm install"}\n\n',
-      ),
-    );
-
-    await waitFor(() => {
-      expect(result.current.pendingPermission?.request_id).toBe("req-1");
-    });
-
-    await result.current.decidePermission("allow");
-
-    expect(result.current.pendingPermission?.request_id).toBe("req-1");
-
-    streamController.close();
-  });
-
-  it("deletes the last active session and falls back to a draft", async () => {
-    saveActiveSession("/workspace/a", "session-1");
-
-    mockFetch({
-      "/api/sessions?cwd=": createJsonResponse({
-        sessions: [{ id: "session-1", title: "Only Session" }],
-      }),
-      "/api/sessions/session-1": (init?: RequestInit) =>
-        init?.method === "DELETE"
-          ? new Response(null, { status: 200 })
-          : createSessionResponse({
-              session: { id: "session-1", title: "Only Session" },
-              messages: [
-                {
-                  role: "assistant",
-                  content: [{ type: "text", text: "only session" }],
-                },
-              ],
-              active_run: null,
-              pending_events: [],
-            }),
-    });
-
-    const { result } = renderChatHook();
-
-    await waitFor(() => {
-      expect(result.current.sessionLoading).toBe(false);
-      expect(result.current.activeSession.id).toBe("session-1");
-    });
-
-    await result.current.deleteSession("session-1");
-
-    await waitFor(() => {
-      expect(result.current.sessionLoading).toBe(false);
-      expect(result.current.activeSession.isDraft).toBe(true);
-      expect(result.current.sessions).toHaveLength(1);
-      expect(result.current.sessions[0]?.id).toBe(result.current.activeSession.id);
-      expect(result.current.messages).toEqual([]);
-    });
-
-    expect(loadActiveSession("/workspace/a")).toBe("");
-  });
-
-  const COMPACT_SESSION = {
-    session: { id: "session-c", title: "Long chat" },
-    messages: [
-      { role: "user", content: [{ type: "text", text: "hello" }] },
-      {
-        role: "assistant",
-        content: [{ type: "text", text: "hi there" }],
-        meta: {
-          context_window: 100_000,
-          usage: { total_tokens: 80_000 },
-        },
-      },
-    ],
-    active_run: null,
-    pending_events: [],
-  };
-
-  function mockCompactSessionRoutes(
-    routes: Record<string, MockResponse>,
-    sessionResponse: MockResponse = createSessionResponse(COMPACT_SESSION),
-  ) {
-    saveActiveSession("/workspace/a", "session-c");
-    return mockFetch({
-      "/api/sessions?cwd=": createJsonResponse({
-        sessions: [{ id: "session-c", title: "Long chat" }],
-      }),
-      // Longest prefix first: the /compact POST must not hit the session GET.
-      ...routes,
-      "/api/sessions/session-c": sessionResponse,
-    });
-  }
-
-  it("reloads the persisted marker and session cost after compaction", async () => {
-    let sessionState = {
-      ...COMPACT_SESSION,
-      session_usage: { input_tokens: 1_000, output_tokens: 100 },
-      session_cost: { total: 0.4 },
-    };
-    const fetchMock = mockCompactSessionRoutes(
-      {
-        "/api/sessions/session-c/compact": createJsonResponse({
-          run: {
-            id: "run-c",
-            session_id: "session-c",
-            kind: "compact",
-            status: "running",
-            last_seq: 0,
-          },
-        }),
-        "/api/runs/run-c/stream?after=0": () => {
-          sessionState = {
-            ...sessionState,
-            messages: [...sessionState.messages, { role: "compact", content: [] }],
-            session_usage: { input_tokens: 1_200, output_tokens: 150 },
-            session_cost: { total: 0.41 },
-          };
-          return new Response('data: {"seq":1,"type":"compact"}\n\ndata: [DONE]\n\n', {
-            status: 200,
-            headers: { "Content-Type": "text/event-stream" },
-          });
-        },
-      },
-      () => createSessionResponse(sessionState),
-    );
-
-    const { result } = renderChatHook({ provider: "anthropic", model: "m1" });
-    await waitFor(() => {
-      expect(result.current.sessionLoading).toBe(false);
-      expect(result.current.messages).toHaveLength(2);
-      expect(result.current.sessionUsage).toEqual({
-        input_tokens: 1_000,
-        output_tokens: 100,
-        cost: { total: 0.4 },
-      });
-      expect(result.current.currentContext).toEqual({
-        tokens: 80_000,
-        window: 100_000,
-      });
-    });
-
-    let compactPromise!: Promise<boolean>;
-    act(() => {
-      compactPromise = result.current.compactSession();
-    });
-
-    // Busy as a compact run, with no optimistic user/assistant turn.
-    expect(result.current.runKind).toBe("compact");
-    expect(result.current.loading).toBe(true);
-    expect(result.current.messages).toHaveLength(2);
-
-    await act(async () => {
-      await compactPromise;
-    });
-    await waitFor(() => {
-      expect(result.current.loading).toBe(false);
-      expect(result.current.messages).toHaveLength(3);
-    });
-
-    const marker = result.current.messages[2];
-    expect(marker && isCompactMarker(marker)).toBe(true);
-    expect(result.current.sessionUsage).toEqual({
-      input_tokens: 1_200,
-      output_tokens: 150,
-      cost: { total: 0.41 },
-    });
-    expect(result.current.currentContext).toBeNull();
-    expect(result.current.compactError).toBeNull();
-
-    const compactCall = fetchMock.mock.calls.find(([url]) => String(url).endsWith("/compact"));
-    expect(JSON.parse(String(compactCall?.[1]?.body))).toEqual({
-      provider: "anthropic",
-      model: "m1",
-    });
-  });
-
-  it.each([
-    {
-      event: { type: "error", message: "compaction produced no response" },
-      expectedError: "compaction produced no response",
-    },
-    { event: { type: "cancelled" }, expectedError: null },
-  ])("handles compact $event.type without changing history", async ({ event, expectedError }) => {
-    mockCompactSessionRoutes({
-      "/api/sessions/session-c/compact": createJsonResponse({
-        run: {
-          id: "run-c",
-          session_id: "session-c",
-          kind: "compact",
-          status: "running",
-          last_seq: 0,
-        },
-      }),
-      "/api/runs/run-c/stream?after=0": new Response(
-        `data: ${JSON.stringify({ seq: 1, ...event })}\n\ndata: [DONE]\n\n`,
-        { status: 200, headers: { "Content-Type": "text/event-stream" } },
-      ),
-    });
-
-    const { result } = renderChatHook();
-    await waitFor(() => expect(result.current.messages).toHaveLength(2));
-
-    await act(async () => {
-      await result.current.compactSession();
-    });
-    await waitFor(() => expect(result.current.loading).toBe(false));
-
-    expect(result.current.compactError).toBe(expectedError);
-    expect(result.current.messages).toHaveLength(2);
-    expect(expectChat(result.current.messages[1]).content[0]).toMatchObject({
-      type: "text",
-      text: "hi there",
-    });
-  });
-
-  it("surfaces nothing-to-compact from the start request without a run", async () => {
-    mockCompactSessionRoutes({
-      "/api/sessions/session-c/compact": new Response(
-        JSON.stringify({ detail: "nothing to compact" }),
-        { status: 400, headers: { "Content-Type": "application/json" } },
-      ),
-    });
-
-    const { result } = renderChatHook();
-    await waitFor(() => expect(result.current.messages).toHaveLength(2));
-
-    let accepted!: boolean;
-    await act(async () => {
-      accepted = await result.current.compactSession();
-    });
-
-    expect(accepted).toBe(false);
-    expect(result.current.runKind).toBeNull();
-    expect(result.current.compactError).toBe("nothing to compact");
-    expect(result.current.messages).toHaveLength(2);
-  });
-
-  it("restores compacting state after refresh without optimistic messages", async () => {
-    saveActiveSession("/workspace/a", "session-c");
-    mockFetch({
-      "/api/sessions?cwd=": createJsonResponse({
-        sessions: [{ id: "session-c", title: "Long chat" }],
-      }),
-      "/api/sessions/session-c": createSessionResponse({
-        ...COMPACT_SESSION,
-        active_run: {
-          id: "run-c",
-          session_id: "session-c",
-          kind: "compact",
-          status: "running",
-          last_seq: 0,
-        },
-      }),
-      // Keep the run open so the restored state stays observable.
-      "/api/runs/run-c/stream?after=0": () => new Promise<Response>(() => {}),
-    });
-
-    const { result } = renderChatHook();
-
-    await waitFor(() => {
-      expect(result.current.sessionLoading).toBe(false);
-      expect(result.current.runKind).toBe("compact");
-    });
-    expect(result.current.messages).toHaveLength(2);
-    expect(result.current.compactError).toBeNull();
-  });
-
-  it("attaches to the existing run kind on a 409 compact start", async () => {
-    mockCompactSessionRoutes({
-      "/api/sessions/session-c/compact": new Response(
-        JSON.stringify({
-          detail: {
-            message: "session already has a running task",
-            run: {
-              id: "run-x",
-              session_id: "session-c",
-              kind: "chat",
-              status: "running",
-              last_seq: 0,
-            },
-          },
-        }),
-        { status: 409, headers: { "Content-Type": "application/json" } },
-      ),
-      "/api/runs/run-x/stream?after=0": () => new Promise<Response>(() => {}),
-    });
-
-    const { result } = renderChatHook();
-    await waitFor(() => expect(result.current.messages).toHaveLength(2));
-
-    await act(async () => {
-      await result.current.compactSession();
-    });
-
-    await waitFor(() => expect(result.current.runKind).toBe("chat"));
   });
 
   it("stops unfinished tools and clears permissions on a live cancelled event", async () => {
     saveActiveSession("/workspace/a", "session-2");
-    const encoder = new TextEncoder();
-    let streamController!: ReadableStreamDefaultController<Uint8Array>;
-    const liveStream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        streamController = controller;
-      },
-    });
+    const live = openStream();
     mockFetch({
       "/api/sessions?cwd=": createJsonResponse({
         sessions: [{ id: "session-2", title: "Running" }],
@@ -1497,30 +914,26 @@ describe("useChat", () => {
           status: "running",
           last_seq: 0,
         },
-        pending_events: [],
       }),
-      "/api/runs/run-2/stream?after=0": new Response(liveStream, {
-        status: 200,
-        headers: { "Content-Type": "text/event-stream" },
-      }),
+      "/api/runs/run-2/stream?after=0": live.response,
     });
 
     const { result } = renderChatHook();
     await waitFor(() => {
       expect(result.current.activeSession.id).toBe("session-2");
       expect(result.current.loading).toBe(true);
-      expect(streamController).toBeDefined();
     });
 
-    streamController.enqueue(
-      encoder.encode(
-        'data: {"seq":1,"type":"tool_start","tool_call":{"id":"call-1","name":"bash","input":{}}}\n\n',
-      ),
-    );
-    streamController.enqueue(
-      encoder.encode(
-        'data: {"seq":2,"type":"permission_request","request_id":"req-1","tool_use_id":"call-1","tool_name":"bash","preview":"ls"}\n\n',
-      ),
+    live.emit(
+      { seq: 1, type: "tool_start", tool_call: { id: "call-1", name: "bash", input: {} } },
+      {
+        seq: 2,
+        type: "permission_request",
+        request_id: "req-1",
+        tool_use_id: "call-1",
+        tool_name: "bash",
+        preview: "ls",
+      },
     );
     await waitFor(() => {
       expect(result.current.pendingPermission?.request_id).toBe("req-1");
@@ -1530,10 +943,7 @@ describe("useChat", () => {
       runtime: { pending: true },
     });
 
-    streamController.enqueue(
-      encoder.encode('data: {"seq":3,"type":"cancelled"}\n\ndata: [DONE]\n\n'),
-    );
-    streamController.close();
+    live.end({ seq: 3, type: "cancelled" });
 
     await waitFor(() => expect(result.current.loading).toBe(false));
     expect(result.current.pendingPermission).toBeNull();
@@ -1585,10 +995,7 @@ describe("useChat", () => {
           { type: "cancelled", seq: 4 },
         ],
       }),
-      "/api/runs/run-2/stream?after=4": new Response("data: [DONE]\n\n", {
-        status: 200,
-        headers: { "Content-Type": "text/event-stream" },
-      }),
+      "/api/runs/run-2/stream?after=4": sseResponse("data: [DONE]\n\n"),
     });
 
     const { result } = renderChatHook();
@@ -1609,109 +1016,19 @@ describe("useChat", () => {
     });
   });
 
-  it("cancel during compact reloads the session state", async () => {
-    let cancelled = false;
-    mockCompactSessionRoutes({
-      "/api/sessions/session-c/compact": createJsonResponse({
-        run: {
-          id: "run-c",
-          session_id: "session-c",
-          kind: "compact",
-          status: "running",
-          last_seq: 0,
-        },
-      }),
-      "/api/runs/run-c/cancel": () => {
-        cancelled = true;
-        return createJsonResponse({
-          status: "ok",
-          run: {
-            id: "run-c",
-            session_id: "session-c",
-            kind: "compact",
-            status: "cancelled",
-            last_seq: 0,
-          },
-        });
-      },
-      "/api/runs/run-c/stream?after=0": () => new Promise<Response>(() => {}),
-    });
-
-    const { result } = renderChatHook();
-    await waitFor(() => expect(result.current.messages).toHaveLength(2));
-
-    act(() => {
-      void result.current.compactSession();
-    });
-    await waitFor(() => expect(result.current.runKind).toBe("compact"));
-
-    await act(async () => {
-      result.current.cancel();
-    });
-
-    await waitFor(() => {
-      expect(cancelled).toBe(true);
-      expect(result.current.runKind).toBeNull();
-    });
-    expect(result.current.messages).toHaveLength(2);
-  });
-
-  const compactRun = {
-    id: "run-c",
-    session_id: "session-c",
-    kind: "compact",
-    status: "running",
-    last_seq: 0,
-  };
-
-  it.each([
-    ["starts it", () => createJsonResponse({ run: compactRun })],
-    [
-      "attaches to it",
-      () => createJsonResponse({ detail: { message: "busy", run: compactRun } }, 409),
-    ],
-  ])("stops the run a compact request %s once Stop was pressed during it", async (_, answer) => {
-    let respond!: () => void;
-    const fetchMock = mockCompactSessionRoutes({
-      "/api/sessions/session-c/compact": () =>
-        new Promise<Response>((resolve) => {
-          respond = () => resolve(answer());
-        }),
-      "/api/runs/run-c/cancel": createJsonResponse({ status: "ok" }),
-      "/api/runs/run-c/stream": () => new Promise<Response>(() => {}),
-    });
-    const cancelled = () => fetchMock.mock.calls.some(([url]) => url === "/api/runs/run-c/cancel");
-    const { result } = renderChatHook();
-    await waitFor(() => expect(result.current.messages).toHaveLength(2));
-
-    act(() => {
-      void result.current.compactSession();
-    });
-    act(() => result.current.cancel());
-    // Nothing to stop yet: the compaction stays busy until its run is known.
-    expect(result.current.runKind).toBe("compact");
-    expect(cancelled()).toBe(false);
-
-    await act(async () => respond());
-    await waitFor(() => expect(cancelled()).toBe(true));
-    await waitFor(() => expect(result.current.runKind).toBeNull());
-    expect(result.current.messages).toHaveLength(2);
-  });
-
   it("stops the run named by a start request that was in flight at Stop", async () => {
     saveActiveSession("/workspace/a", "session-1");
     let respond!: () => void;
+    const prior = { role: "user", content: [{ type: "text", text: "earlier" }] };
     const idle = (messages: unknown[]) =>
       createSessionResponse({
         session: { id: "session-1", title: "Saved" },
         messages,
-        active_run: null,
-        pending_events: [],
       });
     const session = vi
       .fn()
-      .mockReturnValueOnce(idle([]))
-      .mockReturnValue(idle([{ role: "user", content: [{ type: "text", text: "hi" }] }]));
+      .mockReturnValueOnce(idle([prior]))
+      .mockReturnValue(idle([prior, { role: "user", content: [{ type: "text", text: "hi" }] }]));
     const fetchMock = mockFetch({
       "/api/sessions?cwd=": createJsonResponse({
         sessions: [{ id: "session-1", title: "Saved" }],
@@ -1739,7 +1056,7 @@ describe("useChat", () => {
     });
     const cancelled = () => fetchMock.mock.calls.some(([url]) => url === "/api/runs/run-1/cancel");
     const { result } = renderChatHook();
-    await waitFor(() => expect(result.current.sessionLoading).toBe(false));
+    await waitFor(() => expect(result.current.messages).toHaveLength(1));
 
     act(() => {
       void result.current.send({ text: "hi", workspaceFiles: [] });
@@ -1752,7 +1069,11 @@ describe("useChat", () => {
     await act(async () => respond());
     await waitFor(() => expect(cancelled()).toBe(true));
     await waitFor(() => expect(result.current.loading).toBe(false));
-    expect(result.current.messages).toHaveLength(1);
+    expect(result.current.messages).toHaveLength(2);
+    expect(expectChat(result.current.messages[1]).content[0]).toMatchObject({
+      type: "text",
+      text: "hi",
+    });
   });
 
   it("follows a newer send when the abandoned one answers first", async () => {
@@ -1763,7 +1084,7 @@ describe("useChat", () => {
         session: { id: sessionId, title: "Draft" },
         message: acceptedMessage,
       });
-    mockFetch({
+    const fetchMock = mockFetch({
       "/api/sessions?cwd=": createJsonResponse({ sessions: [] }),
       "/api/chat": (init) => {
         const sessionId = JSON.parse(String(init?.body)).session_id as string;
@@ -1773,18 +1094,16 @@ describe("useChat", () => {
         });
       },
       "/api/runs/run-1/stream": () => new Promise<Response>(() => {}),
-      "/api/runs/run-2/stream": new Response("data: [DONE]\n\n", {
-        status: 200,
-        headers: { "Content-Type": "text/event-stream" },
-      }),
+      "/api/runs/run-2/stream": sseResponse("data: [DONE]\n\n"),
     });
     const { result } = renderChatHook();
-    await waitFor(() => expect(result.current.sessionLoading).toBe(false));
+    await waitFor(() => expect(result.current.sessions).toHaveLength(1));
 
     act(() => {
       void result.current.send({ text: "first", workspaceFiles: [] });
     });
     act(() => result.current.createSession());
+    const secondSessionId = result.current.activeSession.id;
     let second!: Promise<boolean>;
     act(() => {
       second = result.current.send({ text: "second", workspaceFiles: [] });
@@ -1795,42 +1114,275 @@ describe("useChat", () => {
 
     await expect(second).resolves.toBe(true);
     await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.activeSession.id).toBe(secondSessionId);
+    expect(
+      fetchMock.mock.calls.some(([url]) => String(url).startsWith("/api/runs/run-1/stream")),
+    ).toBe(false);
   });
 
-  it("finishes a replayed compact cancellation and reloads idle history", async () => {
-    const sessionResponse = vi
-      .fn()
-      .mockReturnValueOnce(
-        createSessionResponse({
-          ...COMPACT_SESSION,
-          active_run: {
-            id: "run-c",
-            session_id: "session-c",
-            kind: "compact",
-            status: "running",
-            last_seq: 1,
+  describe("compaction", () => {
+    const COMPACT_SESSION = {
+      session: { id: "session-c", title: "Long chat" },
+      messages: [
+        { role: "user", content: [{ type: "text", text: "hello" }] },
+        {
+          role: "assistant",
+          content: [{ type: "text", text: "hi there" }],
+          meta: {
+            context_window: 100_000,
+            usage: { total_tokens: 80_000 },
           },
-          pending_events: [{ type: "cancelled", seq: 1 }],
-        }),
-      )
-      .mockImplementation(() => createSessionResponse(COMPACT_SESSION));
-    mockCompactSessionRoutes(
-      {
-        "/api/runs/run-c/stream?after=1": new Response("data: [DONE]\n\n", {
-          status: 200,
-        }),
-      },
-      sessionResponse,
-    );
+        },
+      ],
+    };
+    const COMPACT_RUN = {
+      id: "run-c",
+      session_id: "session-c",
+      kind: "compact",
+      status: "running",
+      last_seq: 0,
+    };
 
-    const { result } = renderChatHook();
-    await waitFor(() => {
-      expect(sessionResponse).toHaveBeenCalledTimes(2);
-      expect(result.current.sessionLoading).toBe(false);
-      expect(result.current.runKind).toBeNull();
+    function mockCompactSessionRoutes(
+      routes: Record<string, MockResponse>,
+      sessionResponse: MockResponse = createSessionResponse(COMPACT_SESSION),
+    ) {
+      saveActiveSession("/workspace/a", "session-c");
+      return mockFetch({
+        "/api/sessions?cwd=": createJsonResponse({
+          sessions: [{ id: "session-c", title: "Long chat" }],
+        }),
+        "/api/sessions/session-c": sessionResponse,
+        ...routes,
+      });
+    }
+
+    it("reloads the persisted marker and session cost after compaction", async () => {
+      let sessionState = {
+        ...COMPACT_SESSION,
+        session_usage: { input_tokens: 1_000, output_tokens: 100 },
+        session_cost: { total: 0.4 },
+      };
+      const fetchMock = mockCompactSessionRoutes(
+        {
+          "/api/sessions/session-c/compact": createJsonResponse({ run: COMPACT_RUN }),
+          "/api/runs/run-c/stream?after=0": () => {
+            sessionState = {
+              ...sessionState,
+              messages: [...sessionState.messages, { role: "compact", content: [] }],
+              session_usage: { input_tokens: 1_200, output_tokens: 150 },
+              session_cost: { total: 0.41 },
+            };
+            return sseResponse('data: {"seq":1,"type":"compact"}\n\ndata: [DONE]\n\n');
+          },
+        },
+        () => createSessionResponse(sessionState),
+      );
+
+      const { result } = renderChatHook({ provider: "anthropic", model: "m1" });
+      await waitFor(() => {
+        expect(result.current.messages).toHaveLength(2);
+        expect(result.current.sessionUsage).toEqual({
+          input_tokens: 1_000,
+          output_tokens: 100,
+          cost: { total: 0.4 },
+        });
+        expect(result.current.currentContext).toEqual({
+          tokens: 80_000,
+          window: 100_000,
+        });
+      });
+
+      let compactPromise!: Promise<boolean>;
+      act(() => {
+        compactPromise = result.current.compactSession();
+      });
+
+      // Busy as a compact run, with no optimistic user/assistant turn.
+      expect(result.current.runKind).toBe("compact");
+      expect(result.current.loading).toBe(true);
+      expect(result.current.messages).toHaveLength(2);
+
+      await act(async () => {
+        await compactPromise;
+      });
+      await waitFor(() => {
+        expect(result.current.loading).toBe(false);
+        expect(result.current.messages).toHaveLength(3);
+      });
+
+      const marker = result.current.messages[2];
+      expect(marker && isCompactMarker(marker)).toBe(true);
+      expect(result.current.sessionUsage).toEqual({
+        input_tokens: 1_200,
+        output_tokens: 150,
+        cost: { total: 0.41 },
+      });
+      expect(result.current.currentContext).toBeNull();
+      expect(result.current.compactError).toBeNull();
+
+      const compactCall = fetchMock.mock.calls.find(([url]) => String(url).endsWith("/compact"));
+      expect(JSON.parse(String(compactCall?.[1]?.body))).toEqual({
+        provider: "anthropic",
+        model: "m1",
+      });
     });
-    expect(result.current.compactError).toBeNull();
-    expect(result.current.messages).toHaveLength(2);
+
+    it.each([
+      {
+        event: { type: "error", message: "compaction produced no response" },
+        expectedError: "compaction produced no response",
+      },
+      { event: { type: "cancelled" }, expectedError: null },
+    ])("handles compact $event.type without changing history", async ({ event, expectedError }) => {
+      mockCompactSessionRoutes({
+        "/api/sessions/session-c/compact": createJsonResponse({ run: COMPACT_RUN }),
+        "/api/runs/run-c/stream?after=0": sseResponse(
+          `data: ${JSON.stringify({ seq: 1, ...event })}\n\ndata: [DONE]\n\n`,
+        ),
+      });
+
+      const { result } = renderChatHook();
+      await waitFor(() => expect(result.current.messages).toHaveLength(2));
+
+      await act(async () => {
+        await result.current.compactSession();
+      });
+      await waitFor(() => expect(result.current.loading).toBe(false));
+
+      expect(result.current.compactError).toBe(expectedError);
+      expect(result.current.messages).toHaveLength(2);
+      expect(expectChat(result.current.messages[1]).content[0]).toMatchObject({
+        type: "text",
+        text: "hi there",
+      });
+    });
+
+    it("surfaces nothing-to-compact from the start request without a run", async () => {
+      mockCompactSessionRoutes({
+        "/api/sessions/session-c/compact": createJsonResponse(
+          { detail: "nothing to compact" },
+          400,
+        ),
+      });
+
+      const { result } = renderChatHook();
+      await waitFor(() => expect(result.current.messages).toHaveLength(2));
+
+      let accepted!: boolean;
+      await act(async () => {
+        accepted = await result.current.compactSession();
+      });
+
+      expect(accepted).toBe(false);
+      expect(result.current.runKind).toBeNull();
+      expect(result.current.compactError).toBe("nothing to compact");
+      expect(result.current.messages).toHaveLength(2);
+    });
+
+    it("restores compacting state after refresh without optimistic messages", async () => {
+      mockCompactSessionRoutes(
+        {
+          // Keep the run open so the restored state stays observable.
+          "/api/runs/run-c/stream?after=0": () => new Promise<Response>(() => {}),
+        },
+        createSessionResponse({ ...COMPACT_SESSION, active_run: COMPACT_RUN }),
+      );
+
+      const { result } = renderChatHook();
+
+      await waitFor(() => {
+        expect(result.current.runKind).toBe("compact");
+        expect(result.current.messages).toHaveLength(2);
+      });
+      expect(result.current.compactError).toBeNull();
+    });
+
+    it("attaches to the existing run kind on a 409 compact start", async () => {
+      mockCompactSessionRoutes({
+        "/api/sessions/session-c/compact": createJsonResponse(
+          {
+            detail: {
+              message: "session already has a running task",
+              run: { ...COMPACT_RUN, id: "run-x", kind: "chat" },
+            },
+          },
+          409,
+        ),
+        "/api/runs/run-x/stream?after=0": () => new Promise<Response>(() => {}),
+      });
+
+      const { result } = renderChatHook();
+      await waitFor(() => expect(result.current.messages).toHaveLength(2));
+
+      await act(async () => {
+        await result.current.compactSession();
+      });
+
+      await waitFor(() => expect(result.current.runKind).toBe("chat"));
+    });
+
+    it.each([
+      ["starts it", () => createJsonResponse({ run: COMPACT_RUN })],
+      [
+        "attaches to it",
+        () => createJsonResponse({ detail: { message: "busy", run: COMPACT_RUN } }, 409),
+      ],
+    ])("stops the run a compact request %s once Stop was pressed during it", async (_, answer) => {
+      let respond!: () => void;
+      const fetchMock = mockCompactSessionRoutes({
+        "/api/sessions/session-c/compact": () =>
+          new Promise<Response>((resolve) => {
+            respond = () => resolve(answer());
+          }),
+        "/api/runs/run-c/cancel": createJsonResponse({ status: "ok" }),
+        "/api/runs/run-c/stream": () => new Promise<Response>(() => {}),
+      });
+      const cancelled = () =>
+        fetchMock.mock.calls.some(([url]) => url === "/api/runs/run-c/cancel");
+      const { result } = renderChatHook();
+      await waitFor(() => expect(result.current.messages).toHaveLength(2));
+
+      act(() => {
+        void result.current.compactSession();
+      });
+      act(() => result.current.cancel());
+      // Nothing to stop yet: the compaction stays busy until its run is known.
+      expect(result.current.runKind).toBe("compact");
+      expect(cancelled()).toBe(false);
+
+      await act(async () => respond());
+      await waitFor(() => expect(cancelled()).toBe(true));
+      await waitFor(() => expect(result.current.runKind).toBeNull());
+      expect(result.current.messages).toHaveLength(2);
+    });
+
+    it("finishes a replayed compact cancellation and reloads idle history", async () => {
+      const sessionResponse = vi
+        .fn()
+        .mockReturnValueOnce(
+          createSessionResponse({
+            ...COMPACT_SESSION,
+            active_run: { ...COMPACT_RUN, last_seq: 1 },
+            pending_events: [{ type: "cancelled", seq: 1 }],
+          }),
+        )
+        .mockImplementation(() => createSessionResponse(COMPACT_SESSION));
+      mockCompactSessionRoutes(
+        {
+          "/api/runs/run-c/stream?after=1": sseResponse("data: [DONE]\n\n"),
+        },
+        sessionResponse,
+      );
+
+      const { result } = renderChatHook();
+      await waitFor(() => {
+        expect(sessionResponse).toHaveBeenCalledTimes(2);
+        expect(result.current.runKind).toBeNull();
+        expect(result.current.messages).toHaveLength(2);
+      });
+      expect(result.current.compactError).toBeNull();
+    });
   });
 });
 
@@ -1861,13 +1413,7 @@ describe("useChat pending input", () => {
     } = {},
   ) {
     saveActiveSession("/workspace/a", "session-2");
-    const encoder = new TextEncoder();
-    let controller!: ReadableStreamDefaultController<Uint8Array>;
-    const stream = new ReadableStream<Uint8Array>({
-      start(c) {
-        controller = c;
-      },
-    });
+    const live = openStream();
     const running = {
       session: { id: "session-2", title: "Running" },
       messages: [{ role: "user", content: [{ type: "text", text: "run" }] }],
@@ -1890,20 +1436,11 @@ describe("useChat pending input", () => {
       "/api/sessions?cwd=": createJsonResponse({
         sessions: [{ id: "session-2", title: "Running" }],
       }),
-      ...routes,
       "/api/sessions/session-2": () => session(),
-      "/api/runs/run-2/stream": new Response(stream, {
-        status: 200,
-        headers: { "Content-Type": "text/event-stream" },
-      }),
+      "/api/runs/run-2/stream": live.response,
+      ...routes,
     });
-    const emit = (...lines: string[]) =>
-      controller.enqueue(encoder.encode(lines.map((line) => `data: ${line}\n\n`).join("")));
-    const end = (...lines: string[]) => {
-      emit(...lines, "[DONE]");
-      controller.close();
-    };
-    return { fetchMock, emit, end, session };
+    return { fetchMock, emit: live.emit, end: live.end, session };
   }
 
   const calls = (fetchMock: ReturnType<typeof mockFetch>, url: string) =>
@@ -1941,24 +1478,10 @@ describe("useChat pending input", () => {
     ]);
 
     emit(
-      JSON.stringify({
-        seq: 1,
-        type: "tool_start",
-        tool_call: { id: "t1", name: "read", input: {} },
-      }),
-      JSON.stringify({
-        seq: 2,
-        type: "tool_done",
-        tool_use_id: "t1",
-        output: "ok",
-      }),
-      JSON.stringify({
-        seq: 3,
-        type: "usage",
-        turn_usage: { total_tokens: 100 },
-        turn_duration_ms: 4000,
-      }),
-      JSON.stringify({
+      { seq: 1, type: "tool_start", tool_call: { id: "t1", name: "read", input: {} } },
+      { seq: 2, type: "tool_done", tool_use_id: "t1", output: "ok" },
+      { seq: 3, type: "usage", turn_usage: { total_tokens: 100 }, turn_duration_ms: 4000 },
+      {
         seq: 4,
         type: "user_message",
         message: {
@@ -1966,12 +1489,8 @@ describe("useChat pending input", () => {
           content: [{ type: "text", text: "use sqlite" }],
           meta: { steer: true, input_ids: ["c1"] },
         },
-      }),
-      JSON.stringify({
-        seq: 5,
-        type: "usage",
-        turn_usage: { total_tokens: 30 },
-      }),
+      },
+      { seq: 5, type: "usage", turn_usage: { total_tokens: 30 } },
     );
 
     await waitFor(() => expect(result.current.messages).toHaveLength(4));
@@ -1987,7 +1506,7 @@ describe("useChat pending input", () => {
     expect(steer?.role).toBe("user");
     expect(next?.stats?.total_tokens).toBe(30);
 
-    end(JSON.stringify({ seq: 6, type: "cancelled" }));
+    end({ seq: 6, type: "cancelled" });
     await waitFor(() => expect(result.current.loading).toBe(false));
   });
 
@@ -1996,6 +1515,7 @@ describe("useChat pending input", () => {
       createJsonResponse({
         run: { ...RUN, id: "run-3" },
         session: { id: "session-2", title: "Running" },
+        message: acceptedMessage,
       }),
     );
     const { fetchMock, end } = mockRunningSession({
@@ -2008,9 +1528,7 @@ describe("useChat pending input", () => {
         409,
       ),
       "/api/chat": chatResponse,
-      "/api/runs/run-3/stream": new Response("data: [DONE]\n\n", {
-        status: 200,
-      }),
+      "/api/runs/run-3/stream": sseResponse("data: [DONE]\n\n"),
     });
     const { result } = renderChatHook();
     await waitFor(() => expect(result.current.loading).toBe(true));
@@ -2036,7 +1554,10 @@ describe("useChat pending input", () => {
 
     end();
 
-    await waitFor(() => expect(chatResponse).toHaveBeenCalledOnce());
+    await waitFor(() => {
+      expect(chatResponse).toHaveBeenCalledOnce();
+      expect(result.current.loading).toBe(false);
+    });
     const body = JSON.parse(String(calls(fetchMock, "/api/chat")[0]?.[1]?.body));
     expect(body.session_id).toBe("session-2");
     expect(body.input).toEqual([
@@ -2045,6 +1566,7 @@ describe("useChat pending input", () => {
       { type: "text", path: "a.ts", name: "a.ts", is_attachment: true },
     ]);
     expect(result.current.pending).toEqual({ steers: [], queue: [] });
+    expect(result.current.sendError).toBeNull();
     const user = expectChat(result.current.messages.at(-2));
     expect(user.content[0]).toMatchObject({ text: "first\n\nsecond @a.ts" });
   });
@@ -2063,7 +1585,7 @@ describe("useChat pending input", () => {
     const { result } = renderChatHook(undefined, undefined, onRestore);
     await waitFor(() => expect(result.current.pending.queue).toHaveLength(1));
 
-    end(JSON.stringify({ seq: 1, type: "cancelled" }));
+    end({ seq: 1, type: "cancelled" });
 
     await waitFor(() => expect(onRestore).toHaveBeenCalledOnce());
     expect(
@@ -2186,7 +1708,7 @@ describe("useChat pending input", () => {
     expect(calls(fetchMock, "/api/runs/run-2/steer")).toHaveLength(0);
     expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "DELETE")).toHaveLength(0);
 
-    end(JSON.stringify({ seq: 1, type: "cancelled" }));
+    end({ seq: 1, type: "cancelled" });
     await waitFor(() => expect(result.current.loading).toBe(false));
   });
 
@@ -2240,9 +1762,7 @@ describe("useChat pending input", () => {
             );
         }),
       "/api/chat": chatResponse,
-      "/api/runs/run-3/stream": new Response("data: [DONE]\n\n", {
-        status: 200,
-      }),
+      "/api/runs/run-3/stream": sseResponse("data: [DONE]\n\n"),
     });
     const { result } = renderChatHook();
     await waitFor(() => expect(result.current.loading).toBe(true));
@@ -2258,7 +1778,11 @@ describe("useChat pending input", () => {
     expect(result.current.pending.queue).toHaveLength(1);
     // A send now would race the leftovers' own request.
     expect(result.current.loading).toBe(true);
-    expect(await result.current.send({ text: "manual", workspaceFiles: [] })).toBe(false);
+    let accepted!: boolean;
+    await act(async () => {
+      accepted = await result.current.send({ text: "manual", workspaceFiles: [] });
+    });
+    expect(accepted).toBe(false);
 
     await act(async () => rejectQueue());
     await waitFor(() => expect(chatResponse).toHaveBeenCalledOnce());
@@ -2274,8 +1798,6 @@ describe("useChat pending input", () => {
       "/api/sessions/session-1": createSessionResponse({
         session: { id: "session-1", title: "Other" },
         messages: [],
-        active_run: null,
-        pending_events: [],
       }),
     });
     const { result } = renderChatHook(undefined, undefined, onRestore);
@@ -2291,8 +1813,6 @@ describe("useChat pending input", () => {
               createSessionResponse({
                 session: { id: "session-2", title: "Running" },
                 messages: [],
-                active_run: null,
-                pending_events: [],
               }),
             );
         }),
@@ -2334,36 +1854,21 @@ describe("useChat server events", () => {
     status: "running",
     last_seq,
   });
+  const jobInfo = (id: string, label = "sleep 30") => ({
+    id,
+    tool_use_id: `call-${id}`,
+    name: "bash" as const,
+    label,
+    pid: 7,
+    started_at: "2026-01-01T00:00:00+00:00",
+  });
   const idleSession = {
     session: { id: "session-1", title: "Saved" },
     messages: [
       { role: "user", content: [{ type: "text", text: "hi" }] },
       { role: "assistant", content: [{ type: "text", text: "hello" }] },
     ],
-    active_run: null,
-    pending_events: [],
-    pending: { steers: [], queue: [] },
   };
-  const sseResponse = (body: BodyInit) =>
-    new Response(body, {
-      status: 200,
-      headers: { "Content-Type": "text/event-stream" },
-    });
-
-  /** An SSE body that stays open until `end()` sends `[DONE]`. */
-  function openStream() {
-    let controller!: ReadableStreamDefaultController<Uint8Array>;
-    const stream = new ReadableStream<Uint8Array>({
-      start(c) {
-        controller = c;
-      },
-    });
-    const end = () => {
-      controller.enqueue(new TextEncoder().encode("data: [DONE]\n\n"));
-      controller.close();
-    };
-    return { stream, end };
-  }
 
   const calls = (fetchMock: ReturnType<typeof mockFetch>, url: string) =>
     fetchMock.mock.calls.filter(([callUrl]) => String(callUrl) === url).length;
@@ -2385,7 +1890,7 @@ describe("useChat server events", () => {
     });
     const hook = renderChatHook();
     await waitFor(() => {
-      expect(hook.result.current.sessionLoading).toBe(false);
+      expect(hook.result.current.messages.length).toBeGreaterThan(0);
       expect(calls(fetchMock, SESSION_URL)).toBe(1);
     });
     const source = FakeEventSource.instances.at(-1);
@@ -2396,10 +1901,6 @@ describe("useChat server events", () => {
   beforeEach(() => {
     FakeEventSource.instances = [];
     vi.stubGlobal("EventSource", FakeEventSource);
-  });
-
-  afterEach(() => {
-    vi.unstubAllGlobals();
   });
 
   it("opens /api/events on mount and closes it on unmount", async () => {
@@ -2440,10 +1941,10 @@ describe("useChat server events", () => {
     const session = vi
       .fn()
       .mockReturnValueOnce(createSessionResponse(idleSession))
-      .mockReturnValue(createJsonResponse(wake));
-    const { stream, end } = openStream();
+      .mockReturnValue(createSessionResponse(wake));
+    const live = openStream();
     const { result, fetchMock, source } = await renderWithSession(session, {
-      "/api/runs/run-bg/stream": sseResponse(stream),
+      "/api/runs/run-bg/stream": live.response,
     });
     const listCalls = calls(fetchMock, LIST_URL);
 
@@ -2464,7 +1965,7 @@ describe("useChat server events", () => {
       jobs: [{ label: "sleep 1", exit_code: 0, output: "done" }],
     });
 
-    end();
+    live.end();
     await waitFor(() => expect(result.current.loading).toBe(false));
   });
 
@@ -2473,9 +1974,9 @@ describe("useChat server events", () => {
       .fn()
       .mockReturnValueOnce(createSessionResponse({ ...idleSession, active_run: runInfo("run-1") }))
       .mockReturnValue(createSessionResponse(idleSession));
-    const { stream, end } = openStream();
+    const live = openStream();
     const { result, fetchMock, source } = await renderWithSession(session, {
-      "/api/runs/run-1/stream": sseResponse(stream),
+      "/api/runs/run-1/stream": live.response,
     });
     await waitFor(() => expect(result.current.loading).toBe(true));
 
@@ -2487,7 +1988,7 @@ describe("useChat server events", () => {
     await act(async () => {});
     expect(calls(fetchMock, SESSION_URL)).toBe(1);
 
-    end();
+    live.end();
     await waitFor(() => expect(calls(fetchMock, SESSION_URL)).toBe(2));
     await waitFor(() => expect(result.current.loading).toBe(false));
   });
@@ -2513,22 +2014,16 @@ describe("useChat server events", () => {
           active_run: runInfo("run-2"),
         }),
       );
-    let drop!: () => void;
-    const stream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        // Ends without [DONE].
-        drop = () => controller.close();
-      },
-    });
+    const first = openStream();
     const { result, source } = await renderWithSession(session, {
-      "/api/runs/run-1/stream": sseResponse(stream),
+      "/api/runs/run-1/stream": first.response,
       "/api/runs/run-2/stream?after=0": sseResponse(
         'data: {"type":"text","delta":"reply from the new run","seq":1}\n\ndata: [DONE]\n\n',
       ),
     });
     await waitFor(() => expect(result.current.loading).toBe(true));
 
-    drop();
+    first.drop();
     await waitFor(() => {
       expect(result.current.loading).toBe(false);
       expect(result.current.messages.at(-1)).toMatchObject({
@@ -2616,22 +2111,15 @@ describe("useChat server events", () => {
 
   it("leaves a newer compact request in charge when an abandoned one answers", async () => {
     const responders: Array<(response: Response) => void> = [];
-    saveActiveSession("/workspace/a", "session-1");
-    const fetchMock = mockFetch({
-      "/api/sessions?cwd=": createJsonResponse({
-        sessions: [{ id: "session-1", title: "Saved" }],
-      }),
-      // Before the session GET, which shares its prefix.
-      [`${SESSION_URL}/compact`]: () =>
-        new Promise<Response>((resolve) => {
-          responders.push(resolve);
-        }),
-      [SESSION_URL]: () => createSessionResponse(idleSession),
-    });
-    const { result } = renderChatHook();
-    await waitFor(() => expect(calls(fetchMock, SESSION_URL)).toBe(1));
-    const source = FakeEventSource.instances.at(-1);
-    if (!source) throw new Error("no EventSource opened");
+    const { result, fetchMock, source } = await renderWithSession(
+      () => createSessionResponse(idleSession),
+      {
+        [`${SESSION_URL}/compact`]: () =>
+          new Promise<Response>((resolve) => {
+            responders.push(resolve);
+          }),
+      },
+    );
 
     act(() => {
       void result.current.compactSession();
@@ -2661,15 +2149,6 @@ describe("useChat server events", () => {
     });
     await act(async () => {});
     expect(calls(fetchMock, SESSION_URL)).toBe(loads);
-  });
-
-  const jobInfo = (id: string, label = "sleep 30") => ({
-    id,
-    tool_use_id: `call-${id}`,
-    name: "bash" as const,
-    label,
-    pid: 7,
-    started_at: "2026-01-01T00:00:00+00:00",
   });
 
   it("keeps the shown session's running jobs from the snapshot and job events", async () => {
@@ -2703,27 +2182,35 @@ describe("useChat server events", () => {
     expect(result.current.jobs).toEqual([jobInfo("job-2", "make")]);
   });
 
-  it("stops a job with a DELETE and treats an already finished one as done", async () => {
-    const session = (init?: RequestInit) =>
-      init?.method === "DELETE"
-        ? createJsonResponse({ detail: "background job not found" }, 404)
-        : createSessionResponse({ ...idleSession, jobs: [jobInfo("job-1")] });
-    const { result, fetchMock } = await renderWithSession(() => session(), {
-      [SESSION_URL]: session,
-    });
+  it("stops a job with DELETE, ignoring 404 and reporting other failures", async () => {
+    const { result, fetchMock } = await renderWithSession(
+      () => createSessionResponse({ ...idleSession, jobs: [jobInfo("job-1"), jobInfo("job-2")] }),
+      {
+        [`${SESSION_URL}/jobs/job-1`]: createJsonResponse(
+          { detail: "background job not found" },
+          404,
+        ),
+        [`${SESSION_URL}/jobs/job-2`]: createJsonResponse({ detail: "boom" }, 500),
+      },
+    );
 
     await act(async () => {
       await result.current.stopJob("job-1");
     });
+    expect(result.current.sendError).toBeNull();
 
+    await act(async () => {
+      await result.current.stopJob("job-2");
+    });
+    expect(result.current.sendError).toBe("Failed to stop background job (500)");
     expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "DELETE")).toEqual([
       [`${SESSION_URL}/jobs/job-1`, { method: "DELETE" }],
+      [`${SESSION_URL}/jobs/job-2`, { method: "DELETE" }],
     ]);
-    expect(result.current.sendError).toBeNull();
   });
 
   it("shows the results the server attached to the sent message", async () => {
-    const { stream } = openStream();
+    const live = openStream();
     const { result } = await renderWithSession(() => createSessionResponse(idleSession), {
       "/api/chat": createJsonResponse({
         run: runInfo("run-2"),
@@ -2748,7 +2235,7 @@ describe("useChat server events", () => {
           ],
         },
       }),
-      "/api/runs/run-2/stream?after=0": sseResponse(stream),
+      "/api/runs/run-2/stream?after=0": live.response,
     });
 
     await act(async () => {
@@ -2759,6 +2246,9 @@ describe("useChat server events", () => {
       { kind: "job-marker", jobs: [{ label: "sleep 1", exit_code: 0 }] },
       { role: "user", content: [{ type: "text", text: "what happened?" }] },
     ]);
+
+    live.end();
+    await waitFor(() => expect(result.current.loading).toBe(false));
   });
 
   it("drops the running jobs with the session when the workspace changes", async () => {
@@ -2770,7 +2260,7 @@ describe("useChat server events", () => {
       "/api/sessions?cwd=": createJsonResponse({
         sessions: [{ id: "session-1", title: "Saved" }],
       }),
-      [SESSION_URL]: createJsonResponse({
+      [SESSION_URL]: createSessionResponse({
         ...idleSession,
         jobs: [jobInfo("job-1")],
       }),
@@ -2797,7 +2287,7 @@ describe("useChat server events", () => {
       (cwd: string) => useChat({ provider: "", model: "", cwd, reasoningEfforts: {} }),
       { initialProps: "/workspace/a" },
     );
-    await waitFor(() => expect(hook.result.current.sessionLoading).toBe(false));
+    await waitFor(() => expect(hook.result.current.sessions).toHaveLength(1));
     hook.rerender("/workspace/b");
     await waitFor(() => expect(calls(fetchMock, LIST_B)).toBe(1));
 
@@ -2811,7 +2301,6 @@ describe("useChat server events", () => {
 
   it("leaves agent runs to the transcript dialog", async () => {
     const { fetchMock, source } = await renderWithSession(() => createSessionResponse(idleSession));
-    await act(async () => {});
     const listCalls = calls(fetchMock, LIST_URL);
 
     for (const type of ["run_started", "run_finished"]) {

@@ -1,57 +1,10 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { type SessionLinks, SessionLinksContext } from "@/components/messages/sessionLinks";
 import { ToolCard } from "@/components/messages/ToolCard";
-
-describe("ToolCard web tools", () => {
-  it("shows the search query, result count, and plain result body", async () => {
-    const user = userEvent.setup();
-    render(
-      <ToolCard
-        id="call-1"
-        name="websearch"
-        args={{ query: "python typing" }}
-        finalOutput={"1. Python docs\nhttps://docs.python.org"}
-        metadata={{ results: 1 }}
-      />,
-    );
-
-    expect(screen.getByText("python typing")).toBeInTheDocument();
-    expect(screen.getByText("1 results")).toBeInTheDocument();
-
-    await user.click(screen.getByRole("button"));
-
-    expect(screen.getByText(/1\. Python docs/)).toBeInTheDocument();
-  });
-});
-
-describe("ToolCard bash", () => {
-  it("shows a background command's job status in the collapsed row", () => {
-    const card = (metadata?: Record<string, unknown>) => (
-      <ToolCard
-        id="call-1"
-        name="bash"
-        args={{ command: "pytest" }}
-        finalOutput="Started in background (pid 1): pytest"
-        metadata={metadata}
-      />
-    );
-    const { rerender } = render(card({ background: true }));
-    expect(screen.getByText("background")).toBeInTheDocument();
-
-    rerender(card({ background: true, running: true }));
-    expect(screen.getByText("background · running")).toBeInTheDocument();
-
-    rerender(card({ background: true, exit_code: 2 }));
-    expect(screen.getByText("background · exit 2")).toBeInTheDocument();
-
-    rerender(card());
-    expect(screen.queryByText("background")).not.toBeInTheDocument();
-  });
-});
 
 function withLinks(ui: ReactNode, links: SessionLinks) {
   return <SessionLinksContext value={links}>{ui}</SessionLinksContext>;
@@ -64,7 +17,7 @@ function fakeLinks() {
 describe("ToolCard background bash", () => {
   const STARTED =
     "Started in background (pid 1): make\nLog: /tmp/mycode/tool-output/bash-call-1.log";
-  const bash = (metadata: Record<string, unknown>) => (
+  const bash = (metadata?: Record<string, unknown>) => (
     <ToolCard
       id="call-1"
       name="bash"
@@ -75,7 +28,24 @@ describe("ToolCard background bash", () => {
   );
 
   afterEach(() => {
-    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it("shows a background command's job status in the collapsed row", () => {
+    const { rerender } = render(bash({ background: true }));
+    expect(screen.getByText("background")).toBeInTheDocument();
+
+    rerender(bash({ background: true, running: true }));
+    expect(screen.getByText("background · running")).toBeInTheDocument();
+
+    rerender(bash({ background: true, exit_code: 0 }));
+    expect(screen.getByText("background · exit 0")).toBeInTheDocument();
+
+    rerender(bash({ background: true, exit_code: 2 }));
+    expect(screen.getByText("background · exit 2")).toBeInTheDocument();
+
+    rerender(bash());
+    expect(screen.queryByText("background")).not.toBeInTheDocument();
   });
 
   it("opens to the command and the job's output once it has finished, not the start notice", async () => {
@@ -87,15 +57,21 @@ describe("ToolCard background bash", () => {
       ),
     );
 
-    await user.click(screen.getByRole("button", { expanded: false }));
+    const row = screen.getByRole("button", { expanded: false });
+    await user.click(row);
 
+    expect(row).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByText("make: *** [all] Error 2")).toBeInTheDocument();
-    expect(screen.getAllByText("make all")).toHaveLength(2);
+    expect(screen.getAllByText("make all").some((node) => !row.contains(node))).toBe(true);
     expect(screen.queryByText(/Started in background/)).toBeNull();
   });
 
   it("streams a running command's log only while open, resuming after the bytes read", async () => {
-    const user = userEvent.setup();
+    vi.useFakeTimers();
+    const advanceTimers = vi.advanceTimersByTime.bind(vi);
+    // RTL's asyncWrapper checks globalThis.jest to drain its 0ms timer under fake timers.
+    vi.stubGlobal("jest", { advanceTimersByTime: advanceTimers });
+    const user = userEvent.setup({ advanceTimers });
     const encoder = new TextEncoder();
     // One "é" split across the two connections still decodes.
     const bytes = encoder.encode("collected 3 items\né");
@@ -121,13 +97,50 @@ describe("ToolCard background bash", () => {
     );
 
     expect(fetchMock).not.toHaveBeenCalled();
-    await user.click(screen.getByRole("button", { expanded: false }));
+    const row = screen.getByRole("button", { expanded: false });
+    await user.click(row);
+    expect(row).toHaveAttribute("aria-expanded", "true");
 
-    await waitFor(() => expect(screen.getByText("collected 3 items é done")).toBeInTheDocument(), {
-      timeout: 3000,
-    });
+    await act(() => vi.advanceTimersByTimeAsync(1_000));
+
+    expect(screen.getByText("collected 3 items é done")).toBeInTheDocument();
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(screen.queryByText(/Started in background/)).toBeNull();
+  });
+
+  it("clears a missing log notice and streams output when reopened", async () => {
+    const user = userEvent.setup();
+    let resolveSecond!: (response: Response) => void;
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(null, { status: 404 }))
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveSecond = resolve;
+          }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+    render(
+      withLinks(bash({ background: true, pid: 1, job_id: "job-1", running: true }), fakeLinks()),
+    );
+
+    const row = screen.getByRole("button", { expanded: false });
+    await user.click(row);
+    expect(row).toHaveAttribute("aria-expanded", "true");
+    expect(await screen.findByText("No log for this command.")).toBeInTheDocument();
+
+    await user.click(row);
+    expect(row).toHaveAttribute("aria-expanded", "false");
+    await user.click(row);
+    expect(row).toHaveAttribute("aria-expanded", "true");
+
+    expect(screen.getByText("Waiting for output…")).toBeInTheDocument();
+    expect(screen.queryByText("No log for this command.")).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    resolveSecond(new Response("output ready\n"));
+    expect(await screen.findByText("output ready")).toBeInTheDocument();
   });
 });
 
@@ -141,18 +154,23 @@ describe("ToolCard agent", () => {
     />
   );
 
-  it("shows the latest three progress lines while a blocking call runs", () => {
+  it("shows the latest three progress lines while a blocking call runs", async () => {
+    const user = userEvent.setup();
     render(agent({ pending: true, output: "Read a.py\nRead b.py\nBash rg config\nEdit c.py\n" }));
 
-    expect(screen.getByText("Map the config")).toBeInTheDocument();
-    expect(screen.getByText("running")).toBeInTheDocument();
+    const row = screen.getByRole("button", { name: /Map the config/ });
+    expect(within(row).getByText("running")).toBeInTheDocument();
+
+    await user.click(row);
+    expect(row).toHaveAttribute("aria-expanded", "true");
     expect(screen.queryByText("Read a.py")).toBeNull();
-    for (const line of ["Read b.py", "Bash rg config", "Edit c.py"]) {
-      expect(screen.getByText(line)).toBeInTheDocument();
-    }
+    expect(screen.getByText("Read b.py")).toBeInTheDocument();
+    expect(screen.getByText("Bash rg config")).toBeInTheDocument();
+    expect(screen.getByText("Edit c.py")).toBeInTheDocument();
   });
 
-  it("renders the final reply as markdown without the notice, with the call's stats", () => {
+  it("renders the final reply as markdown without the notice, with the call's stats", async () => {
+    const user = userEvent.setup();
     render(
       agent({
         finalOutput:
@@ -168,12 +186,17 @@ describe("ToolCard agent", () => {
       }),
     );
 
-    expect(screen.getByText("12 tools · 45s · $0.03")).toBeInTheDocument();
+    const row = screen.getByRole("button", { name: /Map the config/ });
+    expect(within(row).getByText("12 tools · 45s · $0.03")).toBeInTheDocument();
+
+    await user.click(row);
+    expect(row).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByText("two").tagName).toBe("STRONG");
     expect(screen.queryByText(/Continue it with resume/)).toBeNull();
   });
 
-  it("marks a failed call and keeps its error text", () => {
+  it("marks a failed call and keeps its error text", async () => {
+    const user = userEvent.setup();
     render(
       agent({
         finalOutput: "partial\nerror: max_turns reached",
@@ -188,7 +211,11 @@ describe("ToolCard agent", () => {
       }),
     );
 
-    expect(screen.getByText("failed · 3 tools · 1s")).toBeInTheDocument();
+    const row = screen.getByRole("button", { name: /Map the config/ });
+    expect(within(row).getByText("failed · 3 tools · 1s")).toBeInTheDocument();
+
+    await user.click(row);
+    expect(row).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByText(/error: max_turns reached/)).toBeInTheDocument();
   });
 
@@ -215,7 +242,9 @@ describe("ToolCard agent", () => {
       }),
     );
     expect(screen.getByText("stopped · 2 tools · 4s · $0.01")).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: /Map the config/ }));
+    const row = screen.getByRole("button", { name: /Map the config/ });
+    await user.click(row);
+    expect(row).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByText("two").tagName).toBe("STRONG");
     expect(screen.queryByText(/Started agent in background/)).toBeNull();
   });
@@ -282,7 +311,7 @@ describe("ToolCard python", () => {
 
   it("titles the row with its description and opens to code, calls and output", async () => {
     const user = userEvent.setup();
-    render(
+    const { container } = render(
       <ToolCard
         id="py"
         name="python"
@@ -295,32 +324,37 @@ describe("ToolCard python", () => {
 
     const row = screen.getByRole("button", { name: /Fix the typo/ });
     expect(screen.queryByText("python")).not.toBeInTheDocument();
-    expect(screen.getByText("5 calls")).toBeInTheDocument();
+    expect(within(row).getByText("5 calls")).toBeInTheDocument();
 
     await user.click(row);
+    expect(row).toHaveAttribute("aria-expanded", "true");
 
     // Highlighting splits the code into tokens.
-    expect(document.body).toHaveTextContent("print('done')");
+    expect(container).toHaveTextContent("print('done')");
 
-    for (const path of ["a.py", "b.py", "c.py"]) {
-      expect(screen.getByRole("button", { name: `read${path}` })).toBeInTheDocument();
-    }
+    expect(screen.getByRole("button", { name: /read.*a\.py/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /read.*b\.py/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /read.*c\.py/ })).toBeInTheDocument();
     expect(screen.getByText("2 more calls not listed")).toBeInTheDocument();
     expect(screen.getByText("done")).toBeInTheDocument();
   });
 
   it("opens to its latest calls and live output while it runs", async () => {
     const user = userEvent.setup();
-    render(<ToolCard id="py" name="python" args={args} output="halfway" pending calls={calls} />);
+    const { container } = render(
+      <ToolCard id="py" name="python" args={args} output="halfway" pending calls={calls} />,
+    );
 
-    await user.click(screen.getByRole("button", { name: /Fix the typo/ }));
+    const row = screen.getByRole("button", { name: /Fix the typo/ });
+    await user.click(row);
+    expect(row).toHaveAttribute("aria-expanded", "true");
 
-    expect(screen.queryByRole("button", { name: "reada.py" })).not.toBeInTheDocument();
-    for (const name of ["readb.py", "readc.py", "bashmake"]) {
-      expect(screen.getByRole("button", { name })).toBeInTheDocument();
-    }
+    expect(screen.queryByRole("button", { name: /a\.py/ })).toBeNull();
+    expect(screen.getByRole("button", { name: /read.*b\.py/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /read.*c\.py/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /bash.*make/ })).toBeInTheDocument();
     expect(screen.getByText("halfway")).toBeInTheDocument();
-    expect(document.body).not.toHaveTextContent("print('done')");
+    expect(container).not.toHaveTextContent("print('done')");
   });
 
   it("shows an edit call's diff", async () => {
@@ -341,30 +375,38 @@ describe("ToolCard python", () => {
     };
     render(<ToolCard id="py" name="python" args={args} finalOutput="done" calls={[edit]} />);
 
-    await user.click(screen.getByRole("button", { name: /Fix the typo/ }));
-    await user.click(screen.getByRole("button", { name: /a\.py/ }));
+    const row = screen.getByRole("button", { name: /Fix the typo/ });
+    await user.click(row);
+    expect(row).toHaveAttribute("aria-expanded", "true");
 
-    expect(screen.getByText("+1")).toBeInTheDocument();
+    const editRow = screen.getByRole("button", { name: /a\.py/ });
+    await user.click(editRow);
+    expect(editRow).toHaveAttribute("aria-expanded", "true");
+
+    expect(within(editRow).getByText("+1")).toBeInTheDocument();
     expect(await screen.findByText(/new_line/)).toBeInTheDocument();
   });
 });
 
-describe("ToolCard search_tools", () => {
-  it("previews the query and the module it searched", () => {
-    render(
-      <ToolCard id="call-1" name="search_tools" args={{ query: "issue", module: "mcp_github" }} />,
-    );
+describe("ToolCard tool rows", () => {
+  it.each([
+    {
+      name: "search_tools",
+      args: { query: "issue", module: "mcp_github" },
+      label: "search_tools",
+      preview: "mcp_github: issue",
+    },
+    {
+      name: "mcp__github__list_issues",
+      args: { repo: "a/b" },
+      label: "github: list_issues",
+      preview: "a/b",
+    },
+  ])("shows the formatted label and preview for $name", ({ name, args, label, preview }) => {
+    render(<ToolCard id="call-1" name={name} args={args} />);
 
-    expect(
-      screen.getByRole("button", { name: "search_toolsmcp_github: issue" }),
-    ).toBeInTheDocument();
-  });
-});
-
-describe("ToolCard MCP tools", () => {
-  it("names the server and the tool", () => {
-    render(<ToolCard id="call-1" name="mcp__github__list_issues" args={{ repo: "a/b" }} />);
-
-    expect(screen.getByRole("button", { name: "github: list_issuesa/b" })).toBeInTheDocument();
+    const row = screen.getByRole("button");
+    expect(within(row).getByText(label)).toBeInTheDocument();
+    expect(within(row).getByText(preview)).toBeInTheDocument();
   });
 });

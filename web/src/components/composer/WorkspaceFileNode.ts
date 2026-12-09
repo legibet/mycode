@@ -82,16 +82,7 @@ export class WorkspaceFileNode extends TextNode {
   override createDOM(config: EditorConfig): HTMLElement {
     const dom = super.createDOM(config);
     dom.className = PILL_CLASS;
-    dom.setAttribute("data-workspace-file", this.__path);
     return dom;
-  }
-
-  override updateDOM(prevNode: this, dom: HTMLElement, config: EditorConfig): boolean {
-    const updated = super.updateDOM(prevNode, dom, config);
-    if (prevNode.__path !== this.__path) {
-      dom.setAttribute("data-workspace-file", this.__path);
-    }
-    return updated;
   }
 
   getReference(): WorkspaceFileReference {

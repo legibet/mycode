@@ -31,19 +31,22 @@ function renderWithHistory(history: string[]) {
 describe("Composer", () => {
   it("submits a selected workspace file and keeps it when rejected", async () => {
     const user = userEvent.setup();
-    globalThis.fetch = vi.fn().mockResolvedValue(
-      new Response(
-        JSON.stringify({
-          entries: [
-            {
-              name: "main.ts",
-              path: "src/main.ts",
-              kind: "text",
-            },
-          ],
-          truncated: false,
-          error: "",
-        }),
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            entries: [
+              {
+                name: "main.ts",
+                path: "src/main.ts",
+                kind: "text",
+              },
+            ],
+            truncated: false,
+            error: "",
+          }),
+        ),
       ),
     );
     const composerRef = createRef<ComposerHandle>();
@@ -239,9 +242,7 @@ describe("Composer", () => {
         { text: "and this", workspaceFiles: [] },
       ]),
     );
-    await waitFor(() =>
-      expect(editor.querySelector("[data-workspace-file]")).toHaveTextContent("@src/a.ts"),
-    );
+    await waitFor(() => expect(editor).toHaveTextContent("read @src/a.ts"));
 
     composerRef.current?.submit(false);
     await waitFor(() =>

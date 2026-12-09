@@ -1,4 +1,5 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 
 import { MessageBubble } from "@/components/messages/MessageBubble";
@@ -8,6 +9,7 @@ const blocks = [{ type: "text" as const, text: "Done" }];
 
 describe("turn stats card", () => {
   it("separates cached input and prices only the total without details", async () => {
+    const user = userEvent.setup();
     const { rerender } = render(
       <MessageBubble
         role="assistant"
@@ -29,12 +31,20 @@ describe("turn stats card", () => {
       />,
     );
 
-    fireEvent.click(screen.getByText("deepseek-v4-flash · $0.0027"));
+    await user.click(screen.getByText("deepseek-v4-flash · $0.0027"));
     const detailed = await screen.findByRole("dialog");
-    expect(detailed).toHaveTextContent("Input3,602$0.0005");
-    expect(detailed).toHaveTextContent("Cache read346,624$0.0010");
-    expect(detailed).toHaveTextContent("Output4,335$0.0012");
-    expect(detailed).toHaveTextContent("Total354,561$0.0027");
+    expect(within(detailed).getByText("Input")).toBeInTheDocument();
+    expect(within(detailed).getByText("3,602")).toBeInTheDocument();
+    expect(within(detailed).getByText("$0.0005")).toBeInTheDocument();
+    expect(within(detailed).getByText("Cache read")).toBeInTheDocument();
+    expect(within(detailed).getByText("346,624")).toBeInTheDocument();
+    expect(within(detailed).getByText("$0.0010")).toBeInTheDocument();
+    expect(within(detailed).getByText("Output")).toBeInTheDocument();
+    expect(within(detailed).getByText("4,335")).toBeInTheDocument();
+    expect(within(detailed).getByText("$0.0012")).toBeInTheDocument();
+    expect(within(detailed).getByText("Total")).toBeInTheDocument();
+    expect(within(detailed).getByText("354,561")).toBeInTheDocument();
+    expect(within(detailed).getByText("$0.0027")).toBeInTheDocument();
 
     rerender(
       <MessageBubble
@@ -54,12 +64,19 @@ describe("turn stats card", () => {
 
     // A total-only cost keeps the token rows and prices only the Total row.
     const totalOnly = screen.getByRole("dialog");
-    expect(totalOnly).toHaveTextContent("Input3,602Cache read");
-    expect(totalOnly).toHaveTextContent("Total354,561$0.0027");
+    expect(within(totalOnly).getByText("3,602")).toBeInTheDocument();
+    expect(within(totalOnly).getByText("346,624")).toBeInTheDocument();
+    expect(within(totalOnly).getByText("4,335")).toBeInTheDocument();
+    expect(within(totalOnly).getByText("354,561")).toBeInTheDocument();
+    expect(within(totalOnly).getByText("$0.0027")).toBeInTheDocument();
+    expect(within(totalOnly).queryByText("$0.0005")).toBeNull();
+    expect(within(totalOnly).queryByText("$0.0010")).toBeNull();
+    expect(within(totalOnly).queryByText("$0.0012")).toBeNull();
     expect(screen.getByText("deepseek-v4-flash · $0.0027")).toBeInTheDocument();
   });
 
   it("distinguishes zero from a nonzero cost below display precision", async () => {
+    const user = userEvent.setup();
     render(
       <MessageBubble
         role="assistant"
@@ -75,11 +92,13 @@ describe("turn stats card", () => {
       />,
     );
 
-    fireEvent.click(screen.getByText("m · <$0.0001"));
-    expect(await screen.findByRole("dialog")).toHaveTextContent(
-      "Input1$0.0000Output1<$0.0001Total2<$0.0001",
-    );
-    expect(screen.getByText("m · <$0.0001")).toBeInTheDocument();
+    await user.click(screen.getByText("m · <$0.0001"));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("Input")).toBeInTheDocument();
+    expect(within(dialog).getByText("$0.0000")).toBeInTheDocument();
+    expect(within(dialog).getByText("Output")).toBeInTheDocument();
+    expect(within(dialog).getByText("Total")).toBeInTheDocument();
+    expect(within(dialog).getAllByText("<$0.0001")).toHaveLength(2);
   });
 });
 
@@ -121,11 +140,12 @@ describe("turn work folding", () => {
     );
   }
 
-  it("folds the work once the turn ends, keeping the answer and tool state", () => {
+  it("folds the work once the turn ends, keeping the answer and tool state", async () => {
+    const user = userEvent.setup();
     const { rerender } = render(renderTurn({ isStreaming: true }));
     const answer = screen.getByText("The answer");
     const tool = screen.getByRole("button", { name: /read/ });
-    fireEvent.click(tool);
+    await user.click(tool);
     expect(screen.queryByText(/Worked/)).toBeNull();
 
     rerender(renderTurn({ isStreaming: false }));

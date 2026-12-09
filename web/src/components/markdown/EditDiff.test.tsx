@@ -1,4 +1,4 @@
-import { render, waitFor } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 
 import { EditDiff } from "@/components/markdown/EditDiff";
@@ -12,11 +12,11 @@ describe("EditDiff", () => {
         "\n",
       ),
     );
-    const { container } = render(<EditDiff path="src/x.ts" hunks={hunks} />);
+    render(<EditDiff path="src/x.ts" hunks={hunks} />);
 
-    const code = () => Array.from(container.querySelectorAll(".shiki"), (el) => el.textContent);
-    await waitFor(() => expect(container.querySelector(".shiki span")).not.toBeNull());
-    expect(code()).toEqual(lines);
+    const codeCells = () => screen.getAllByTestId("diff-line-code");
+    await waitFor(() => expect(codeCells()[0]?.children.length).toBeGreaterThan(0));
+    expect(codeCells().map((el) => el.textContent)).toEqual(lines);
   });
 
   it("starts each side from its own file's context", async () => {
@@ -31,12 +31,11 @@ describe("EditDiff", () => {
         },
       ],
     );
-    const { container } = render(<EditDiff path="app.py" hunks={hunks} />);
+    render(<EditDiff path="app.py" hunks={hunks} />);
 
-    await waitFor(() => expect(container.querySelector(".shiki span")).not.toBeNull());
-    const tokenCount = (row: number) =>
-      container.querySelectorAll(".shiki")[row]?.querySelectorAll("span").length;
-    expect(tokenCount(1)).toBeGreaterThan(1); // old side: code
-    expect(tokenCount(2)).toBe(1); // new side: inside the string
+    const codeCells = () => screen.getAllByTestId("diff-line-code");
+    await waitFor(() => expect(codeCells()[1]?.children.length).toBeGreaterThan(0));
+    expect(codeCells()[1]?.children.length).toBeGreaterThan(1); // old side: code
+    expect(codeCells()[2]?.children.length).toBe(1); // new side: inside the string
   });
 });

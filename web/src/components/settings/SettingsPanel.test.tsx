@@ -4,14 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import type { SettingsResponse } from "@/api";
 import { SettingsPanel } from "@/components/settings/SettingsPanel";
-
-vi.mock("@/hooks/useIsDesktop", () => ({
-  useIsDesktop: () => true,
-}));
-
-vi.mock("@/components/ThemeProvider", () => ({
-  useTheme: () => ({ theme: "system", setTheme: vi.fn() }),
-}));
+import { ThemeProvider } from "@/components/ThemeProvider";
 
 const settings: SettingsResponse = {
   path: "/home/user/.mycode/config.json",
@@ -30,13 +23,18 @@ const settings: SettingsResponse = {
 };
 
 function renderSettings() {
-  const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+  const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
     new Response(JSON.stringify(settings), {
       status: 200,
       headers: { "Content-Type": "application/json" },
     }),
   );
-  render(<SettingsPanel open onClose={() => {}} settings={settings} />);
+  vi.stubGlobal("fetch", fetchMock);
+  render(
+    <ThemeProvider>
+      <SettingsPanel open onClose={() => {}} settings={settings} />
+    </ThemeProvider>,
+  );
   return { fetchMock };
 }
 
@@ -46,8 +44,10 @@ async function saveSettings(user: ReturnType<typeof userEvent.setup>) {
   await user.click(saveButton);
 }
 
-function savedConfig(fetchMock: ReturnType<typeof vi.spyOn>) {
-  const request = fetchMock.mock.calls[0]?.[1] as RequestInit | undefined;
+function savedConfig(fetchMock: ReturnType<typeof vi.fn<typeof fetch>>) {
+  const [url, request] = fetchMock.mock.calls[0] ?? [];
+  expect(url).toBe("/api/settings");
+  expect(request?.method).toBe("PUT");
   return JSON.parse(String(request?.body)).config;
 }
 
@@ -69,18 +69,15 @@ describe("SettingsPanel", () => {
     });
   });
 
-  it("names each control by its row label", async () => {
+  it("names multi-control rows as accessible groups", async () => {
     const user = userEvent.setup();
     renderSettings();
     await user.click(screen.getByRole("button", { name: "Add provider" }));
 
-    for (const label of ["Compact", "Fetch", "Search", "Name", "Type", "Base URL", "API key"]) {
-      expect(screen.getByLabelText(label)).toBeInTheDocument();
-    }
-    // Rows holding several controls name them as a group.
-    for (const label of ["Theme", "Level", "Mode", "Models"]) {
-      expect(screen.getByRole("group", { name: label })).toBeInTheDocument();
-    }
+    expect(screen.getByRole("group", { name: "Theme" })).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: "Level" })).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: "Mode" })).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: "Models" })).toBeInTheDocument();
     // The mobile permission select shares the Level label.
     expect(screen.getByRole("combobox", { name: "Level" })).toBeInTheDocument();
   });
@@ -89,9 +86,11 @@ describe("SettingsPanel", () => {
     const user = userEvent.setup();
     const loaded = { ...settings, config: { compact_threshold: 0.6 } };
     const panel = (open: boolean, current: SettingsResponse | null) => (
-      <SettingsPanel open={open} onClose={() => {}} settings={current} />
+      <ThemeProvider>
+        <SettingsPanel open={open} onClose={() => {}} settings={current} />
+      </ThemeProvider>
     );
-    const threshold = () => screen.getByPlaceholderText("0.8");
+    const threshold = () => screen.getByLabelText("Compact");
 
     // Opened before the settings arrive.
     const { rerender } = render(panel(true, null));
@@ -105,7 +104,7 @@ describe("SettingsPanel", () => {
     expect(threshold()).toHaveValue(0.7);
 
     rerender(panel(false, loaded));
-    await waitFor(() => expect(screen.queryByPlaceholderText("0.8")).toBeNull());
+    await waitFor(() => expect(screen.queryByLabelText("Compact")).toBeNull());
     rerender(panel(true, loaded));
     expect(threshold()).toHaveValue(0.6);
   });

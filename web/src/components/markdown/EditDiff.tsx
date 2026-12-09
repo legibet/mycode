@@ -141,7 +141,7 @@ export function EditDiff({ path, hunks }: EditDiffProps) {
                     >
                       {marker.glyph}
                     </span>
-                    <span className="shiki pr-3">
+                    <span data-testid="diff-line-code" className="shiki pr-3">
                       {lineTokens
                         ? lineTokens.map((token, t) => (
                             <span key={t} style={token.htmlStyle as CSSProperties}>

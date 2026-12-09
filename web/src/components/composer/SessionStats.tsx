@@ -24,7 +24,9 @@ export function SessionStats({
   const trigger = (
     <>
       {percent !== null && (
-        <span className={warn ? "text-destructive/70" : undefined}>{percent}%</span>
+        <span data-warning={warn || undefined} className="data-[warning]:text-destructive/70">
+          {percent}%
+        </span>
       )}
       {cost && (
         <span className={percent !== null ? "max-md:hidden" : undefined}>

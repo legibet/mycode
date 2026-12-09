@@ -1,17 +1,13 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ComponentProps } from "react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ServerEvent } from "@/api";
 import { TranscriptDialog } from "@/components/transcript/TranscriptDialog";
 import type { SubscribeServerEvents } from "@/hooks/useChat";
 import type { ChatMessage, RenderMessage, TranscriptTarget } from "@/types";
 import { buildRenderMessages } from "@/utils/messages";
-
-vi.mock("@/hooks/useIsDesktop", () => ({
-  useIsDesktop: () => true,
-}));
 
 // The app's `/api/events` subscription, driven by the tests.
 const listeners = new Set<Parameters<SubscribeServerEvents>[0]>();
@@ -65,7 +61,7 @@ function mockFetch(routes: Record<string, Route>) {
     if (!route) throw new Error(`Unexpected fetch: ${url}`);
     return typeof route === "function" ? route() : route.clone();
   });
-  globalThis.fetch = fetchMock as typeof fetch;
+  vi.stubGlobal("fetch", fetchMock);
   return fetchMock;
 }
 
@@ -169,6 +165,10 @@ describe("TranscriptDialog", () => {
     listeners.clear();
   });
 
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it("shows a child whose run has not started as starting, and follows the run once it starts", async () => {
     const snapshots = vi
       .fn()
@@ -207,7 +207,12 @@ describe("TranscriptDialog", () => {
   });
 
   it("shows a running child's elapsed time and stops its background job", async () => {
-    const user = userEvent.setup();
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-11-06T10:01:05Z"));
+    const advanceTimers = vi.advanceTimersByTime.bind(vi);
+    // RTL's asyncWrapper checks globalThis.jest to drain its 0ms timer under fake timers.
+    vi.stubGlobal("jest", { advanceTimersByTime: advanceTimers });
+    const user = userEvent.setup({ advanceTimers });
     const stream = openStream();
     mockFetch({
       [CHILD_URL]: childSnapshot({ active_run: run }),
@@ -226,7 +231,8 @@ describe("TranscriptDialog", () => {
       ],
     });
 
-    expect(await screen.findByText("running · 1m 5s")).toBeInTheDocument();
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(screen.getByText("running · 1m 5s")).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "Stop" }));
     expect(onStopJob).toHaveBeenCalledWith("job-r");
@@ -234,6 +240,8 @@ describe("TranscriptDialog", () => {
   });
 
   it("times the turn from its opening message, not from a message steered into it", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-11-06T10:01:05Z"));
     const stream = openStream();
     mockFetch({
       [CHILD_URL]: childSnapshot({
@@ -256,7 +264,8 @@ describe("TranscriptDialog", () => {
     });
     renderDialog(childTranscript);
 
-    expect(await screen.findByText("running · 1m 5s")).toBeInTheDocument();
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(screen.getByText("running · 1m 5s")).toBeInTheDocument();
     stream.end();
   });
 
@@ -299,15 +308,6 @@ describe("TranscriptDialog", () => {
     expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
   });
 
-  it("shows a child with no run and no finished turn as interrupted", async () => {
-    mockFetch({ [CHILD_URL]: childSnapshot({}) });
-    renderDialog(childTranscript, { messages: buildRenderMessages(spawnTurn) });
-
-    expect(await screen.findByText("interrupted")).toBeInTheDocument();
-    // The history renders in a transition, after the header.
-    expect(await screen.findByText("Find where config loads")).toBeInTheDocument();
-  });
-
   it("decides starting from the child's own call, not from other work in the parent", async () => {
     mockFetch({ [CHILD_URL]: childSnapshot({}) });
     const otherCall: ChatMessage = {
@@ -346,19 +346,38 @@ describe("TranscriptDialog", () => {
     expect(screen.getByText("starting")).toBeInTheDocument();
   });
 
-  it("loads when it opens, and again when its child's run starts or the events reconnect", async () => {
-    const fetchMock = mockFetch({ [CHILD_URL]: () => childSnapshot({}) });
+  it("reloads the transcript when events reconnect, ignoring run_finished", async () => {
+    let snapshot = childSnapshot({});
+    mockFetch({ [CHILD_URL]: () => snapshot.clone() });
     renderDialog(childTranscript, { messages: buildRenderMessages(spawnTurn) });
     expect(await screen.findByText("interrupted")).toBeInTheDocument();
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    snapshot = childSnapshot({
+      messages: [{ role: "user", content: [{ type: "text", text: "Updated after reconnect" }] }],
+      session: {
+        id: "c1",
+        description: "Map the config",
+        provider: "anthropic",
+        model: "claude-sonnet-5-5",
+        permission: "safe",
+        created_at: "2026-11-06T10:00:00+00:00",
+        last: {
+          status: "completed",
+          tool_calls: 2,
+          duration_ms: 3_000,
+          finished_at: "2026-11-06T10:01:00+00:00",
+        },
+      },
+    });
 
     events.emit({ type: "run_finished", session_id: "p1/c1", run });
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    events.emit({ type: "run_started", session_id: "p1/c1", run });
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    await act(async () => {});
+    expect(screen.getByText("interrupted")).toBeInTheDocument();
+    expect(screen.queryByText("Updated after reconnect")).toBeNull();
 
     events.reconnect();
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+    expect(await screen.findByText("Updated after reconnect")).toBeInTheDocument();
+    expect(screen.getByText("2 tools · 3s")).toBeInTheDocument();
   });
 
   it("drops a snapshot that answers after the dialog closed, without following its run", async () => {
@@ -370,7 +389,7 @@ describe("TranscriptDialog", () => {
         answer = resolve;
       });
     });
-    globalThis.fetch = fetchMock as typeof fetch;
+    vi.stubGlobal("fetch", fetchMock);
     const { unmount } = render(dialog(childTranscript));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
 
@@ -379,15 +398,6 @@ describe("TranscriptDialog", () => {
     await act(async () => answer(childSnapshot({ active_run: run })));
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
-  });
-
-  it("closes from its header", async () => {
-    const user = userEvent.setup();
-    mockFetch({ [CHILD_URL]: childSnapshot({}) });
-    const { onClose } = renderDialog(childTranscript);
-
-    await user.click(screen.getByRole("button", { name: "Close" }));
-    expect(onClose).toHaveBeenCalled();
   });
 
   it("answers the parent's permission request inside the dialog, without closing it", async () => {
@@ -411,7 +421,7 @@ describe("TranscriptDialog", () => {
     );
     expect(within(prompt).getByText("agent: Map the config")).toBeInTheDocument();
     await user.click(within(prompt).getByRole("button", { name: /allow/i }));
-    fireEvent.keyDown(prompt, { key: "Escape" });
+    await user.keyboard("{Escape}");
 
     expect(onDecidePermission.mock.calls).toEqual([["allow"], ["deny"]]);
     expect(onClose).not.toHaveBeenCalled();

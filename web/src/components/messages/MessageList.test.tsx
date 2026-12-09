@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import userEvent from "@testing-library/user-event";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { MessageList } from "@/components/messages/MessageList";
 import type { RenderMessage } from "@/types";
@@ -44,11 +45,6 @@ describe("MessageList", () => {
     });
   });
 
-  afterEach(() => {
-    vi.restoreAllMocks();
-    vi.unstubAllGlobals();
-  });
-
   function flushAnimationFrames() {
     const callbacks = Array.from(animationFrames.values());
     animationFrames.clear();
@@ -65,7 +61,7 @@ describe("MessageList", () => {
       compactError: null,
       sendError: null,
     };
-    const { container, rerender } = render(<MessageList {...props} messages={[]} />);
+    const { rerender } = render(<MessageList {...props} messages={[]} />);
 
     flushAnimationFrames();
 
@@ -76,16 +72,16 @@ describe("MessageList", () => {
     scrollHeight = 2_400;
     flushAnimationFrames();
 
-    const scrollContainer = container.firstElementChild?.firstElementChild as HTMLElement;
+    const scrollContainer = screen.getByRole("region", { name: "Messages" });
     expect(scrollContainer.scrollTop).toBe(scrollContainer.scrollHeight);
   });
 
   it("preserves the viewport when older messages are prepended", () => {
     const messageHeight = 40;
     scrollHeightForElement = (element) =>
-      element.querySelectorAll(".chat-message-shell").length * messageHeight;
+      (element.textContent?.match(/Message \d+|Newest message/g)?.length ?? 0) * messageHeight;
 
-    const { container } = render(
+    render(
       <MessageList
         sessionId="long-session"
         messages={history}
@@ -97,19 +93,20 @@ describe("MessageList", () => {
     );
     flushAnimationFrames();
 
-    const scrollContainer = container.firstElementChild?.firstElementChild as HTMLElement;
-    const renderedBefore = container.querySelectorAll(".chat-message-shell").length;
+    const scrollContainer = screen.getByRole("region", { name: "Messages" });
+    expect(screen.queryByText("Message 1")).toBeNull();
     const scrollHeightBefore = scrollContainer.scrollHeight;
 
     scrollContainer.scrollTop = 100;
     fireEvent.scroll(scrollContainer);
 
-    const renderedAfter = container.querySelectorAll(".chat-message-shell").length;
-    expect(renderedAfter).toBeGreaterThan(renderedBefore);
+    expect(screen.getByText("Message 1")).toBeInTheDocument();
+    expect(scrollContainer.scrollHeight).toBeGreaterThan(scrollHeightBefore);
     expect(scrollContainer.scrollTop).toBe(100 + scrollContainer.scrollHeight - scrollHeightBefore);
   });
 
-  it("keeps following output that arrives during a smooth jump to the latest", () => {
+  it("keeps following output that arrives during a smooth jump to the latest", async () => {
+    const user = userEvent.setup();
     scrollHeight = 2_000;
     const props = {
       sessionId: "s",
@@ -118,9 +115,9 @@ describe("MessageList", () => {
       compactError: null,
       sendError: null,
     };
-    const { container, rerender } = render(<MessageList {...props} messages={history} />);
+    const { rerender } = render(<MessageList {...props} messages={history} />);
     flushAnimationFrames();
-    const scrollContainer = container.firstElementChild?.firstElementChild as HTMLElement;
+    const scrollContainer = screen.getByRole("region", { name: "Messages" });
     // jsdom fires no scroll events for scrollTop writes and has no scrollTo,
     // so each position is replayed by hand.
     scrollContainer.scrollTo = () => {};
@@ -128,7 +125,7 @@ describe("MessageList", () => {
 
     scrollContainer.scrollTop = 500;
     fireEvent.scroll(scrollContainer);
-    fireEvent.click(screen.getByRole("button", { name: "Scroll to latest" }));
+    await user.click(screen.getByRole("button", { name: "Scroll to latest" }));
     // The smooth scroll passes through positions still away from the bottom.
     scrollContainer.scrollTop = 900;
     fireEvent.scroll(scrollContainer);
@@ -171,9 +168,9 @@ describe("MessageList", () => {
       compactError: null,
       sendError: null,
     };
-    const { container, rerender } = render(<MessageList {...props} loading />);
+    const { rerender } = render(<MessageList {...props} loading />);
     flushAnimationFrames();
-    const scrollContainer = container.firstElementChild?.firstElementChild as HTMLElement;
+    const scrollContainer = screen.getByRole("region", { name: "Messages" });
     fireEvent.scroll(scrollContainer);
     scrollContainer.scrollTop = 500;
     fireEvent.scroll(scrollContainer);
@@ -220,11 +217,9 @@ describe("MessageList", () => {
       compactError: null,
       sendError: null,
     };
-    const { container, rerender } = render(
-      <MessageList {...props} messages={[...history, segment]} />,
-    );
+    const { rerender } = render(<MessageList {...props} messages={[...history, segment]} />);
     flushAnimationFrames();
-    const scrollContainer = container.firstElementChild?.firstElementChild as HTMLElement;
+    const scrollContainer = screen.getByRole("region", { name: "Messages" });
     fireEvent.scroll(scrollContainer);
     scrollContainer.scrollTop = 1_000;
     fireEvent.scroll(scrollContainer);
@@ -263,30 +258,6 @@ describe("MessageList", () => {
     expect(scrollContainer.scrollTop).toBe(400);
   });
 
-  it("shows pending steers at the tail until they are delivered", () => {
-    render(
-      <MessageList
-        sessionId="s"
-        messages={history.slice(0, 2)}
-        loading
-        compacting={false}
-        compactError={null}
-        sendError={null}
-        pendingSteers={[
-          {
-            id: "c1",
-            submission: { text: "use sqlite", workspaceFiles: [] },
-            attachments: [],
-            input: [],
-          },
-        ]}
-      />,
-    );
-
-    expect(screen.getByText("use sqlite")).toBeInTheDocument();
-    expect(screen.getByText("Waiting for the current step…")).toBeInTheDocument();
-  });
-
   it("shows the jump to the latest when content grows below the reader", () => {
     let resize = () => {};
     vi.stubGlobal(
@@ -318,5 +289,56 @@ describe("MessageList", () => {
     act(() => resize());
 
     expect(button).not.toHaveAttribute("inert");
+  });
+
+  it("renders pending steers after the last message until delivered", () => {
+    const messages = [
+      {
+        role: "user" as const,
+        content: [{ type: "text" as const, text: "first prompt", renderKey: "u:0" }],
+        renderKey: "message-0",
+        sourceIndex: 0,
+      },
+      {
+        role: "assistant" as const,
+        content: [{ type: "text" as const, text: "working on it", renderKey: "a:0" }],
+        renderKey: "message-1",
+        sourceIndex: 1,
+      },
+    ];
+    const baseProps = {
+      sessionId: "s",
+      messages,
+      loading: true,
+      compacting: false,
+      compactError: null,
+      sendError: null,
+    };
+
+    const { rerender } = render(
+      <MessageList
+        {...baseProps}
+        pendingSteers={[
+          {
+            id: "steer-1",
+            submission: { text: "check tests too", workspaceFiles: [] },
+            attachments: [],
+            input: [{ type: "text", text: "check tests too" }],
+          },
+        ]}
+      />,
+    );
+
+    const lastMessage = screen.getByText("working on it");
+    const steer = screen.getByText("check tests too");
+    expect(
+      Boolean(lastMessage.compareDocumentPosition(steer) & Node.DOCUMENT_POSITION_FOLLOWING),
+    ).toBe(true);
+    expect(screen.getByText("Waiting for the current step…")).toBeInTheDocument();
+
+    rerender(<MessageList {...baseProps} pendingSteers={[]} />);
+
+    expect(screen.queryByText("check tests too")).toBeNull();
+    expect(screen.queryByText("Waiting for the current step…")).toBeNull();
   });
 });

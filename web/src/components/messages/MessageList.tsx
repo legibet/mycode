@@ -286,6 +286,8 @@ function WindowedMessages({
     <div className="relative flex min-h-0 flex-1 flex-col">
       <div
         ref={containerRef}
+        role="region"
+        aria-label="Messages"
         onScroll={handleScroll}
         className="min-h-0 flex-1 scrollbar-gutter-both overflow-y-auto pt-6 pb-4 [overflow-anchor:none]"
       >

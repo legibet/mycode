@@ -19,7 +19,7 @@ import type { PendingInputs } from "@/types";
 import { buildRenderMessages, readUsageTotals } from "@/utils/messages";
 
 /** How a followed stream ended, for the owner that started it. */
-export interface StreamEnd {
+interface StreamEnd {
   /** The stream reached `[DONE]`. */
   sawDone: boolean;
   /** The run was stopped or failed, or the stream dropped for good. */

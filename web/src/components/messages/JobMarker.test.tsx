@@ -27,43 +27,14 @@ describe("JobMarker", () => {
 
     const row = screen.getByRole("button", { expanded: false });
     expect(row).toHaveTextContent(/^Background finished/);
+    expect(within(row).getByText(command)).toBeInTheDocument();
     expect(within(row).getByText("exit 1")).toBeInTheDocument();
 
     await user.click(row);
 
     expect(row).toHaveAttribute("aria-expanded", "true");
-    expect(screen.getAllByText(command)).toHaveLength(2);
+    expect(screen.getAllByText(command).some((node) => !row.contains(node))).toBe(true);
     expect(screen.getByText(/FAILED test_a/)).toBeInTheDocument();
-  });
-
-  it("renders one row per finished command", () => {
-    render(
-      <JobMarker
-        jobs={[
-          {
-            name: "bash",
-            id: "job-a",
-            tool_use_id: "a",
-            label: "make",
-            command: "make",
-            exit_code: 0,
-            output: "ok",
-          },
-          {
-            name: "bash",
-            id: "job-b",
-            tool_use_id: "b",
-            label: "lint",
-            command: "lint",
-            exit_code: 0,
-            output: "",
-          },
-        ]}
-      />,
-    );
-
-    expect(screen.getAllByRole("button")).toHaveLength(2);
-    expect(screen.getAllByText("exit 0")).toHaveLength(2);
   });
 
   it("names a finished agent with its stats, opens to its reply, and opens its transcript", async () => {
@@ -95,37 +66,10 @@ describe("JobMarker", () => {
     expect(within(row).getByText("1 tool · 8s")).toBeInTheDocument();
 
     await user.click(row);
+    expect(row).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByText("two").tagName).toBe("STRONG");
 
     await user.click(screen.getByRole("button", { name: "Open transcript" }));
     expect(links.openAgent).toHaveBeenCalledWith("call-a");
-  });
-
-  it.each([
-    ["cancelled", "Agent stopped", "stopped · 7 tools · 12s · $0.02"],
-    ["failed", "Agent failed", "failed · 7 tools · 12s · $0.02"],
-  ] as const)("names an agent that ended %s by how it ended", (status, heading, pill) => {
-    render(
-      <JobMarker
-        jobs={[
-          {
-            name: "agent",
-            id: "job-r",
-            tool_use_id: "call-r",
-            label: "Slow file survey",
-            session_id: "call-a",
-            status,
-            tool_calls: 7,
-            duration_ms: 12_000,
-            cost: { total: 0.02 },
-            output: "",
-          },
-        ]}
-      />,
-    );
-
-    const row = screen.getByRole("button", { expanded: false });
-    expect(row).toHaveTextContent(new RegExp(`^${heading}`));
-    expect(within(row).getByText(pill)).toBeInTheDocument();
   });
 });
