@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import json
 import os
 import subprocess
 import sys
@@ -12,8 +13,8 @@ from typing import Any, Literal
 
 import pytest
 
-from mycode.messages import BlockMeta, ConversationMessage, build_message, text_block
-from mycode_cli.sessions import SessionLock, SessionLockedError, SessionStore, display_text
+from mycode.messages import ConversationMessage, build_message, text_block
+from mycode_cli.sessions import SessionLock, SessionLockedError, SessionStore
 
 
 @pytest.fixture
@@ -170,11 +171,16 @@ async def test_session_listing_matches_a_workspace_reached_through_a_symlink(
     real.mkdir()
     link = tmp_path / "link"
     link.symlink_to(real, target_is_directory=True)
-    await store.create_session("via-link", cwd=str(link))
-    await store.create_session("via-real", cwd=str(real))
+    await store.create_session("new", cwd=str(link))
+    new_meta = json.loads(store.meta_path("new").read_text())
+    assert new_meta["cwd"] == str(real.resolve())
+
+    legacy_meta = store.meta_path("legacy")
+    legacy_meta.parent.mkdir()
+    legacy_meta.write_text(json.dumps({**new_meta, "cwd": str(link)}))
 
     for cwd in (link, real):
-        assert {session["id"] for session in await store.list_sessions(cwd=str(cwd))} == {"via-link", "via-real"}
+        assert {session["id"] for session in await store.list_sessions(cwd=str(cwd))} == {"new", "legacy"}
 
 
 async def test_listing_skips_sessions_without_a_valid_catalog_entry(store: SessionStore) -> None:
@@ -195,17 +201,8 @@ async def test_delete_session_under_its_lock_removes_the_whole_directory(store: 
     await store.create_session("s1", cwd="/tmp")
     await store.append_message("s1", {"role": "user", "content": [{"type": "text", "text": "hi"}]})
     (store.session_dir("s1") / "tool-output").mkdir()
-
-    with store.lock("s1", "the web server"):
-        await store.delete_session("s1")
-
-    assert not store.session_dir("s1").exists()
-
-
-async def test_delete_session_removes_its_subagent_sessions(store: SessionStore) -> None:
-    await store.create_session("s1", cwd="/tmp")
     children = SessionStore(data_dir=store.agents_dir("s1"))
-    await children.append_message("c1", {"role": "user", "content": [{"type": "text", "text": "hi"}]})
+    await children.append_message("c1", {"role": "user", "content": [{"type": "text", "text": "look around"}]})
 
     with store.lock("s1", "the web server"):
         await store.delete_session("s1")
@@ -350,22 +347,6 @@ async def test_load_totals_skips_records_without_usage_or_cost(store: SessionSto
     assert totals.cost is None
 
 
-def test_display_text_skips_payload_blocks() -> None:
-    job: BlockMeta = {
-        "job": {"id": "job_1", "tool_use_id": "toolu_1", "name": "bash", "label": "pytest -q", "exit_code": 0}
-    }
-    message = build_message(
-        "user",
-        [
-            text_block("Background bash finished", meta=job),
-            text_block("skill", meta={"skill_snapshot": True}),
-            text_block("<file>…</file>", meta={"attachment": True}),
-            text_block("keep this"),
-        ],
-    )
-    assert display_text(message) == "keep this"
-
-
 # Search
 
 
@@ -400,24 +381,28 @@ async def test_search_body_snippet_keeps_original_casing_and_collapses_whitespac
     }
 
 
-async def test_search_skips_rewound_turns_and_skill_snapshots(store: SessionStore) -> None:
+async def test_search_skips_rewound_turns_and_hidden_payloads(store: SessionStore) -> None:
     await store.create_session("s1", cwd="/tmp")
     await store.append_message("s1", _text("user", "kept"))
     await store.append_message("s1", _text("user", "rewound needle"))
     await store.append_rewind("s1", 1)
+    job = {"id": "job_1", "tool_use_id": "toolu_1", "name": "bash", "label": "pytest -q", "exit_code": 0}
     await store.append_message(
         "s1",
-        {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": "skill needle", "meta": {"skill_snapshot": True}},
-                {"type": "text", "text": "visible"},
+        build_message(
+            "user",
+            [
+                text_block("background needle", meta={"job": job}),
+                text_block("skill needle", meta={"skill_snapshot": True}),
+                text_block("attachment needle", meta={"attachment": True}),
+                text_block("visible"),
             ],
-        },
+        ),
     )
 
     assert await store.search_sessions("needle") == []
-    assert len(await store.search_sessions("VISIBLE")) == 1
+    [hit] = await store.search_sessions("VISIBLE")
+    assert hit["snippet"] == {"before": "", "match": "visible", "after": ""}
 
 
 async def test_search_applies_cwd_filter_limit_and_blank_query(store: SessionStore, tmp_path: Path) -> None:

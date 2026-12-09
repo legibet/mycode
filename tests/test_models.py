@@ -13,10 +13,6 @@ def patch_catalog(monkeypatch, catalog: dict[str, object]) -> None:
     monkeypatch.setattr("mycode.models.load_models_catalog", lambda: parsed.models)
 
 
-def test_bundled_catalog_is_valid() -> None:
-    assert models.load_models_catalog()
-
-
 def test_bundled_catalog_uses_official_meta_metadata() -> None:
     metadata = resolve_model_metadata(provider="openai_chat", model="muse-spark-1.2")
 

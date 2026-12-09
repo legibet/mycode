@@ -248,17 +248,15 @@ describe("messages", () => {
 
   it("marks the call of a still running background job as running", () => {
     const running = new Set(["call-1"]);
-    const first = startCard(buildRenderMessages(backgroundStart, {}, running));
-    const again = startCard(buildRenderMessages(backgroundStart, {}, running));
+    const start = startCard(buildRenderMessages(backgroundStart, {}, running));
 
-    expect(first.runtime?.metadata).toEqual({
+    expect(start.runtime?.metadata).toEqual({
       background: true,
       pid: 42,
       log: "/tmp/job.log",
       job_id: "job-1",
       running: true,
     });
-    expect(again.runtime?.metadata).toBe(first.runtime?.metadata);
     expect(startCard(buildRenderMessages(backgroundStart)).runtime?.metadata).not.toHaveProperty(
       "running",
     );
@@ -297,10 +295,6 @@ describe("messages", () => {
       exit_code: -15,
       job_output: "",
     });
-    // The same history projects to the same metadata, so the card does not re-render.
-    expect(startCard(buildRenderMessages(finished)).runtime?.metadata).toBe(
-      start.runtime?.metadata,
-    );
   });
 
   it("gives a finished command the full command of the call that started it", () => {

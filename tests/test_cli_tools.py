@@ -5,10 +5,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import tempfile
-from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
-from threading import Barrier, Lock, local
+from threading import Barrier, Lock
 from typing import Any
 
 import pytest
@@ -17,14 +16,7 @@ from PIL import Image
 
 from mycode.tools import ToolContext, ToolExecutionResult
 from mycode_cli.config import WebConfig
-from mycode_cli.tools import (
-    DEFAULT_MAX_BYTES,
-    DEFAULT_TOOLS,
-    MAX_IMAGE_SIDE,
-    READ_MAX_LINE_CHARS,
-    _atomic_write_text,
-    read_text_tool,
-)
+from mycode_cli.tools import DEFAULT_TOOLS, read_text_tool, write_tool
 from mycode_cli.workspace import CliDeps
 
 _PNG_1X1 = base64.b64decode(
@@ -55,41 +47,43 @@ def _call(ctx: ToolContext[CliDeps], name: str, args: dict[str, Any]) -> ToolExe
     return asyncio.run(spec.execute(ctx, args))
 
 
-def test_atomic_writes_commit_their_own_content(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_concurrent_writes_commit_complete_contents(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     target = tmp_path / "file.txt"
     neighbor = tmp_path / "file.txt.tmp"
     neighbor.write_text("unrelated", encoding="utf-8")
     ready = Barrier(2, timeout=5)
     replacing = Lock()
-    writer = local()
     original_replace = Path.replace
+    committed: list[str] = []
 
     def replace(source: Path, destination: Path) -> Path:
+        # Both writes have staged their content before either may replace the file.
         ready.wait()
         with replacing:
-            assert source.read_bytes() == writer.expected
             result = original_replace(source, destination)
-            assert destination.read_bytes() == writer.expected
+            committed.append(destination.read_text(encoding="utf-8"))
             return result
 
-    def write(content: str) -> None:
-        writer.expected = content.encode("utf-8")
-        _atomic_write_text(target, content)
-
     monkeypatch.setattr(Path, "replace", replace)
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        futures = [pool.submit(write, text) for text in ("甲" * 10000, "乙" * 20000)]
-        for future in futures:
-            future.result(timeout=10)
+    first, second = await asyncio.gather(
+        write_tool.execute(_ctx(str(tmp_path)), {"path": "file.txt", "content": "first payload\n"}),
+        write_tool.execute(_ctx(str(tmp_path)), {"path": "file.txt", "content": "second payload\n"}),
+    )
 
+    assert first == second == ToolExecutionResult(output="Wrote file.txt")
+    assert sorted(committed) == ["first payload\n", "second payload\n"]
     assert neighbor.read_text(encoding="utf-8") == "unrelated"
     assert set(tmp_path.iterdir()) == {target, neighbor}
     assert target.stat().st_mode == neighbor.stat().st_mode
 
 
-@pytest.mark.parametrize("failure", ["encode", "replace"])
-def test_atomic_write_failure_preserves_target_and_cleans_temp(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+@pytest.mark.parametrize(
+    ("content", "reason"),
+    [("\ud800", "surrogates not allowed"), ("replacement", "replacement failed")],
+    ids=["encode", "replace"],
+)
+def test_failed_write_preserves_target_and_cleans_temp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: str, reason: str
 ) -> None:
     target = tmp_path / "file.txt"
     target.write_text("original", encoding="utf-8")
@@ -97,22 +91,40 @@ def test_atomic_write_failure_preserves_target_and_cleans_temp(
     def fail_replace(source: Path, destination: Path) -> Path:
         raise OSError("replacement failed")
 
-    if failure == "replace":
-        monkeypatch.setattr(Path, "replace", fail_replace)
-    with pytest.raises((UnicodeEncodeError, OSError)):
-        _atomic_write_text(target, "\ud800" if failure == "encode" else "replacement")
+    monkeypatch.setattr(Path, "replace", fail_replace)
+    result = _call(_ctx(str(tmp_path)), "write", {"path": "file.txt", "content": content})
+
+    assert result.is_error
+    assert result.output.startswith("error: failed to write file:")
+    assert result.output.endswith(reason)
     assert target.read_text(encoding="utf-8") == "original"
     assert list(tmp_path.iterdir()) == [target]
 
 
 class TestRead:
-    def test_read_existing_file(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            ctx = _ctx(tmpdir)
-            (Path(tmpdir) / "test.txt").write_text("Hello, World!")
+    @pytest.mark.parametrize(
+        ("window", "expected"),
+        [
+            pytest.param({}, "one\ntwo\nthree\nfour", id="whole-file"),
+            pytest.param(
+                {"limit": 2},
+                "one\ntwo\n\n[Showing lines 1-2 of {path}. Use read with offset=3 to continue.]",
+                id="limit",
+            ),
+            pytest.param(
+                {"offset": 2, "limit": 2},
+                "two\nthree\n\n[Showing lines 2-3 of {path}. Use read with offset=4 to continue.]",
+                id="offset-and-limit",
+            ),
+        ],
+    )
+    def test_read_returns_the_requested_lines(self, tmp_path: Path, window: dict[str, int], expected: str) -> None:
+        path = tmp_path / "test.txt"
+        path.write_text("one\ntwo\nthree\nfour\n")
 
-            result = _call(ctx, "read", {"path": "test.txt"})
-            assert result.output == "Hello, World!"
+        result = _call(_ctx(str(tmp_path)), "read", {"path": path.name, **window})
+
+        assert result == ToolExecutionResult(output=expected.format(path=path.resolve()))
 
     def test_read_nonexistent_file(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -130,25 +142,6 @@ class TestRead:
             assert result.is_error is True
             assert "error" in result.output.lower()
             assert "not a file" in result.output.lower()
-
-    def test_read_with_offset(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            (Path(tmpdir) / "test.txt").write_text("line 1\nline 2\nline 3\nline 4")
-
-            result = _call(_ctx(tmpdir), "read", {"path": "test.txt", "offset": 2, "limit": 2})
-            assert "line 2" in result.output
-            assert "line 3" in result.output
-            assert "line 1" not in result.output
-            assert "line 4" not in result.output
-
-    def test_read_with_limit_only(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            (Path(tmpdir) / "test.txt").write_text("line 1\nline 2\nline 3\nline 4")
-
-            result = _call(_ctx(tmpdir), "read", {"path": "test.txt", "limit": 2})
-            assert "line 1" in result.output
-            assert "line 2" in result.output
-            assert "line 3" not in result.output
 
     def test_read_offset_beyond_end(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -179,15 +172,17 @@ class TestRead:
                 in result.output
             )
 
-    def test_read_caps_bytes_regardless_of_limit(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            (Path(tmpdir) / "wide.txt").write_text(("y" * 1000 + "\n") * 200)
+    def test_read_caps_bytes_regardless_of_limit(self, tmp_path: Path) -> None:
+        path = tmp_path / "wide.txt"
+        line = "界" * 500
+        path.write_text((line + "\n") * 100, encoding="utf-8")
 
-            result = _call(_ctx(tmpdir), "read", {"path": "wide.txt", "limit": 10_000})
+        result = _call(_ctx(str(tmp_path)), "read", {"path": path.name, "limit": 10_000})
 
-            content, _, notice = result.output.rpartition("\n\n")
-            assert len(content.encode()) <= DEFAULT_MAX_BYTES
-            assert "Use read with offset=" in notice
+        content, _, notice = result.output.rpartition("\n\n")
+        assert result.is_error is False
+        assert content == "\n".join([line] * 34)
+        assert notice == f"[Showing lines 1-34 of {path.resolve()}. Use read with offset=35 to continue.]"
 
     def test_read_stops_at_window_without_scanning_next_line(self):
         # Invalid UTF-8 deep inside line 2 is only reached if the full window still scans the next line.
@@ -201,12 +196,12 @@ class TestRead:
 
     def test_read_shortens_long_line_and_adds_slice_hint(self):
         with tempfile.TemporaryDirectory() as tmpdir:
-            (Path(tmpdir) / "long.txt").write_text("short\n" + ("x" * (READ_MAX_LINE_CHARS + 50)))
+            (Path(tmpdir) / "long.txt").write_text("short\n" + ("x" * 2050))
 
             result = _call(_ctx(tmpdir), "read", {"path": "long.txt"})
 
             assert "... [line truncated]" in result.output
-            assert f"shortened to {READ_MAX_LINE_CHARS} chars" in result.output
+            assert "shortened to 2000 chars" in result.output
             assert "sed -n '2p'" in result.output
             assert "head -c 2000" in result.output
 
@@ -231,7 +226,7 @@ class TestRead:
 
     def test_read_scales_down_large_image(self):
         with tempfile.TemporaryDirectory() as tmpdir:
-            (Path(tmpdir) / "wide.png").write_bytes(image_bytes((MAX_IMAGE_SIDE * 2, 10)))
+            (Path(tmpdir) / "wide.png").write_bytes(image_bytes((4000, 10)))
 
             result = _call(_ctx(tmpdir, supports_image_input=True), "read", {"path": "wide.png"})
 
@@ -239,7 +234,7 @@ class TestRead:
             assert result.content is not None
             image = result.content[1]
             assert image["type"] == "image"
-            assert Image.open(BytesIO(base64.b64decode(image["data"]))).size == (MAX_IMAGE_SIDE, 5)
+            assert Image.open(BytesIO(base64.b64decode(image["data"]))).size == (2000, 5)
 
     def test_read_damaged_image_is_an_error(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -275,19 +270,6 @@ class TestWrite:
 
 
 class TestEdit:
-    def test_edit_success(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            test_file = Path(tmpdir) / "test.txt"
-            test_file.write_text("Hello, World!")
-
-            result = _call(
-                _ctx(tmpdir), "edit", {"path": "test.txt", "edits": [{"oldText": "World", "newText": "Universe"}]}
-            )
-            assert result.is_error is False
-            assert result.metadata is not None
-            assert isinstance(result.metadata["patch"], str)
-            assert test_file.read_text() == "Hello, Universe!"
-
     def test_edit_multiple_occurrences(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             test_file = Path(tmpdir) / "test.txt"
@@ -377,6 +359,7 @@ class TestEdit:
                 {"path": "test.txt", "edits": [{"oldText": "line1\nline2\n", "newText": "line1\nlineX\n"}]},
             )
             assert result.is_error is False
+            assert result.output == "Updated test.txt"
             assert test_file.read_bytes() == b"line1\r\nlineX\r\n"
 
     def test_edit_fuzzy_requires_unique_match(self):
@@ -388,27 +371,6 @@ class TestEdit:
             assert result.is_error is True
             assert "occurs" in result.output.lower()
             assert "normalization" in result.output.lower()
-
-    # ---- multi-edit tests ----
-
-    def test_multi_edit_disjoint(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            test_file = Path(tmpdir) / "test.txt"
-            test_file.write_text("aaa\nbbb\nccc\nddd\n")
-
-            result = _call(
-                _ctx(tmpdir),
-                "edit",
-                {
-                    "path": "test.txt",
-                    "edits": [
-                        {"oldText": "aaa", "newText": "AAA"},
-                        {"oldText": "ccc", "newText": "CCC"},
-                    ],
-                },
-            )
-            assert result.is_error is False
-            assert test_file.read_text() == "AAA\nbbb\nCCC\nddd\n"
 
     def test_multi_edit_overlap_rejected(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -438,71 +400,53 @@ class TestEdit:
             assert result.is_error is True
             assert "empty" in result.output.lower()
 
-    def test_multi_edit_with_line_expansion(self):
-        """Multi-edit where one edit adds lines — later edit metadata should reflect shifted lines."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            test_file = Path(tmpdir) / "test.txt"
-            test_file.write_text("a\nb\nc\n")
+    def test_multi_edit_matches_original_text_and_reports_the_patch_in_file_order(self, tmp_path: Path) -> None:
+        test_file = tmp_path / "test.txt"
+        test_file.write_text("alpha\nuntouched\nomega\n")
 
-            result = _call(
-                _ctx(tmpdir),
-                "edit",
-                {
-                    "path": "test.txt",
-                    "edits": [
-                        {"oldText": "a", "newText": "a1\na2"},
-                        {"oldText": "c", "newText": "C"},
-                    ],
-                },
-            )
-            assert result.is_error is False
-            assert test_file.read_text() == "a1\na2\nb\nC\n"
+        result = _call(
+            _ctx(str(tmp_path)),
+            "edit",
+            {
+                "path": "test.txt",
+                "edits": [
+                    {"oldText": "omega", "newText": "done with alpha"},
+                    {"oldText": "alpha", "newText": "intro\nheading"},
+                ],
+            },
+        )
 
-    def test_multi_edit_patch_uses_file_order(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            test_file = Path(tmpdir) / "test.txt"
-            test_file.write_text("line 1\nline 2\nline 3\nline 4\nline 5\n")
+        assert result.is_error is False
+        assert test_file.read_text() == "intro\nheading\nuntouched\ndone with alpha\n"
+        assert result.metadata is not None
+        assert result.metadata["patch"] == (
+            "--- a/test.txt\n+++ b/test.txt\n@@ -1,3 +1,4 @@\n"
+            "-alpha\n+intro\n+heading\n untouched\n-omega\n+done with alpha\n"
+        )
 
-            result = _call(
-                _ctx(tmpdir),
-                "edit",
-                {
-                    "path": "test.txt",
-                    "edits": [
-                        {"oldText": "line 5", "newText": "LINE 5"},
-                        {"oldText": "line 2", "newText": "LINE 2"},
-                    ],
-                },
-            )
-
-            assert result.is_error is False
-            assert result.metadata is not None
-            patch = result.metadata["patch"]
-            assert isinstance(patch, str)
-            assert patch.index("-line 2") < patch.index("-line 5")
-            assert test_file.read_text() == "line 1\nLINE 2\nline 3\nline 4\nLINE 5\n"
-
-    def test_edit_added_removed_line_stats(self):
-        cases = [
+    @pytest.mark.parametrize(
+        ("initial", "old_text", "new_text", "added", "removed"),
+        [
             ("foo\n", "foo", "bar", 1, 1),
             ("foo\n", "foo", "foo\nbar\nbaz", 2, 0),
             ("a\nb\nc\n", "a\nb\nc", "a\nc", 0, 1),
             ("x\nold1\nold2\ny\n", "old1\nold2", "new1\nnew2\nnew3", 3, 2),
             ("A\nB\n", "A\nB", "B\nA", 1, 1),
-        ]
-        for initial, old_text, new_text, expected_added, expected_removed in cases:
-            with tempfile.TemporaryDirectory() as tmpdir:
-                test_file = Path(tmpdir) / "f.txt"
-                test_file.write_text(initial)
-                result = _call(
-                    _ctx(tmpdir),
-                    "edit",
-                    {"path": "f.txt", "edits": [{"oldText": old_text, "newText": new_text}]},
-                )
-                assert result.is_error is False
-                assert result.metadata is not None
-                assert result.metadata["added_lines"] == expected_added
-                assert result.metadata["removed_lines"] == expected_removed
+        ],
+        ids=["replace", "insert", "delete", "expand", "move"],
+    )
+    def test_edit_added_removed_line_stats(
+        self, tmp_path: Path, initial: str, old_text: str, new_text: str, added: int, removed: int
+    ) -> None:
+        (tmp_path / "f.txt").write_text(initial)
+
+        result = _call(
+            _ctx(str(tmp_path)), "edit", {"path": "f.txt", "edits": [{"oldText": old_text, "newText": new_text}]}
+        )
+
+        assert result.is_error is False
+        assert result.metadata is not None
+        assert (result.metadata["added_lines"], result.metadata["removed_lines"]) == (added, removed)
 
     def test_edit_highlight_context_precedes_each_hunk_per_side(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -544,7 +488,7 @@ class TestReadForCode:
     def test_the_value_is_the_whole_text_and_the_output_what_the_model_would_see(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             # More lines than the model is shown, a line it is shown shortened, and a final newline.
-            text = "x" * (READ_MAX_LINE_CHARS + 50) + "\n" + "".join(f"line {i}\n" for i in range(3000))
+            text = "x" * 2050 + "\n" + "".join(f"line {i}\n" for i in range(3000))
             (Path(tmpdir) / "large.txt").write_text(text)
 
             result = self._read(tmpdir, "large.txt")

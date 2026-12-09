@@ -236,21 +236,21 @@ describe("ToolCard agent", () => {
     expect(links.openAgent).not.toHaveBeenCalled();
 
     await user.click(screen.getByRole("button", { name: "Open transcript" }));
-    expect(links.openAgent).toHaveBeenLastCalledWith("child-a");
+    expect(links.openAgent).toHaveBeenCalledExactlyOnceWith("child-a");
 
-    // A resume names the child it continues.
+    // A resumed call opens the child named by the server, not the resume argument.
     rerender(
       withLinks(
         agent({
           id: "call-b",
-          args: { description: "Go on", prompt: "…", resume: "child-a" },
-          metadata: named,
+          args: { description: "Go on", prompt: "…", resume: "requested-child" },
+          metadata: { session_id: "resumed-child", background: false },
         }),
         links,
       ),
     );
     await user.click(screen.getByRole("button", { name: "Open transcript" }));
-    expect(links.openAgent).toHaveBeenLastCalledWith("child-a");
+    expect(links.openAgent.mock.calls).toEqual([["child-a"], ["resumed-child"]]);
   });
 });
 

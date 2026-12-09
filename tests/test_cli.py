@@ -275,24 +275,16 @@ class TestResolveSessionId:
 
         assert session_id == "second"
 
-    async def test_explicit_missing_session_errors(self, tmp_path: Path) -> None:
-        store = SessionStore(data_dir=tmp_path / "sessions")
-
-        with pytest.raises(ValueError, match="Unknown session"):
-            await resolve_session_id(
-                store=store,
-                cwd=str(tmp_path),
-                requested_session_id="missing",
-                continue_last=False,
-            )
-
 
 def test_cli_rejects_non_positive_max_turns() -> None:
     from typer.testing import CliRunner
 
     result = CliRunner().invoke(app, ["run", "--max-turns", "0", "hello"])
 
-    assert result.exit_code != 0
+    assert result.exit_code == 2
+    assert result.stdout == ""
+    assert "--max-turns" in result.stderr
+    assert "0 is not in the range" in result.stderr
 
 
 def test_web_dev_enables_backend_reload(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -396,20 +388,35 @@ def test_run_requires_a_prompt() -> None:
     assert "provide a prompt" in result.output
 
 
-def test_run_reports_startup_errors_as_json(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_run_reports_unknown_session_as_json(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     from typer.testing import CliRunner
 
-    import mycode_cli.main as main
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("MYCODE_HOME", str(tmp_path / ".mycode"))
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
 
-    def fail(**kwargs: Any) -> Any:
-        raise ValueError("Unknown session: nope")
+    def unexpected_request(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("An unknown session must not reach the provider")
 
-    monkeypatch.setattr(main, "_bootstrap", fail)
+    monkeypatch.setattr("mycode.providers.openai_responses.OpenAIResponsesAdapter.stream_turn", unexpected_request)
 
-    result = CliRunner().invoke(app, ["run", "--format", "json", "hello"], input="")
+    result = CliRunner().invoke(
+        app, ["run", "--provider", "openai", "--session", "nope", "--format", "json", "hello"], input=""
+    )
 
     assert result.exit_code == 1
-    record = json.loads(result.stdout)
-    assert record["is_error"] is True
-    assert record["error"] == "Unknown session: nope"
-    assert record["session_id"] is None
+    assert result.stderr == ""
+    assert json.loads(result.stdout) == {
+        "type": "result",
+        "is_error": True,
+        "result": "",
+        "error": "Unknown session: nope",
+        "session_id": None,
+        "provider": None,
+        "model": None,
+        "duration_ms": 0,
+        "usage": {},
+        "cost": None,
+        "permission_denials": [],
+    }

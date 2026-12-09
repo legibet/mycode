@@ -451,69 +451,9 @@ describe("useChat", () => {
       expect(result.current.messages).toHaveLength(2);
     });
 
-    expect(result.current.messages[1]).toEqual({
+    expect(result.current.messages[1]).toMatchObject({
       role: "assistant",
-      renderKey: "assistant:1",
-      sourceIndex: 1,
-      content: [
-        {
-          type: "text",
-          text: "looks good",
-          renderKey: "assistant:1:0",
-        },
-      ],
-    });
-  });
-
-  it("rebuilds assistant replies from active-run pending events after refresh", async () => {
-    globalThis.localStorage.setItem(
-      "mycode.activeSessions",
-      JSON.stringify({ "/workspace/a": "session-2" }),
-    );
-    mockFetch({
-      "/api/sessions?cwd=": createJsonResponse({
-        sessions: [{ id: "session-2", title: "Running" }],
-      }),
-      "/api/sessions/session-2": createSessionResponse({
-        session: { id: "session-2", title: "Running" },
-        messages: [
-          {
-            role: "user",
-            content: [
-              {
-                type: "text",
-                text: '<file name="main.py">\nprint("ok")\n</file>',
-                meta: { attachment: true, path: "main.py" },
-              },
-            ],
-          },
-        ],
-        active_run: {
-          id: "run-2",
-          session_id: "session-2",
-          kind: "chat",
-          status: "running",
-          last_seq: 1,
-        },
-        pending_events: [{ type: "text", delta: "looks good", seq: 1 }],
-      }),
-      "/api/runs/run-2/stream?after=1": new Response("data: [DONE]\n\n", {
-        status: 200,
-        headers: { "Content-Type": "text/event-stream" },
-      }),
-    });
-
-    const { result } = renderChatHook();
-
-    await waitFor(() => {
-      expect(result.current.sessionLoading).toBe(false);
-      expect(result.current.messages).toHaveLength(2);
-    });
-
-    expect(expectChat(result.current.messages[1]).content[0]).toEqual({
-      type: "text",
-      text: "looks good",
-      renderKey: "assistant:1:0",
+      content: [{ type: "text", text: "looks good" }],
     });
   });
 
@@ -543,18 +483,29 @@ describe("useChat", () => {
 
     const { result } = renderChatHook();
 
-    await waitFor(() => expect(result.current.loading).toBe(false));
-    expect(fetchMock.mock.calls.some(([url]) => url === "/api/runs/run-2/stream?after=7")).toBe(
-      true,
-    );
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith("/api/runs/run-2/stream?after=7", expect.anything());
+      expect(result.current.loading).toBe(false);
+    });
   });
 
-  it("reloads and reattaches when the stream drops before [DONE]", async () => {
+  it("replays a fresh snapshot and streams the rest of the reply after a drop", async () => {
     saveActiveSession("/workspace/a", "session-2");
     const snapshot = (lastSeq: number, pendingEvents: unknown[]) =>
       createSessionResponse({
         session: { id: "session-2", title: "Running" },
-        messages: [{ role: "user", content: [{ type: "text", text: "run" }] }],
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: '<file name="main.py">\nprint("ok")\n</file>',
+                meta: { attachment: true, path: "main.py" },
+              },
+            ],
+          },
+        ],
         active_run: {
           id: "run-2",
           session_id: "session-2",
@@ -567,33 +518,50 @@ describe("useChat", () => {
     const session = vi
       .fn()
       .mockReturnValueOnce(snapshot(0, []))
-      .mockReturnValue(
-        snapshot(2, [
-          { type: "text", delta: "hel", seq: 1 },
-          { type: "text", delta: "lo", seq: 2 },
+      .mockReturnValueOnce(
+        snapshot(3, [
+          { type: "text", delta: "look", seq: 1 },
+          { type: "text", delta: "s ", seq: 2 },
         ]),
       );
-    mockFetch({
+    const encoder = new TextEncoder();
+    let drop!: () => void;
+    const firstStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('data: {"type":"text","delta":"look","seq":1}\n\n'));
+        drop = () => controller.close();
+      },
+    });
+    const fetchMock = mockFetch({
       "/api/sessions?cwd=": createJsonResponse({
         sessions: [{ id: "session-2", title: "Running" }],
       }),
       "/api/sessions/session-2": () => session(),
-      "/api/runs/run-2/stream?after=0": new Response(
-        `data: ${JSON.stringify({ type: "text", delta: "hel", seq: 1 })}\n\n`,
-        { status: 200, headers: { "Content-Type": "text/event-stream" } },
-      ),
-      "/api/runs/run-2/stream?after=2": new Response("data: [DONE]\n\n", {
-        status: 200,
+      "/api/runs/run-2/stream?after=0": new Response(firstStream, {
         headers: { "Content-Type": "text/event-stream" },
       }),
+      "/api/runs/run-2/stream?after=2": new Response(
+        'data: {"type":"text","delta":"good","seq":3}\n\ndata: [DONE]\n\n',
+        { headers: { "Content-Type": "text/event-stream" } },
+      ),
     });
 
     const { result } = renderChatHook();
+    await waitFor(() =>
+      expect(result.current.messages.at(-1)).toMatchObject({
+        role: "assistant",
+        content: [{ type: "text", text: "look" }],
+      }),
+    );
+    drop();
 
-    await waitFor(() => expect(session).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(result.current.loading).toBe(false));
-    expect(expectChat(result.current.messages[1]).content).toEqual([
-      expect.objectContaining({ type: "text", text: "hello" }),
+    expect(
+      fetchMock.mock.calls.map(([url]) => url).filter((url) => String(url).includes("/stream")),
+    ).toEqual(["/api/runs/run-2/stream?after=0", "/api/runs/run-2/stream?after=2"]);
+    expect(result.current.messages).toMatchObject([
+      { role: "user", content: [{ type: "text", meta: { attachment: true, path: "main.py" } }] },
+      { role: "assistant", content: [{ type: "text", text: "looks good" }] },
     ]);
   });
 
@@ -1090,15 +1058,13 @@ describe("useChat", () => {
       "mycode.activeSessions",
       JSON.stringify({ "/workspace/a": "session-3" }),
     );
-    const decideCalls: string[] = [];
-    const encoder = new TextEncoder();
     let streamController!: ReadableStreamDefaultController<Uint8Array>;
     const liveStream = new ReadableStream<Uint8Array>({
       start(controller) {
         streamController = controller;
       },
     });
-    mockFetch({
+    const fetchMock = mockFetch({
       "/api/sessions?cwd=": createJsonResponse({
         sessions: [{ id: "session-3", title: "Awaiting" }],
       }),
@@ -1110,53 +1076,65 @@ describe("useChat", () => {
           session_id: "session-3",
           kind: "chat",
           status: "running",
-          last_seq: 0,
+          last_seq: 1,
         },
-        pending_events: [],
+        pending_events: [
+          {
+            type: "permission_request",
+            seq: 1,
+            request_id: "req-1",
+            tool_use_id: "call-1",
+            tool_name: "bash",
+            preview: "pnpm install",
+            agent: "Set up the project",
+            script: "Install dependencies",
+          },
+        ],
       }),
-      "/api/runs/run-3/stream?after=0": new Response(liveStream, {
-        status: 200,
+      "/api/runs/run-3/stream?after=1": new Response(liveStream, {
         headers: { "Content-Type": "text/event-stream" },
       }),
-      "/api/runs/run-3/decide": (init?: RequestInit) => {
-        decideCalls.push(String(init?.body ?? ""));
-        streamController.enqueue(
-          encoder.encode(
-            'data: {"type":"permission_resolved","seq":2,"request_id":"req-1","decision":"allow"}\n\n',
-          ),
-        );
-        return new Response(JSON.stringify({ status: "ok" }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
-      },
+      "/api/runs/run-3/decide": createJsonResponse({ status: "ok" }),
     });
 
     const { result } = renderChatHook();
-
     await waitFor(() => {
-      expect(result.current.activeSession.id).toBe("session-3");
+      expect(result.current.pendingPermission).toEqual({
+        request_id: "req-1",
+        tool_use_id: "call-1",
+        tool_name: "bash",
+        preview: "pnpm install",
+        agent: "Set up the project",
+        script: "Install dependencies",
+      });
     });
 
+    await act(async () => {
+      await result.current.decidePermission("allow");
+    });
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/decide"))).toEqual([
+      [
+        "/api/runs/run-3/decide",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: '{"request_id":"req-1","decision":"allow"}',
+        },
+      ],
+    ]);
+    expect(result.current.pendingPermission?.request_id).toBe("req-1");
+
+    const encoder = new TextEncoder();
     streamController.enqueue(
       encoder.encode(
-        'data: {"type":"permission_request","seq":1,"request_id":"req-1","tool_use_id":"call-1","tool_name":"bash","preview":"pnpm install"}\n\n',
+        'data: {"type":"permission_resolved","seq":2,"request_id":"req-1","decision":"allow"}\n\n',
       ),
     );
+    await waitFor(() => expect(result.current.pendingPermission).toBeNull());
 
-    await waitFor(() => {
-      expect(result.current.pendingPermission?.request_id).toBe("req-1");
-    });
-    expect(result.current.pendingPermission?.preview).toBe("pnpm install");
-
-    await result.current.decidePermission("allow");
-
-    await waitFor(() => {
-      expect(result.current.pendingPermission).toBeNull();
-    });
-    expect(decideCalls).toEqual([JSON.stringify({ request_id: "req-1", decision: "allow" })]);
-
+    streamController.enqueue(encoder.encode("data: [DONE]\n\n"));
     streamController.close();
+    await waitFor(() => expect(result.current.loading).toBe(false));
   });
 
   it("keeps the permission prompt visible when decide POST fails", async () => {
@@ -2514,11 +2492,27 @@ describe("useChat server events", () => {
     await waitFor(() => expect(result.current.loading).toBe(false));
   });
 
-  it("is idle after a dropped stream whose reload finds the run over", async () => {
+  it("follows a new run after a dropped stream recovers to an idle session", async () => {
     const session = vi
       .fn()
-      .mockReturnValueOnce(createSessionResponse({ ...idleSession, active_run: runInfo("run-1") }))
-      .mockReturnValue(createSessionResponse(idleSession));
+      .mockReturnValueOnce(
+        createSessionResponse({
+          ...idleSession,
+          messages: idleSession.messages.slice(0, 1),
+          active_run: runInfo("run-1"),
+        }),
+      )
+      .mockReturnValueOnce(createSessionResponse(idleSession))
+      .mockReturnValueOnce(
+        createSessionResponse({
+          ...idleSession,
+          messages: [
+            ...idleSession.messages,
+            { role: "user", content: [{ type: "text", text: "hi again" }] },
+          ],
+          active_run: runInfo("run-2"),
+        }),
+      );
     let drop!: () => void;
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
@@ -2526,18 +2520,30 @@ describe("useChat server events", () => {
         drop = () => controller.close();
       },
     });
-    const { result, fetchMock, source } = await renderWithSession(session, {
+    const { result, source } = await renderWithSession(session, {
       "/api/runs/run-1/stream": sseResponse(stream),
+      "/api/runs/run-2/stream?after=0": sseResponse(
+        'data: {"type":"text","delta":"reply from the new run","seq":1}\n\ndata: [DONE]\n\n',
+      ),
     });
     await waitFor(() => expect(result.current.loading).toBe(true));
 
     drop();
-    await waitFor(() => expect(calls(fetchMock, SESSION_URL)).toBe(2));
-    await waitFor(() => expect(result.current.loading).toBe(false));
+    await waitFor(() => {
+      expect(result.current.loading).toBe(false);
+      expect(result.current.messages.at(-1)).toMatchObject({
+        role: "assistant",
+        content: [{ type: "text", text: "hello" }],
+      });
+    });
 
-    // Nothing is streaming any more, so a run started elsewhere syncs at once.
     source.emit({ type: "run_started", session_id: "session-1", run: runInfo("run-2") });
-    await waitFor(() => expect(calls(fetchMock, SESSION_URL)).toBe(3));
+    await waitFor(() =>
+      expect(result.current.messages.at(-1)).toMatchObject({
+        role: "assistant",
+        content: [{ type: "text", text: "reply from the new run" }],
+      }),
+    );
   });
 
   it("reloads for a run announced during a send that then fails", async () => {

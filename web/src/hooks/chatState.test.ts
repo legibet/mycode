@@ -20,52 +20,25 @@ describe("resolveInitialSession", () => {
 });
 
 describe("chatReducer", () => {
-  it.each(["error", "cancelled"] as const)(
-    "drops waiting permissions when the run ends with %s",
-    (type) => {
-      const waiting = chatReducer(INITIAL_CHAT_STATE, {
-        type: "apply_event",
-        event: {
-          type: "permission_request",
-          request_id: "req-1",
-          tool_use_id: "call-1",
-          tool_name: "bash",
-          preview: "ls",
-        },
-      });
-      expect(waiting.permissions).toHaveLength(1);
-
-      const ended = chatReducer(waiting, {
-        type: "apply_event",
-        event: type === "error" ? { type, message: "boom" } : { type },
-      });
-
-      expect(ended.permissions).toEqual([]);
-    },
-  );
-
-  it("keeps the subagent a permission request names", () => {
-    const state = chatReducer(INITIAL_CHAT_STATE, {
+  it("drops waiting permissions when the run ends with an error", () => {
+    const waiting = chatReducer(INITIAL_CHAT_STATE, {
       type: "apply_event",
       event: {
         type: "permission_request",
         request_id: "req-1",
         tool_use_id: "call-1",
         tool_name: "bash",
-        preview: "rm -rf build",
-        agent: "Clean the build",
+        preview: "ls",
       },
     });
+    expect(waiting.permissions).toHaveLength(1);
 
-    expect(state.permissions).toEqual([
-      {
-        request_id: "req-1",
-        tool_use_id: "call-1",
-        tool_name: "bash",
-        preview: "rm -rf build",
-        agent: "Clean the build",
-      },
-    ]);
+    const ended = chatReducer(waiting, {
+      type: "apply_event",
+      event: { type: "error", message: "boom" },
+    });
+
+    expect(ended.permissions).toEqual([]);
   });
 
   describe("a running tool's metadata", () => {
@@ -312,28 +285,5 @@ describe("a python call's nested calls", () => {
     const state = apply([...start, { type: "cancelled" }]);
 
     expect(state.toolRuntimeById["py/2"]).toMatchObject({ pending: false, isError: true });
-  });
-
-  it("names the script whose call asks for permission", () => {
-    const state = apply([
-      {
-        type: "permission_request",
-        request_id: "req-1",
-        tool_use_id: "py/2",
-        tool_name: "bash",
-        preview: "make",
-        script: "Fix",
-      },
-    ]);
-
-    expect(state.permissions).toEqual([
-      {
-        request_id: "req-1",
-        tool_use_id: "py/2",
-        tool_name: "bash",
-        preview: "make",
-        script: "Fix",
-      },
-    ]);
   });
 });

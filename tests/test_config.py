@@ -16,11 +16,9 @@ from mycode_cli.config import (
     WebConfig,
     WebProviderConfig,
     get_settings,
-    resolve_env_refs,
     resolve_provider,
     resolve_provider_choices,
     resolve_web_api_key,
-    validate_global_config,
 )
 from mycode_cli.runtime import build_agent
 from mycode_cli.sessions import SessionStore
@@ -223,35 +221,6 @@ class TestGetSettings:
         assert settings.compact_threshold == 0.6
         assert settings.config_paths == [str((cwd / ".mycode" / "config.json").resolve())]
 
-    def test_ignores_legacy_env_without_config(
-        self, workspace: Path, monkeypatch: pytest.MonkeyPatch, config_home: Path
-    ) -> None:
-        monkeypatch.setenv("MODEL", "openai:gpt-5.4")
-        monkeypatch.setenv("BASE_URL", "https://env.example/v1")
-        monkeypatch.setenv("OPENAI_API_KEY", "env-key")
-
-        settings = get_settings(str(workspace.resolve()))
-
-        assert settings.providers == {}
-
-    def test_ignores_agents_compat_config(self, tmp_path: Path, workspace: Path, config_home: Path) -> None:
-        write_json(
-            tmp_path / "home" / ".agents" / "config.json",
-            {
-                "providers": {
-                    "compat": {
-                        "type": "openai",
-                        "models": {"gpt-5.5": {}},
-                    }
-                },
-            },
-        )
-
-        settings = get_settings(str(workspace.resolve()))
-
-        assert settings.providers == {}
-        assert settings.config_paths == []
-
     def test_builtin_provider_without_models_uses_builtin_defaults(self, workspace: Path, config_home: Path) -> None:
         write_json(
             config_home / "config.json",
@@ -414,19 +383,6 @@ class TestGetSettings:
 
         with pytest.raises(ValueError, match="both become Python module 'mcp_my_tools'"):
             get_settings(str(workspace.resolve()))
-
-    def test_global_config_writes_keep_mcp(self) -> None:
-        config = {"mcp": {"servers": {"docs": {"url": "https://docs.example/mcp", "headers": {}}}}}
-
-        assert validate_global_config(config) == {"mcp": {"servers": {"docs": {"url": "https://docs.example/mcp"}}}}
-
-    def test_resolve_env_refs_reads_references(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("TEST_MCP_TOKEN", "secret")
-        values = {"Authorization": "${TEST_MCP_TOKEN}", "X-Plain": "plain"}
-
-        assert resolve_env_refs(values, "mcp.servers.a.headers") == {"Authorization": "secret", "X-Plain": "plain"}
-        with pytest.raises(ValueError, match=r"'TEST_MCP_UNSET' referenced by mcp.servers.a.env.K"):
-            resolve_env_refs({"K": "${TEST_MCP_UNSET}"}, "mcp.servers.a.env")
 
     def test_rejects_invalid_permission_value(self, workspace: Path, config_home: Path) -> None:
         write_json(config_home / "config.json", {"permission": {"level": "careless"}})

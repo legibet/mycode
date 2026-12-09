@@ -167,7 +167,8 @@ class TestSettingsApi:
                             "type": "openai_chat",
                             "base_url": "https://example.test/v1",
                             "models": {
-                                "custom-model": {"reasoning_efforts": []},
+                                "custom-model": {"context_window": 128000, "reasoning_efforts": []},
+                                "plain-model": {},
                             },
                             "api_key": "sk",
                             "supports_reasoning_effort": True,
@@ -178,16 +179,28 @@ class TestSettingsApi:
             },
         )
         assert response.status_code == 200
+        loaded = client.get("/api/settings")
+        assert loaded.status_code == 200
+        for body in (response.json(), loaded.json()):
+            provider = body["config"]["providers"]["custom"]
+            assert provider["models"] == ["custom-model", "plain-model"]
+            assert provider["model_overrides"] == {"custom-model": {"context_window": 128000, "reasoning_efforts": []}}
+            assert provider["supports_reasoning_effort"] is True
+            assert provider["legacy_max_tokens"] is True
 
         on_disk = json.loads((home / "config.json").read_text(encoding="utf-8"))
-        assert on_disk["providers"]["custom"]["models"] == {"custom-model": {"reasoning_efforts": []}}
-        assert on_disk["providers"]["custom"]["supports_reasoning_effort"] is True
-        assert on_disk["providers"]["custom"]["legacy_max_tokens"] is True
+        assert on_disk["providers"]["custom"] == {
+            "type": "openai_chat",
+            "base_url": "https://example.test/v1",
+            "models": {"custom-model": {"context_window": 128000, "reasoning_efforts": []}, "plain-model": {}},
+            "api_key": "sk",
+            "supports_reasoning_effort": True,
+            "legacy_max_tokens": True,
+        }
 
     @pytest.mark.parametrize(
         ("config", "error"),
         [
-            ({"providers": ["anthropic"]}, "providers must be an object"),
             ({"providers": "anthropic"}, "providers must be an object"),
             ({"providers": []}, "providers must be an object"),
             ({"compact_threshold": float("nan")}, "compact_threshold"),
@@ -246,8 +259,18 @@ class TestSettingsWriteNormalization:
         assert on_disk == {"providers": {"anthropic": {}}}
 
     def test_mcp_servers_stay_on_disk_and_out_of_the_response(self, client: TestClient, home: Path) -> None:
-        mcp = {"servers": {"github": {"command": "github-mcp", "env": {"TOKEN": "secret"}}}}
-        _write_config(home, {"compact_threshold": 0.5, "mcp": mcp})
+        _write_config(
+            home,
+            {
+                "compact_threshold": 0.5,
+                "mcp": {
+                    "servers": {
+                        "github": {"command": "github-mcp", "env": {"TOKEN": "secret"}},
+                        "docs": {"url": "https://docs.example/mcp", "headers": {}},
+                    }
+                },
+            },
+        )
 
         loaded = client.get("/api/settings").json()["config"]
         assert loaded == {"compact_threshold": 0.5}
@@ -257,7 +280,15 @@ class TestSettingsWriteNormalization:
         assert response.json()["config"] == {"compact_threshold": 0.7}
 
         on_disk = json.loads((home / "config.json").read_text(encoding="utf-8"))
-        assert on_disk == {"compact_threshold": 0.7, "mcp": mcp}
+        assert on_disk == {
+            "compact_threshold": 0.7,
+            "mcp": {
+                "servers": {
+                    "github": {"command": "github-mcp", "env": {"TOKEN": "secret"}},
+                    "docs": {"url": "https://docs.example/mcp"},
+                }
+            },
+        }
 
     def test_put_compact_threshold_false_persists_as_false(self, client: TestClient, home: Path) -> None:
         response = client.put("/api/settings", json={"config": {"compact_threshold": False}})

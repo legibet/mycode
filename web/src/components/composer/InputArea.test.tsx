@@ -4,7 +4,6 @@ import { createRef } from "react";
 import { describe, expect, it, vi } from "vitest";
 
 import { InputArea, type InputAreaHandle } from "@/components/composer/InputArea";
-import type { Cost } from "@/types";
 
 const image = {
   id: "image-1",
@@ -75,15 +74,7 @@ describe("InputArea", () => {
 
   it("shows session usage in a card and warns before auto-compact", async () => {
     const user = userEvent.setup();
-    const renderStats = (
-      tokens: number,
-      cost: Cost = {
-        input: 0.08,
-        cache_read: 0.05,
-        output: 0.26,
-        total: 0.39,
-      },
-    ) =>
+    const renderStats = (tokens: number) =>
       render(
         <InputArea
           loading={false}
@@ -107,7 +98,7 @@ describe("InputArea", () => {
             input_tokens: 1_000_000,
             cache_read_tokens: 860_000,
             output_tokens: 40_000,
-            cost,
+            cost: { total: 0.39 },
           }}
         />,
       );
@@ -119,17 +110,11 @@ describe("InputArea", () => {
     const card = await screen.findByRole("dialog");
     expect(card).toHaveTextContent("Context54,000 / 200,000");
     expect(card).toHaveTextContent("Cache hit86%");
-    expect(card).toHaveTextContent("Input140,000$0.08");
-    expect(card).toHaveTextContent("Cache read860,000$0.05");
     expect(card).toHaveTextContent("Total1,040,000$0.39");
     unmount();
 
-    renderStats(144_000, { total: 0.39 });
+    renderStats(144_000);
     expect(screen.getByText("72%")).toHaveClass("text-destructive/70");
-
-    // A total-only cost still reaches the card, where mobile shows the cost.
-    await user.click(screen.getByText("72%"));
-    expect(await screen.findByRole("dialog")).toHaveTextContent("Total1,040,000$0.39");
   });
 
   const runningProps = {

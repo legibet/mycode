@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -53,12 +53,20 @@ beforeEach(() => {
 });
 
 describe("SessionSearch", () => {
-  it("does not fetch for an empty query", async () => {
-    const { input } = renderSearch();
-    expect(screen.getByText("Type to search titles and messages")).toBeInTheDocument();
-    await userEvent.type(input, "   ");
-    await new Promise((resolve) => setTimeout(resolve, 400));
-    expect(fetchMock).not.toHaveBeenCalled();
+  it("does not fetch for a whitespace-only query", async () => {
+    vi.useFakeTimers();
+    try {
+      const { input } = renderSearch();
+      fireEvent.change(input, { target: { value: "   " } });
+      expect(input).toHaveValue("   ");
+      await act(async () => {
+        await vi.runAllTimersAsync();
+      });
+      expect(screen.getByText("Type to search titles and messages")).toBeInTheDocument();
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("fetches with encoded q and cwd after the debounce and highlights the match", async () => {
@@ -122,13 +130,9 @@ describe("SessionSearch", () => {
   });
 
   it("ignores a stale response for an older query", async () => {
-    const pending: ((results: SessionSearchHit[]) => void)[] = [];
-    fetchMock.mockImplementation(
-      () =>
-        new Promise((resolve) => {
-          pending.push((results) => resolve(jsonResponse(results)));
-        }),
-    );
+    const old = Promise.withResolvers<Response>();
+    const newer = Promise.withResolvers<Response>();
+    fetchMock.mockReturnValueOnce(old.promise).mockReturnValueOnce(newer.promise);
     const { input } = renderSearch();
 
     await userEvent.type(input, "old");
@@ -136,10 +140,13 @@ describe("SessionSearch", () => {
     await userEvent.type(input, "er");
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
 
-    pending[1]?.([hit("new", "Newer result")]);
-    await screen.findByText("Newer result");
-    pending[0]?.([hit("old", "Stale result")]);
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await act(async () => {
+      newer.resolve(jsonResponse([hit("new", "Newer result")]));
+    });
+    expect(screen.getByText("Newer result")).toBeInTheDocument();
+    await act(async () => {
+      old.resolve(jsonResponse([hit("old", "Stale result")]));
+    });
     expect(screen.queryByText("Stale result")).not.toBeInTheDocument();
     expect(screen.getByText("Newer result")).toBeInTheDocument();
   });

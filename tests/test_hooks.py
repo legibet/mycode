@@ -118,14 +118,18 @@ async def test_agent_passes_the_same_deps_to_parameterized_tools_and_hooks() -> 
 
 
 @pytest.mark.asyncio
-async def test_before_tool_blocks_execution_and_after_hooks_see_result(tmp_path: Path) -> None:
+async def test_blocked_streaming_tool_has_no_live_output_and_after_hook_sees_result(tmp_path: Path) -> None:
     calls: list[str] = []
-    seen: list[str] = []
+    seen: list[ToolExecutionResult] = []
     hooks = Hooks()
 
-    def runner(_ctx: ToolContext[None], _args: dict[str, object]) -> ToolExecutionResult:
+    @tool(streams_output=True)
+    def ping(ctx: ToolContext[None]) -> str:
+        """Emit live output and return the final result."""
         calls.append("tool")
-        return ToolExecutionResult(output="tool ran")
+        assert ctx.emit is not None
+        ctx.emit("live")
+        return "tool ran"
 
     @hooks.before_tool
     def block(ctx: ToolHookContext[None]) -> ToolExecutionResult:
@@ -136,16 +140,16 @@ async def test_before_tool_blocks_execution_and_after_hooks_see_result(tmp_path:
 
     @hooks.after_tool
     async def audit(_ctx: ToolHookContext[None], result: ToolExecutionResult) -> None:
-        seen.append(result.output)
+        seen.append(result)
 
-    agent = _agent(tmp_path, tool=_tool(runner), hooks=hooks)
+    agent = _agent(tmp_path, tool=ping, hooks=hooks)
     adapter = _ToolUseAdapter("ping", {})
 
     with patch("mycode.agent.get_provider_adapter", return_value=adapter):
         events = _chat_events([event async for event in agent.achat("run ping")])
 
     assert calls == []
-    assert seen == ["blocked"]
+    assert seen == [ToolExecutionResult(output="blocked", is_error=True)]
     assert [event.type for event in events] == ["tool_start", "tool_done"]
     assert events[1] == ToolDoneEvent(tool_use_id="call-1", output="blocked", is_error=True)
 
@@ -364,62 +368,22 @@ async def test_cancelled_after_hook_cannot_replace_result(tmp_path: Path) -> Non
 
 
 @pytest.mark.asyncio
-async def test_before_tool_blocks_streaming_tool_without_live_output(tmp_path: Path) -> None:
-    calls: list[str] = []
-    hooks = Hooks()
-
-    def runner(ctx: ToolContext[None], _args: dict[str, object]) -> ToolExecutionResult:
-        calls.append("tool")
-        if ctx.emit:
-            ctx.emit("live")
-        return ToolExecutionResult(output="streamed")
-
-    tool = ToolSpec(
-        name="ping",
-        description="Streaming test tool.",
-        input_schema={"type": "object", "properties": {}, "additionalProperties": True},
-        runner=runner,
-        streams_output=True,
-    )
-
-    @hooks.before_tool
-    def block(_ctx: ToolHookContext[None]) -> ToolExecutionResult:
-        return ToolExecutionResult(output="blocked", is_error=True)
-
-    agent = _agent(tmp_path, tool=tool, hooks=hooks)
-    adapter = _ToolUseAdapter("ping", {})
-
-    with patch("mycode.agent.get_provider_adapter", return_value=adapter):
-        events = _chat_events([event async for event in agent.achat("run ping")])
-
-    assert calls == []
-    assert [event.type for event in events] == ["tool_start", "tool_done"]
-    assert events[1] == ToolDoneEvent(tool_use_id="call-1", output="blocked", is_error=True)
-
-
-@pytest.mark.asyncio
 async def test_after_tool_can_replace_streaming_tool_result(tmp_path: Path) -> None:
     hooks = Hooks()
 
-    def runner(ctx: ToolContext[None], _args: dict[str, object]) -> ToolExecutionResult:
-        if ctx.emit:
-            ctx.emit("live")
-        return ToolExecutionResult(output="streamed")
-
-    tool = ToolSpec(
-        name="ping",
-        description="Streaming test tool.",
-        input_schema={"type": "object", "properties": {}, "additionalProperties": True},
-        runner=runner,
-        streams_output=True,
-    )
+    @tool(streams_output=True)
+    def ping(ctx: ToolContext[None]) -> str:
+        """Emit live output from a synchronous tool."""
+        assert ctx.emit is not None
+        ctx.emit("live")
+        return "streamed"
 
     @hooks.after_tool
     def replace(_ctx: ToolHookContext[None], result: ToolExecutionResult) -> ToolExecutionResult:
         assert result.output == "streamed"
         return ToolExecutionResult(output="replaced")
 
-    agent = _agent(tmp_path, tool=tool, hooks=hooks)
+    agent = _agent(tmp_path, tool=ping, hooks=hooks)
     adapter = _ToolUseAdapter("ping", {})
 
     with patch("mycode.agent.get_provider_adapter", return_value=adapter):

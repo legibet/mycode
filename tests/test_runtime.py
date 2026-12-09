@@ -32,7 +32,7 @@ _RESOLVED = ResolvedProvider(
     metadata=resolve_model_metadata(provider="openai", model="gpt-5.5"),
 )
 _SERVERS = [_mcp_server("github"), _mcp_server("linear")]
-_LOCAL = ["read", "write", "edit", "bash", "webfetch"]
+_LOCAL = {"read", "write", "edit", "bash", "webfetch"}
 
 
 def _settings(tmp_path: Path, *, direct: tuple[str, ...] = (), permission: PermissionConfig | None = None) -> Settings:
@@ -64,9 +64,10 @@ def _parent(tmp_path: Path, **options: Any) -> Agent:
 def test_the_model_calls_local_tools_itself_and_mcp_tools_from_code(tmp_path: Path) -> None:
     agent = _parent(tmp_path)
 
-    assert list(agent.tools) == [*_LOCAL, "python", "search_tools", "agent"]
+    assert set(agent.tools) == _LOCAL | {"python", "search_tools", "agent"}
     description = agent.tools["python"].description
-    assert "- `mcp_github`: github issues\n- `mcp_linear`: linear issues\n" in description
+    assert "`mcp_github`: github issues" in description
+    assert "`mcp_linear`: linear issues" in description
     # The signatures come from search_tools.
     assert "get_issue" not in description
 
@@ -74,14 +75,14 @@ def test_the_model_calls_local_tools_itself_and_mcp_tools_from_code(tmp_path: Pa
 def test_the_model_calls_the_tools_of_a_direct_server_itself(tmp_path: Path) -> None:
     agent = _parent(tmp_path, direct=("github",))
 
-    assert list(agent.tools) == [*_LOCAL, "mcp__github__get_issue", "python", "search_tools", "agent"]
+    assert set(agent.tools) == _LOCAL | {"mcp__github__get_issue", "python", "search_tools", "agent"}
     description = agent.tools["python"].description
     assert "`mcp_linear`" in description
     assert "`mcp_github`" not in description
 
     # With nothing left to call from code there is no python tool.
     every = _parent(tmp_path, direct=("github", "linear"))
-    assert list(every.tools) == [*_LOCAL, "mcp__github__get_issue", "mcp__linear__get_issue", "agent"]
+    assert set(every.tools) == _LOCAL | {"mcp__github__get_issue", "mcp__linear__get_issue", "agent"}
 
 
 def test_a_child_in_deny_mode_gets_the_servers_its_level_allows(tmp_path: Path) -> None:
@@ -103,7 +104,7 @@ def test_a_child_in_deny_mode_gets_the_servers_its_level_allows(tmp_path: Path) 
         return agent
 
     # linear needs yolo, so the child has neither its tools nor its module.
-    assert list(child(direct=("github", "linear")).tools) == [*_LOCAL, "mcp__github__get_issue"]
+    assert set(child(direct=("github", "linear")).tools) == _LOCAL | {"mcp__github__get_issue"}
 
     description = child().tools["python"].description
     assert "`mcp_github`" in description

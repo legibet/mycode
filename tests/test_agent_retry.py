@@ -8,7 +8,17 @@ from unittest.mock import patch
 import httpx2
 import pytest
 
-from mycode import Agent, CancelledEvent, ConversationMessage, ErrorEvent, Event, ProviderError, SessionStore
+from mycode import (
+    Agent,
+    CancelledEvent,
+    ConversationMessage,
+    ErrorEvent,
+    Event,
+    ProviderError,
+    ReasoningEvent,
+    SessionStore,
+    TextEvent,
+)
 from mycode.providers.base import (
     MessageDone,
     ProviderStreamEvent,
@@ -70,28 +80,6 @@ class _SilentFirstAdapter:
         yield StreamStarted()
         for event in self._turn:
             yield event
-
-
-class _FailsAfterTextAdapter:
-    def __init__(self):
-        self.attempts = 0
-
-    async def stream_turn(self, _request: Any):
-        self.attempts += 1
-        yield StreamStarted()
-        yield TextDelta("partial")
-        raise _transient_error("stream died mid-turn")
-
-
-class _FailsAfterReasoningAdapter:
-    def __init__(self):
-        self.attempts = 0
-
-    async def stream_turn(self, _request: Any):
-        self.attempts += 1
-        yield StreamStarted()
-        yield ThinkingDelta("thinking")
-        raise _transient_error("reasoning stream died")
 
 
 def _new_agent(tmp_path: Path, **overrides: Any) -> Agent:
@@ -205,8 +193,26 @@ async def test_stream_start_timeout_exhausted_raises_dedicated_error(tmp_path: P
     assert "no provider stream event received within" in events[-1].message
 
 
-async def test_no_retry_after_output_and_partial_persisted_once(tmp_path: Path) -> None:
-    adapter = _FailsAfterTextAdapter()
+@pytest.mark.parametrize(
+    ("delta", "expected_event", "block_type"),
+    [
+        pytest.param(TextDelta("partial"), TextEvent(delta="partial"), "text", id="text"),
+        pytest.param(ThinkingDelta("thinking"), ReasoningEvent(delta="thinking"), "thinking", id="reasoning"),
+    ],
+)
+async def test_does_not_retry_after_streaming_output_and_persists_partial_once(
+    tmp_path: Path, delta: TextDelta | ThinkingDelta, expected_event: TextEvent | ReasoningEvent, block_type: str
+) -> None:
+    class Adapter:
+        attempts = 0
+
+        async def stream_turn(self, _request: Any):
+            self.attempts += 1
+            yield StreamStarted()
+            yield delta
+            raise _transient_error("stream died mid-turn")
+
+    adapter = Adapter()
     agent = _new_agent(tmp_path)
 
     with patch("mycode.agent.get_provider_adapter", return_value=adapter):
@@ -214,32 +220,17 @@ async def test_no_retry_after_output_and_partial_persisted_once(tmp_path: Path) 
 
     assert adapter.attempts == 1
     assert not any(event.type == "retry" for event in events)
+    assert events[0] == expected_event
     assert events[-1] == ErrorEvent(message="stream died mid-turn")
 
-    messages = SessionStore(data_dir=tmp_path).load_messages_sync("session")
-    assistants = [message for message in messages if message["role"] == "assistant"]
-    assert len(assistants) == 1
-    assert assistants[0]["content"] == [{"type": "text", "text": "partial"}]
-    assert assistants[0]["meta"]["stop_reason"] == "error"
-    assert assistants[0]["meta"]["error"] == "stream died mid-turn"
-
-
-async def test_no_retry_after_reasoning_and_partial_persisted_once(tmp_path: Path) -> None:
-    adapter = _FailsAfterReasoningAdapter()
-    agent = _new_agent(tmp_path)
-
-    with patch("mycode.agent.get_provider_adapter", return_value=adapter):
-        events = await _collect(agent)
-
-    assert adapter.attempts == 1
-    assert not any(event.type == "retry" for event in events)
-    assert events[-1] == ErrorEvent(message="reasoning stream died")
-    assistants = [message for message in agent.messages if message["role"] == "assistant"]
-    assert len(assistants) == 1
-    assert assistants[0]["content"] == [
-        {"type": "thinking", "text": "thinking", "meta": {"duration_ms": pytest.approx(0, abs=1000)}}
-    ]
-    assert assistants[0]["meta"]["stop_reason"] == "error"
+    messages = SessionStore(data_dir=tmp_path).load_messages_sync(agent.session_id)
+    assert messages == agent.messages
+    assert [message["role"] for message in messages] == ["user", "assistant"]
+    assistant = messages[-1]
+    [partial] = assistant["content"]
+    assert (partial["type"], partial.get("text")) == (block_type, expected_event.delta)
+    assert assistant["meta"]["stop_reason"] == "error"
+    assert assistant["meta"]["error"] == "stream died mid-turn"
 
 
 async def test_cancel_interrupts_backoff_and_honors_retry_after(tmp_path: Path) -> None:

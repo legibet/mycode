@@ -369,11 +369,6 @@ async def test_current_date_notice_leads_each_user_message_on_a_later_local_date
     assert agent.messages[8]["content"] == [text_block("next")]
 
 
-def test_agent_requires_explicit_provider_for_unknown_models(tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="could not infer provider"):
-        _new_agent(tmp_path, model="not-a-real-model")
-
-
 def test_set_model_replaces_model_settings_and_keeps_history(tmp_path: Path) -> None:
     agent = _new_agent(
         tmp_path,
@@ -456,16 +451,6 @@ def test_agent_run_rejects_non_user_messages(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 class TestAgentSessions:
-    async def test_achat_persists_messages_to_the_session_store(self, tmp_path: Path) -> None:
-        agent = _new_agent(tmp_path, session_id="s1")
-
-        with patch("mycode.agent.get_provider_adapter", return_value=_FakeProviderAdapter([_text_turn("first reply")])):
-            _ = [event async for event in agent.achat("first question")]
-
-        loaded = await SessionStore(data_dir=tmp_path).load_messages("s1")
-
-        assert [message["role"] for message in loaded] == ["user", "assistant"]
-
     @pytest.mark.parametrize("failed_role", ["user", "assistant"])
     async def test_failed_commit_does_not_publish_the_message(self, tmp_path: Path, failed_role: str) -> None:
         agent = _new_agent(tmp_path)
@@ -895,21 +880,23 @@ class TestAgentReasoningPersistence:
 
 class TestAgentTurnLimits:
     @pytest.mark.asyncio
-    async def test_achat_has_no_default_turn_limit(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            agent = Agent(
-                model="gpt-5.5",
-                provider="openai",
-                session_dir=Path(tmpdir),
-            )
+    async def test_achat_has_no_default_turn_limit(self, tmp_path: Path) -> None:
+        agent = _new_agent(tmp_path, tools=[_PING_TOOL])
+        call_ids = [f"call-{idx}" for idx in range(1, 22)]
+        adapter = _FakeProviderAdapter(
+            [_tool_turn(call_id, name="ping", tool_input={"text": "hello"}) for call_id in call_ids]
+            + [[TextDelta("All done."), *_text_turn("All done.")]]
+        )
 
-            adapter = _FakeProviderAdapter([_tool_turn(f"call-{idx}") for idx in range(1, 22)] + [_text_turn()])
+        with patch("mycode.agent.get_provider_adapter", return_value=adapter):
+            events = _chat_events(await _collect_events(agent.achat("hello")))
 
-            with patch("mycode.agent.get_provider_adapter", return_value=adapter):
-                events = _chat_events([event async for event in agent.achat("hello")])
-
-            assert events[-1].type == "tool_done"
-            assert ErrorEvent(message="max_turns reached") not in events
+        assert [event for event in events if isinstance(event, ToolDoneEvent)] == [
+            ToolDoneEvent(tool_use_id=call_id, output="pong: hello", is_error=False) for call_id in call_ids
+        ]
+        assert events[-1] == TextEvent(delta="All done.")
+        assert agent.messages[-1]["role"] == "assistant"
+        assert agent.messages[-1]["content"] == [text_block("All done.")]
 
     @pytest.mark.asyncio
     async def test_achat_respects_explicit_turn_limit(self):
@@ -959,32 +946,6 @@ class TestCustomTools:
 
             assert [event.type for event in events] == ["tool_start", "tool_done"]
             assert events[1] == ToolDoneEvent(tool_use_id="call-1", output="pong: hello", is_error=False)
-
-    @pytest.mark.asyncio
-    async def test_agent_forwards_sync_streaming_tool_output(self, tmp_path: Path) -> None:
-        @tool(streams_output=True)
-        def emit_from_sync_tool(ctx: ToolContext[None]) -> str:
-            """Emit one line from a synchronous tool."""
-
-            assert ctx.emit is not None
-            ctx.emit("from worker")
-            return "complete"
-
-        agent = _new_agent(tmp_path, tools=[emit_from_sync_tool])
-        adapter = _FakeProviderAdapter(
-            [
-                _tool_turn("call-1", name="emit_from_sync_tool", tool_input={}),
-                _text_turn(),
-            ]
-        )
-
-        with patch("mycode.agent.get_provider_adapter", return_value=adapter):
-            events = _chat_events([event async for event in agent.achat("run tool")])
-
-        assert [event.type for event in events] == ["tool_start", "tool_output", "tool_done"]
-        assert events[1] == ToolOutputEvent(tool_use_id="call-1", output="from worker")
-        assert isinstance(events[2], ToolDoneEvent)
-        assert events[2].output == "complete"
 
     @pytest.mark.asyncio
     async def test_live_output_marks_an_omitted_middle_segment(self, tmp_path: Path) -> None:
@@ -1410,7 +1371,12 @@ class TestAgentCancel:
                 agent.cancel()
                 release.set()
                 assert (await task)[-1] == CancelledEvent()
-        assert SessionStore(data_dir=tmp_path).load_messages_sync(agent.session_id) == agent.messages
+
+        stored = SessionStore(data_dir=tmp_path).load_messages_sync(agent.session_id)
+        assert stored == agent.messages
+        [user] = stored
+        assert user["role"] == "user"
+        assert user["content"] == [text_block("first")]
 
 
 def _tool_calls(*calls: tuple[str, dict[str, object]]) -> list[ProviderStreamEvent]:

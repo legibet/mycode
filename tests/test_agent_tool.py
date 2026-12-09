@@ -42,7 +42,7 @@ from mycode_cli.config import (
     SubagentConfig,
 )
 from mycode_cli.permissions import PERMISSION_DENIED_OUTPUT, ToolReviewDecision, ToolReviewRequest
-from mycode_cli.runtime import LocalAgentHost, build_agent, build_child_agent
+from mycode_cli.runtime import LocalAgentHost, build_agent
 from mycode_cli.sessions import SessionLockedError, SessionStore
 from mycode_cli.workspace import ChildOutcome, CliDeps
 
@@ -280,6 +280,8 @@ class TestBlocking:
         assert info["last"]["tool_calls"] == 1
         assert {"created_at", "finished_at"} <= {*info, *info["last"]}
 
+        timeline = tmp_path / "sessions" / "parent" / "agents" / "child_a" / "messages.jsonl"
+        assert timeline.is_file()
         store = SessionStore(data_dir=tmp_path / "sessions")
         totals = await store.load_totals("parent")
         assert totals.usage == {"input_tokens": 400, "output_tokens": 40}
@@ -740,25 +742,15 @@ class TestValidation:
 
 class TestModelSelection:
     @staticmethod
-    def _parent(tmp_path: Path, models: tuple[str, ...]) -> Agent:
+    def _parent(tmp_path: Path, models: tuple[str, ...], *, effort: str | None = None) -> Agent:
         store = SessionStore(data_dir=tmp_path / "sessions")
-        other = ProviderConfig(name="other", type="openai", models={"plain": ModelConfig()}, api_key="k")
+        other = ProviderConfig(
+            name="other", type="openai", models={"alternate": ModelConfig(), "plain": ModelConfig()}, api_key="k"
+        )
         settings = _settings(tmp_path, providers={"other": other}, subagent=SubagentConfig(models=models))
-        resolved = _resolved()
+        resolved = _resolved(effort)
         host = LocalAgentHost(store=store, settings=settings, resolved_provider=resolved, session_id="parent")
         return build_agent(store=store, settings=settings, resolved_provider=resolved, session_id="parent", agents=host)
-
-    def test_only_models_that_resolve_are_offered(
-        self, tmp_path: Path, provider: _Provider, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        with caplog.at_level(logging.WARNING):
-            parent = self._parent(tmp_path, ("other/plain", "missing/x", "unlisted"))
-
-        spec = parent.tools.get("agent")
-        assert spec is not None
-        assert spec.input_schema["properties"]["model"]["enum"] == ["other/plain"]
-        assert "'missing/x' is not available" in caplog.text
-        assert "'unlisted' is not available" in caplog.text
 
     def test_without_models_the_tool_has_no_model_parameter(self, tmp_path: Path, provider: _Provider) -> None:
         spec = _parent(tmp_path).tools.get("agent")
@@ -769,26 +761,34 @@ class TestModelSelection:
     async def test_a_chosen_model_runs_the_child_and_a_resume_keeps_it(
         self, tmp_path: Path, provider: _Provider
     ) -> None:
-        parent = self._parent(tmp_path, ("other/plain",))
+        parent = self._parent(tmp_path, ("other/alternate", "other/plain"))
         provider.script("child_a", _text("one"), _text("two"))
 
         await _call_tool(parent, "call_a", model="other/plain")
-        await _call_tool(parent, "call_r", resume="child_a")
+        await _call_tool(parent, "call_r", resume="child_a", model="other/alternate")
 
         info = _info(parent, "child_a")
         assert (info["provider"], info["model"]) == ("other", "plain")
         assert [request.model for request in provider.requests_for("child_a")] == ["plain", "plain"]
 
-    async def test_the_first_usable_model_is_the_default(self, tmp_path: Path, provider: _Provider) -> None:
-        parent = self._parent(tmp_path, ("missing/x", "other/plain"))
+    async def test_the_first_usable_model_is_the_default(
+        self, tmp_path: Path, provider: _Provider, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level(logging.WARNING):
+            parent = self._parent(tmp_path, ("missing/x", "other/plain", "other/alternate", "unlisted"))
         provider.script("child_a", _text("one"))
 
         await _call_tool(parent, "call_a")
 
-        assert (_info(parent, "child_a")["provider"], _info(parent, "child_a")["model"]) == ("other", "plain")
-        spec = parent.tools.get("agent")
-        assert spec is not None
-        assert spec.input_schema["properties"]["model"]["description"].endswith("Defaults to other/plain.")
+        [request] = provider.requests_for("child_a")
+        assert request.model == "plain"
+        info = _info(parent, "child_a")
+        assert (info["provider"], info["model"]) == ("other", "plain")
+        model_param = parent.tools["agent"].input_schema["properties"]["model"]
+        assert model_param["enum"] == ["other/plain", "other/alternate"]
+        assert model_param["description"].endswith("Defaults to other/plain.")
+        assert "'missing/x' is not available" in caplog.text
+        assert "'unlisted' is not available" in caplog.text
 
     async def test_a_model_outside_the_list_is_an_error(self, tmp_path: Path, provider: _Provider) -> None:
         parent = self._parent(tmp_path, ("other/plain",))
@@ -799,6 +799,34 @@ class TestModelSelection:
             output="error: unknown model: openai/gpt-5.5; available: other/plain", is_error=True
         )
         assert _children(parent) == []
+
+    @pytest.mark.parametrize(
+        ("models", "parent_effort", "effort", "expected_model", "expected_effort"),
+        [
+            ((), "low", None, "gpt-5.5", "low"),
+            ((), "low", "medium", "gpt-5.5", "high"),
+            ((), None, "xhigh", "gpt-5.5", "high"),
+            (("other/plain",), "low", "high", "plain", None),
+        ],
+        ids=["inherit", "round-up", "cap-at-highest", "unsupported"],
+    )
+    async def test_the_child_request_uses_an_effort_accepted_by_its_model(
+        self,
+        tmp_path: Path,
+        provider: _Provider,
+        models: tuple[str, ...],
+        parent_effort: str | None,
+        effort: str | None,
+        expected_model: str,
+        expected_effort: str | None,
+    ) -> None:
+        parent = self._parent(tmp_path, models, effort=parent_effort)
+        provider.script("child_a", _text("one"))
+
+        await _call_tool(parent, "call_a", effort=effort)
+
+        [request] = provider.requests_for("child_a")
+        assert (request.model, request.reasoning_effort) == (expected_model, expected_effort)
 
 
 class TestChildSetup:
@@ -940,48 +968,3 @@ class TestChildSetup:
         assert outcomes == [turn.outcome]
         assert turn.outcome is not None
         assert (turn.outcome.status, turn.outcome.error) == ("cancelled", "cancelled")
-
-    def test_the_call_or_parent_effort_is_rounded_up_to_one_the_child_model_accepts(
-        self, tmp_path: Path, provider: _Provider
-    ) -> None:
-        settings = _settings(
-            tmp_path,
-            providers={
-                "other": ProviderConfig(name="other", type="openai", models={"plain": ModelConfig()}, api_key="k")
-            },
-        )
-        store = SessionStore(data_dir=tmp_path / "sessions")
-
-        def build(
-            endpoint: tuple[str, str] | None = None, effort: str | None = None
-        ) -> tuple[Agent, str, PermissionLevel]:
-            return build_child_agent(
-                store=store,
-                settings=settings,
-                # The parent's model accepts low and high.
-                resolved_provider=_resolved("low"),
-                parent_session_id="parent",
-                review=None,
-                session_id="child",
-                description="d",
-                background=False,
-                endpoint=endpoint,
-                effort=effort,
-            )
-
-        inherited, _, _ = build()
-        raised, _, _ = build(effort="medium")
-        other, other_provider, _ = build(("other", "plain"), effort="high")
-
-        assert (inherited.model, inherited.reasoning_effort) == ("gpt-5.5", "low")
-        assert (raised.model, raised.reasoning_effort) == ("gpt-5.5", "high")
-        assert (other_provider, other.model, other.reasoning_effort) == ("other", "plain", None)
-        assert other.session_dir == tmp_path / "sessions" / "parent" / "agents"
-
-    async def test_the_call_effort_reaches_the_child_request(self, tmp_path: Path, provider: _Provider) -> None:
-        parent = _parent(tmp_path)
-        provider.script("child_a", _text("one"))
-
-        await _call_tool(parent, "call_a", effort="xhigh")
-
-        assert provider.requests_for("child_a")[0].reasoning_effort == "high"

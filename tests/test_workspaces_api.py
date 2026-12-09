@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from starlette.testclient import TestClient
 
 from mycode.models import ModelMetadata
@@ -38,20 +39,21 @@ def test_files_lists_completion_candidates(tmp_path: Path) -> None:
     assert filtered["entries"] == [{"name": "pic.png", "path": "pic.png", "kind": "image"}]
 
 
-def test_files_caps_at_limit_and_flags_truncated(tmp_path: Path) -> None:
-    for i in range(150):
+@pytest.mark.parametrize(("count", "truncated"), [(100, False), (101, True)])
+def test_files_caps_at_limit_and_flags_truncated(tmp_path: Path, count: int, truncated: bool) -> None:
+    for i in range(count):
         (tmp_path / f"f{i:03d}.py").write_text("x", encoding="utf-8")
 
     with _client() as client:
         body = client.get("/api/workspaces/files", params={"cwd": str(tmp_path)}).json()
 
     assert len(body["entries"]) == 100
-    assert body["truncated"] is True
+    assert body["truncated"] is truncated
 
 
 def test_workspace_symlink_cannot_attach_file_outside_cwd(
     tmp_path: Path,
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     workspace = tmp_path / "ws"
     workspace.mkdir()

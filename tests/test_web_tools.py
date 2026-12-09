@@ -247,22 +247,28 @@ async def test_exa_search_uses_highlights_and_provider_key(tmp_path: Path, monke
     assert result.output == "1. Exa result\nhttps://example.test/exa\nfirst second"
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("provider", ["tavily", "exa"])
+@pytest.mark.parametrize(
+    ("web", "response", "error"),
+    [
+        pytest.param(
+            WebConfig(fetch="tavily"),
+            {"results": [], "failed_results": [{"url": "https://bad.test", "error": "blocked"}]},
+            "error: tavily request failed: blocked",
+            id="tavily",
+        ),
+        pytest.param(
+            WebConfig(fetch="exa", exa=WebProviderConfig(api_key="exa-key")),
+            {"results": [], "statuses": [{"id": "https://bad.test", "status": "error", "message": "not indexed"}]},
+            "error: exa request failed: not indexed",
+            id="exa",
+        ),
+    ],
+)
 async def test_fetch_surfaces_provider_failures_returned_with_http_200(
-    provider: str,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, web: WebConfig, response: dict[str, object], error: str
 ) -> None:
-    if provider == "tavily":
-        response = {"results": [], "failed_results": [{"url": "https://bad.test", "error": "blocked"}]}
-        web = WebConfig(fetch="tavily")
-    else:
-        response = {"results": [], "statuses": [{"id": "https://bad.test", "status": "error"}]}
-        web = WebConfig(fetch="exa", exa=WebProviderConfig(api_key="exa-key"))
     _use_transport(monkeypatch, lambda _request: httpx2.Response(200, json=response))
 
     result = await _call(tmp_path, web, "webfetch", {"url": "https://bad.test"})
 
-    assert result.is_error is True
-    assert result.output.startswith(f"error: {provider} request failed:")
+    assert result == ToolExecutionResult(output=error, is_error=True)

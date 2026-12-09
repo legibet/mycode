@@ -1,4 +1,5 @@
 import { fireEvent, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
 import { PermissionPrompt } from "@/components/composer/PermissionPrompt";
@@ -17,13 +18,15 @@ describe("PermissionPrompt", () => {
     expect(onDecide.mock.calls).toEqual([["allow"], ["deny"]]);
   });
 
-  it("leaves Enter on a focused button to that button", () => {
+  it("denies once when Enter activates the focused Deny button", async () => {
+    const user = userEvent.setup();
     const onDecide = vi.fn();
     render(<PermissionPrompt request={REQUEST} onDecide={onDecide} />);
 
-    fireEvent.keyDown(screen.getByRole("button", { name: /deny/i }), { key: "Enter" });
+    screen.getByRole("button", { name: "Deny" }).focus();
+    await user.keyboard("{Enter}");
 
-    expect(onDecide).not.toHaveBeenCalled();
+    expect(onDecide).toHaveBeenCalledExactlyOnceWith("deny");
   });
 
   it("names a tool without a title of its own, such as an MCP tool", () => {
@@ -49,7 +52,7 @@ describe("PermissionPrompt", () => {
     expect(screen.getByText("agent: Map the config")).toBeInTheDocument();
   });
 
-  it("names the script whose code made the call", () => {
+  it("names both the subagent and the script that made the call", () => {
     render(
       <PermissionPrompt
         request={{ ...REQUEST, agent: "Map the config", script: "Clean the build" }}

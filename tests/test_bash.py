@@ -51,13 +51,6 @@ def _logs(directory: str | Path) -> list[Path]:
 
 
 class TestBash:
-    def test_bash_simple_command(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            result = _bash(_ctx(tmpdir, tool_call_id="test-1"), "echo Hello")
-
-            assert "Hello" in result.output
-            assert result.is_error is False
-
     def test_bash_empty_output(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             result = _bash(_ctx(tmpdir, tool_call_id="test-2"), "true")
@@ -199,12 +192,6 @@ class TestBashTruncation:
 
 
 class TestBashExitCode:
-    def test_bash_zero_exit_code_not_reported(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            result = _bash(_ctx(tmpdir, tool_call_id="exit-0"), "echo ok")
-
-            assert "exit code" not in result.output
-
     def test_bash_exit_code_with_output(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             result = _bash(_ctx(tmpdir, tool_call_id="exit-output"), "echo some output; exit 42")
@@ -214,42 +201,18 @@ class TestBashExitCode:
             assert result.is_error is True
 
 
-class TestBashCallback:
-    def test_bash_callback_receives_appendable_deltas(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            received_chunks: list[str] = []
+async def test_bash_cancellation_returns_the_partial_output(tmp_path: Path) -> None:
+    started = asyncio.Event()
+    ctx = _ctx(str(tmp_path), on_output=lambda _chunk: started.set())
+    task = ctx.start_call(bash_tool, {"command": "echo started; sleep 10", "timeout": 15})
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+    finally:
+        task.cancel()
+        result = await asyncio.wait_for(task, timeout=2)
 
-            ctx = _ctx(tmpdir, tool_call_id="test-callback", on_output=received_chunks.append)
-            _bash(ctx, "echo line1 && echo line2")
-
-            assert "".join(received_chunks) == "line1\nline2\n"
-
-
-class TestAsyncBash:
-    @pytest.mark.asyncio
-    async def test_async_bash_streams_output_and_returns_result(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            received_chunks: list[str] = []
-            ctx = _ctx(tmpdir, tool_call_id="async-output", on_output=received_chunks.append)
-
-            result = await ctx.acall(bash_tool, {"command": "printf 'first\\nsecond\\n'"})
-
-            assert result.output == "first\nsecond"
-            assert "".join(received_chunks) == "first\nsecond\n"
-
-    @pytest.mark.asyncio
-    async def test_async_bash_cancellation_finishes_promptly(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            ctx = _ctx(tmpdir, tool_call_id="async-cancel")
-            task = ctx.start_call(bash_tool, {"command": "echo started; sleep 10", "timeout": 15})
-            await asyncio.sleep(0.1)
-
-            task.cancel()
-            result = await asyncio.wait_for(task, timeout=2)
-
-            assert result.is_error is True
-            assert "started" in result.output
-            assert result.output.endswith("error: cancelled")
+    assert result.is_error is True
+    assert result.output == "started\n\nerror: cancelled"
 
 
 # ---------------------------------------------------------------------------
@@ -305,14 +268,20 @@ class TestAgentBash:
         agent = _bash_agent(tmp_path)
         adapter = _ScriptedProviderAdapter(
             [
-                _bash_turn("call-1", "printf 'one\\nsecond\\n'"),
+                _bash_turn("call-1", "echo one; until [ -f continue ]; do sleep 0.02; done; echo second"),
                 _text_turn(),
             ]
         )
-
+        events: list[Event] = []
         with patch("mycode.agent.get_provider_adapter", return_value=adapter):
-            events = _chat_events([event async for event in agent.achat("run bash")])
+            async with asyncio.timeout(5):
+                async for event in agent.achat("run bash"):
+                    events.append(event)
+                    # The command can finish only once its first output reaches the caller.
+                    if isinstance(event, ToolOutputEvent):
+                        (tmp_path / "continue").touch()
 
+        events = _chat_events(events)
         tool_output_events = [event for event in events if isinstance(event, ToolOutputEvent)]
         assert events[0].type == "tool_start"
         assert all(event.type == "tool_output" for event in events[1:-1])

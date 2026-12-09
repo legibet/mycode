@@ -34,11 +34,13 @@ _SPEC = ToolSpec(
 )
 
 
-def _ctx(name: str, tool_input: dict[str, object], *, cwd: Path | None = None) -> ToolHookContext[CliDeps]:
+def _ctx(
+    name: str, tool_input: dict[str, object], *, cwd: Path | None = None, tool_output_dir: Path | None = None
+) -> ToolHookContext[CliDeps]:
     cwd = cwd or Path("/tmp")
     return ToolHookContext(
         session_id="s",
-        deps=CliDeps(cwd=cwd, tool_output_dir=cwd / "tool-output", web=WebConfig()),
+        deps=CliDeps(cwd=cwd, tool_output_dir=tool_output_dir or cwd / "tool-output", web=WebConfig()),
         provider="openai",
         model="gpt-5.5",
         tool_call_id="call-1",
@@ -96,55 +98,27 @@ def test_usable_tools_drop_tools_every_call_of_which_is_denied(permission: Permi
     assert [spec.name for spec in usable_tools(tools, permission, McpConfig())] == names
 
 
-def test_classifies_structured_tools_by_cwd_and_skill_paths(tmp_path: Path) -> None:
-    skill_dir = tmp_path.parent / "skills" / "demo"
-    skill_dir.mkdir(parents=True)
+@pytest.mark.parametrize(
+    ("tool", "path", "tier"),
+    [
+        ("read", "src/app.py", "readonly"),
+        ("write", "src/app.py", "safe"),
+        ("read", "../tool-output/webfetch-call.md", "readonly"),
+        ("read", "../skills/demo/SKILL.md", "readonly"),
+        ("read", "../tool-output-other/note.md", "yolo"),
+        ("write", "../tool-output/note.md", "yolo"),
+        ("edit", "../outside.py", "yolo"),
+    ],
+)
+def test_classifies_file_tools_with_external_read_exceptions(
+    tmp_path: Path, tool: str, path: str, tier: PermissionLevel
+) -> None:
+    project = tmp_path / "project"
+    ctx = _ctx(tool, {"path": path}, cwd=project, tool_output_dir=tmp_path / "tool-output")
 
-    assert (
-        classify_tool(
-            _ctx("read", {"path": str(tmp_path / "tool-output" / "webfetch-call.md")}, cwd=tmp_path),
-            project=str(tmp_path),
-            skill_roots=[skill_dir],
-            mcp=McpConfig(),
-        ).tier
-        == "readonly"
-    )
-    assert (
-        classify_tool(
-            _ctx("read", {"path": "src/app.py"}, cwd=tmp_path),
-            project=str(tmp_path),
-            skill_roots=[skill_dir],
-            mcp=McpConfig(),
-        ).tier
-        == "readonly"
-    )
-    assert (
-        classify_tool(
-            _ctx("write", {"path": "src/app.py"}, cwd=tmp_path),
-            project=str(tmp_path),
-            skill_roots=[skill_dir],
-            mcp=McpConfig(),
-        ).tier
-        == "safe"
-    )
-    assert (
-        classify_tool(
-            _ctx("read", {"path": str(skill_dir / "SKILL.md")}, cwd=tmp_path),
-            project=str(tmp_path),
-            skill_roots=[skill_dir],
-            mcp=McpConfig(),
-        ).tier
-        == "readonly"
-    )
-    assert (
-        classify_tool(
-            _ctx("edit", {"path": str(tmp_path.parent / "outside.py")}, cwd=tmp_path),
-            project=str(tmp_path),
-            skill_roots=[skill_dir],
-            mcp=McpConfig(),
-        ).tier
-        == "yolo"
-    )
+    check = classify_tool(ctx, project=str(project), skill_roots=[tmp_path / "skills" / "demo"], mcp=McpConfig())
+
+    assert check.tier == tier
 
 
 @pytest.mark.parametrize(

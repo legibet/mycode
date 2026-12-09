@@ -238,20 +238,40 @@ def test_chat_reads_only_required_history_and_preserves_replay_and_cost(
 
 
 @pytest.mark.parametrize(
-    "payload",
+    ("payload", "location", "reason"),
     [
-        {"message": "hi", "input": [{"type": "text", "text": "also hi"}]},
-        {"message": "   "},
-        {"input": [{"type": "image"}]},
-        {"input": [{"type": "text", "text": "x", "path": "a.py", "is_attachment": True}]},
-        {"input": [{"type": "text", "path": "a.py"}]},
+        pytest.param(
+            {"message": "hi", "input": [{"type": "text", "text": "also hi"}]},
+            ["body"],
+            "message and input are mutually exclusive",
+            id="two-inputs",
+        ),
+        pytest.param({"message": "   "}, ["body"], "message or input is required", id="blank"),
+        pytest.param(
+            {"input": [{"type": "image"}]}, ["body", "input", 0], "image input requires path or data", id="empty-image"
+        ),
+        pytest.param(
+            {"input": [{"type": "text", "text": "x", "path": "a.py", "is_attachment": True}]},
+            ["body", "input", 0],
+            "text and path are mutually exclusive",
+            id="two-text-sources",
+        ),
+        pytest.param(
+            {"input": [{"type": "text", "path": "a.py"}]},
+            ["body", "input", 0],
+            "text block with path requires is_attachment",
+            id="missing-attachment-flag",
+        ),
     ],
 )
-def test_chat_request_shape_validation(payload: dict[str, object]) -> None:
+def test_chat_request_shape_validation(payload: dict[str, object], location: list[str | int], reason: str) -> None:
     with TestClient(create_api_app()) as client:
         response = client.post("/api/chat", json=payload)
 
     assert response.status_code == 422
+    [error] = response.json()["detail"]
+    assert error["loc"] == location
+    assert reason in error["msg"]
 
 
 def test_chat_with_a_bad_upload_does_not_create_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -627,6 +647,7 @@ class _GatedRun:
     store: SessionStore
     state: RunState
     release: asyncio.Event
+    provider_inputs: list[ConversationMessage]
 
     async def finish(self) -> None:
         assert self.state.task is not None
@@ -640,10 +661,12 @@ async def _gated_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncGe
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
     started = asyncio.Event()
     release = asyncio.Event()
+    provider_inputs: list[ConversationMessage] = []
 
     class GatedAdapter(_CaptureAdapter):
         @override
         async def stream_turn(self, request: ProviderRequest) -> AsyncIterator[ProviderStreamEvent]:
+            provider_inputs.append(request.messages[-1])
             if not started.is_set():
                 started.set()
                 await release.wait()
@@ -663,7 +686,7 @@ async def _gated_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncGe
         await asyncio.wait_for(started.wait(), 2)
         state = await cast(RunManager, app.state.runs).get_run(response.json()["run"]["id"])
         assert state is not None
-        yield _GatedRun(client, cast(SessionStore, app.state.store), state, release)
+        yield _GatedRun(client, cast(SessionStore, app.state.store), state, release, provider_inputs)
 
 
 async def test_steer_and_queue_endpoints_reject_bad_input_and_finished_runs(
@@ -698,30 +721,19 @@ async def test_refused_steer_leaves_no_saved_upload(tmp_path: Path, monkeypatch:
         assert not any((run.store.data_dir / "s1" / "tool-output").glob("upload-*"))
 
 
-async def test_queue_endpoints_remove_and_move_pending_input(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_queue_endpoints_return_404_for_input_no_longer_pending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     async with _gated_run(tmp_path, monkeypatch) as run:
-        client, run_id = run.client, run.state.id
-        steer = await client.post(f"/api/runs/{run_id}/steer", json={"message": "use sqlite", "input_id": "s1"})
-        assert steer.status_code == 200, steer.text
-        assert steer.json()["run"]["id"] == run_id
-        for input_id in ("q1", "q2", "q3"):
+        client = run.client
+        for input_id in ("q1", "q2"):
             queued = await client.post("/api/sessions/s1/queue", json={"message": input_id, "input_id": input_id})
             assert queued.status_code == 200, queued.text
-            assert queued.json()["run"]["id"] == run_id
 
-        assert (await client.delete("/api/sessions/s1/queue/q2")).status_code == 200
-        assert (await client.delete("/api/sessions/s1/queue/q2")).status_code == 404
-        moved = await client.post("/api/sessions/s1/queue/q3/steer")
-        assert moved.status_code == 200, moved.text
-        assert moved.json()["run"]["id"] == run_id
-        assert (await client.post("/api/sessions/s1/queue/q3/steer")).status_code == 404
-
-        pending = (await client.get("/api/sessions/s1")).json()["pending"]
-        assert [(item["content"][-1]["text"], item["meta"]) for item in pending["steers"]] == [
-            ("use sqlite", {"input_id": "s1"}),
-            ("q3", {"input_id": "q3"}),
-        ]
-        assert [item["meta"] for item in pending["queue"]] == [{"input_id": "q1"}]
+        assert (await client.delete("/api/sessions/s1/queue/q1")).status_code == 200
+        assert (await client.delete("/api/sessions/s1/queue/q1")).status_code == 404
+        assert (await client.post("/api/sessions/s1/queue/q2/steer")).status_code == 200
+        assert (await client.post("/api/sessions/s1/queue/q2/steer")).status_code == 404
         await run.finish()
 
 
@@ -749,20 +761,38 @@ async def test_queued_turns_reach_the_catalog_only_when_the_run_takes_them(
 async def test_steers_and_queue_are_delivered_and_persisted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     async with _gated_run(tmp_path, monkeypatch) as run:
         client, state = run.client, run.state
-        await client.post(f"/api/runs/{state.id}/steer", json={"message": "use sqlite", "input_id": "s1"})
-        await client.post("/api/sessions/s1/queue", json={"message": "q2", "input_id": "q2"})
-        await client.post("/api/sessions/s1/queue/q2/steer")
-        await client.post("/api/sessions/s1/queue", json={"message": "q1", "input_id": "q1"})
+        steer = await client.post(f"/api/runs/{state.id}/steer", json={"message": "use sqlite", "input_id": "s1"})
+        assert steer.status_code == 200, steer.text
+        assert steer.json()["run"]["id"] == state.id
+        for input_id in ("q1", "q2", "q3"):
+            queued = await client.post("/api/sessions/s1/queue", json={"message": input_id, "input_id": input_id})
+            assert queued.status_code == 200, queued.text
+            assert queued.json()["run"]["id"] == state.id
+        moved = await client.post("/api/sessions/s1/queue/q2/steer")
+        assert moved.status_code == 200, moved.text
+        assert moved.json()["run"]["id"] == state.id
+        removed = await client.delete("/api/sessions/s1/queue/q3")
+        assert removed.status_code == 200, removed.text
+        assert removed.json()["run"]["id"] == state.id
+
+        pending = (await client.get("/api/sessions/s1")).json()["pending"]
+        assert [(item["content"][-1]["text"], item["meta"]) for item in pending["steers"]] == [
+            ("use sqlite", {"input_id": "s1"}),
+            ("q2", {"input_id": "q2"}),
+        ]
+        assert [item["meta"] for item in pending["queue"]] == [{"input_id": "q1"}]
         await run.finish()
 
     delivered = [event["message"] for event in state.events if event["type"] == "user_message"]
-    assert [
-        (message["content"][-1]["text"], message["meta"].get("steer"), message["meta"]["input_ids"])
-        for message in delivered
-    ] == [
-        ("q2", True, ["s1", "q2"]),
-        ("q1", None, ["q1"]),
+    assert [(message["meta"].get("steer"), message["meta"]["input_ids"]) for message in delivered] == [
+        (True, ["s1", "q2"]),
+        (None, ["q1"]),
     ]
+    assert [message["content"] for message in delivered] == [
+        [text_block("use sqlite"), text_block("q2")],
+        [text_block("q1")],
+    ]
+    assert [message["content"] for message in run.provider_inputs[1:]] == [message["content"] for message in delivered]
     persisted = [message for message in run.store.load_raw_messages_sync("s1") if message["role"] == "user"]
     assert [message["meta"].get("input_ids") for message in persisted] == [None, ["s1", "q2"], ["q1"]]
     assert persisted[1]["meta"]["steer"] is True
@@ -973,7 +1003,8 @@ def test_session_load_returns_persisted_costs_from_one_read(tmp_path: Path, monk
     with TestClient(app) as client:
         payload = client.get("/api/sessions/s1").json()
         assert reads == 1
-        assert client.get("/api/sessions/missing").json()["session"] is None
+        missing = client.get("/api/sessions/missing").json()
+        assert (missing["session"], missing["jobs"]) == (None, [])
         assert reads == 1
 
     user_message, priced, unpriced = payload["messages"]
@@ -1252,6 +1283,11 @@ async def test_result_after_the_turn_wakes_the_session(tmp_path: Path, monkeypat
     async with _job_app(tmp_path, monkeypatch, adapter) as app, app.runs.subscribe() as events:
         first = await app.chat("build in the background")
         await app.wait(first)
+        [job] = app.jobs.jobs
+        [info] = (await app.client.get("/api/sessions/s1")).json()["jobs"]
+        assert (info["id"], info["tool_use_id"], info["name"]) == (job.id, "toolu_bg", "bash")
+        assert (info["label"], info["pid"]) == (job.label, job.pid)
+        assert datetime.fromisoformat(info["started_at"]).tzinfo is not None
         await app.finish_job(gate)
 
         published = [events.get_nowait() for _ in range(events.qsize())]
@@ -1268,6 +1304,8 @@ async def test_result_after_the_turn_wakes_the_session(tmp_path: Path, monkeypat
             ("run_started", wake_id),
             ("job_finished", "toolu_bg"),
         ]
+        assert published[1] == {"type": "job_started", "session_id": "s1", "job": info}
+        assert published[4] == {"type": "job_finished", "session_id": "s1", "job": info}
         wake = await app.runs.get_run(wake_id)
         assert wake is not None
         await app.wait(wake)
@@ -1285,6 +1323,7 @@ async def test_result_after_the_turn_wakes_the_session(tmp_path: Path, monkeypat
     ]
     assert [m["content"][0]["meta"]["job"]["exit_code"] for m in persisted] == [2]
     assert session["active_run"] is None
+    assert session["jobs"] == []
     assert [_job_calls(m) for m in session["messages"]].count(["toolu_bg"]) == 1
 
 
@@ -1429,26 +1468,6 @@ async def test_rewind_and_delete_kill_live_jobs(tmp_path: Path, monkeypatch: pyt
         deleted = await app.client.delete("/api/sessions/s1")
         assert deleted.status_code == 200, deleted.text
         assert job_b.task.cancelled()
-
-
-async def test_snapshot_lists_running_jobs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    gate = tmp_path / "gate"
-    adapter = _ScriptedAdapter(_background_call("toolu_bg", gate), _reply("started"), _reply("saw it"))
-    async with _job_app(tmp_path, monkeypatch, adapter) as app:
-        await app.wait(await app.chat("build in the background"))
-        [job] = app.jobs.jobs
-        running = (await app.client.get("/api/sessions/s1")).json()["jobs"]
-
-        await app.finish_job(gate)
-        wake = await app.runs.get_active_run("s1")
-        assert wake is not None
-        await app.wait(wake)
-        idle = (await app.client.get("/api/sessions/s1")).json()["jobs"]
-
-    [info] = running
-    assert (info["tool_use_id"], info["label"], info["pid"]) == ("toolu_bg", job.label, job.pid)
-    assert datetime.fromisoformat(info["started_at"]).tzinfo is not None
-    assert idle == []
 
 
 async def test_stopping_a_job_still_delivers_its_result(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1993,20 +2012,23 @@ def test_delete_refuses_while_a_subagent_holds_its_lock(tmp_path: Path, monkeypa
 
 
 @pytest.mark.parametrize(
-    ("method", "path"),
+    ("method", "path", "body"),
     [
-        ("GET", "/api/sessions/%2e%2e"),
-        ("GET", "/api/sessions/%2e%2e/logs/escape"),
-        ("GET", "/api/sessions/%2e%2e/agents/x"),
-        ("POST", "/api/sessions/%2e%2e/queue"),
-        ("POST", "/api/sessions/%2e%2e/compact"),
+        ("GET", "/api/sessions/%2e%2e", None),
+        ("GET", "/api/sessions/%2e%2e/logs/escape", None),
+        ("GET", "/api/sessions/%2e%2e/agents/x", None),
+        ("POST", "/api/sessions/%2e%2e/queue", {"message": "hello", "input_id": "item-1"}),
+        ("POST", "/api/sessions/%2e%2e/compact", {}),
     ],
 )
-def test_session_routes_reject_parent_ids_that_could_leave_the_data_directory(method: str, path: str) -> None:
+def test_session_routes_reject_parent_ids_that_could_leave_the_data_directory(
+    method: str, path: str, body: dict[str, str] | None
+) -> None:
     with TestClient(create_app(serve_web=False)) as client:
-        response = client.request(method, path, json={})
+        response = client.request(method, path, json=body)
 
     assert response.status_code == 422
+    assert [error["loc"] for error in response.json()["detail"]] == [["path", "session_id"]]
 
 
 def test_chat_rejects_a_session_id_the_session_routes_would_refuse() -> None:
@@ -2014,3 +2036,4 @@ def test_chat_rejects_a_session_id_the_session_routes_would_refuse() -> None:
         response = client.post("/api/chat", json={"message": "hi", "session_id": "release.1"})
 
     assert response.status_code == 422
+    assert [error["loc"] for error in response.json()["detail"]] == [["body", "session_id"]]

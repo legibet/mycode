@@ -26,7 +26,6 @@ from mycode import (
 )
 from mycode.messages import MessageMeta
 from mycode.providers.base import MessageDone, ProviderStreamEvent, TextDelta
-from mycode.usage import estimate_cost
 
 
 class _Adapter:
@@ -391,7 +390,7 @@ def test_usage_restarts_at_the_steer_message(tmp_path: Path) -> None:
     last = usages[3]
     assert last.context_tokens == 200
     assert last.turn_usage == {"total_tokens": 200, "input_tokens": 170, "output_tokens": 30}
-    assert last.turn_cost == estimate_cost(last.turn_usage, agent.model_pricing)
+    assert last.turn_cost == pytest.approx({"input": 0.00017, "output": 0.00006, "total": 0.00023})
     elapsed = datetime.fromisoformat(answer["meta"]["created_at"]) - datetime.fromisoformat(steer["meta"]["created_at"])
     assert last.turn_duration_ms == int(elapsed.total_seconds() * 1000)
     assert result.usage == last

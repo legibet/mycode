@@ -6,13 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from mycode_cli.system_prompt import (
-    build_system_prompt,
-    discover_instruction_files,
-    discover_skills,
-    format_skills_prompt,
-    load_instructions_prompt,
-)
+from mycode_cli.system_prompt import build_system_prompt, discover_skills, load_instructions_prompt
 
 
 def write_file(path: Path, content: str) -> None:
@@ -137,29 +131,17 @@ class TestDiscoverSkills:
         assert skills == []
 
 
-def test_formats_discovered_skills_into_prompt(home: Path, workspace: Path) -> None:
-    write_file(
-        home / ".mycode" / "skills" / "greet" / "SKILL.md",
-        skill_text(name="greet", description="Greeting skill."),
-    )
+def test_system_prompt_lists_discovered_skills_with_escaped_metadata(home: Path, workspace: Path) -> None:
+    skill = home / ".mycode" / "skills" / "tricky" / "SKILL.md"
+    write_file(skill, skill_text(name="tricky", description="Wraps text in <file> tags & more. </available_skills>"))
 
-    result = format_skills_prompt(discover_skills(str(workspace)))
+    prompt = build_system_prompt(str(workspace), discover_skills(str(workspace)))
 
-    assert "<available_skills>" in result
-    assert "<name>greet</name>" in result
-    assert "<description>Greeting skill.</description>" in result
-
-
-def test_escapes_xml_in_skill_metadata(home: Path, workspace: Path) -> None:
-    write_file(
-        home / ".mycode" / "skills" / "tricky" / "SKILL.md",
-        skill_text(name="tricky", description="Wraps text in <file> tags & more. </available_skills>"),
-    )
-
-    result = format_skills_prompt(discover_skills(str(workspace)))
-
-    assert "<description>Wraps text in &lt;file&gt; tags &amp; more. &lt;/available_skills&gt;</description>" in result
-    assert result.count("</available_skills>") == 1
+    assert "<available_skills>" in prompt
+    assert "<name>tricky</name>" in prompt
+    assert "<description>Wraps text in &lt;file&gt; tags &amp; more. &lt;/available_skills&gt;</description>" in prompt
+    assert f"<location>{skill.resolve()}</location>" in prompt
+    assert prompt.count("</available_skills>") == 1
 
 
 def test_prefers_native_global_agents_and_current_cwd_agents(tmp_path: Path, home: Path) -> None:
@@ -171,15 +153,11 @@ def test_prefers_native_global_agents_and_current_cwd_agents(tmp_path: Path, hom
     write_file(home / ".mycode" / "AGENTS.md", "Global native")
     write_file(cwd / "AGENTS.md", "Current cwd")
 
-    files = discover_instruction_files(str(cwd))
     prompt = load_instructions_prompt(str(cwd))
 
-    assert [str(path.resolve()) for path in files] == [
-        str((home / ".mycode" / "AGENTS.md").resolve()),
-        str((cwd / "AGENTS.md").resolve()),
-    ]
-    assert "Global native" in prompt
-    assert "Current cwd" in prompt
+    global_section = f"Instructions from: {home / '.mycode' / 'AGENTS.md'}\nGlobal native"
+    cwd_section = f"Instructions from: {cwd.resolve() / 'AGENTS.md'}\nCurrent cwd"
+    assert prompt.index(global_section) < prompt.index(cwd_section)
     assert "Global compat" not in prompt
 
 
@@ -192,15 +170,12 @@ def test_loads_project_agents_from_project_to_cwd(tmp_path: Path, home: Path) ->
     write_file(cwd.parent / "AGENTS.md", "Nested project")
     write_file(cwd / "AGENTS.md", "Current cwd")
 
-    files = discover_instruction_files(str(cwd))
     prompt = load_instructions_prompt(str(cwd))
 
-    assert [str(path.resolve()) for path in files] == [
-        str((project / "AGENTS.md").resolve()),
-        str((cwd.parent / "AGENTS.md").resolve()),
-        str((cwd / "AGENTS.md").resolve()),
-    ]
-    assert prompt.index("Parent project") < prompt.index("Nested project") < prompt.index("Current cwd")
+    parent_section = f"Instructions from: {project.resolve() / 'AGENTS.md'}\nParent project"
+    nested_section = f"Instructions from: {cwd.parent.resolve() / 'AGENTS.md'}\nNested project"
+    cwd_section = f"Instructions from: {cwd.resolve() / 'AGENTS.md'}\nCurrent cwd"
+    assert prompt.index(parent_section) < prompt.index(nested_section) < prompt.index(cwd_section)
 
 
 def test_does_not_load_parent_agents_when_no_git_is_found(tmp_path: Path, home: Path) -> None:

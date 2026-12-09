@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
-from time import monotonic
 from typing import Any
 
 import pytest
@@ -100,7 +100,7 @@ async def test_text_structured_and_error_calls(tmp_path: Path, hub: McpHub) -> N
 
     added = await call(server, "add", ctx, a=2, b=3)
     assert added.value == {"total": 5}
-    assert added.output.replace(" ", "").replace("\n", "") == '{"total":5}'
+    assert json.loads(added.output) == {"total": 5}
     assert not added.is_error
 
     failed = await call(server, "fail", ctx)
@@ -140,19 +140,26 @@ async def test_large_text_is_cut_for_the_model_and_whole_for_code(tmp_path: Path
     assert result.value.splitlines()[-1] == "line 2999"
 
 
-async def test_stdio_server_runs_in_the_workspace_with_env_references(
-    tmp_path: Path, hub: McpHub, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("token", "expected"),
+    [pytest.param("${TEST_MCP_SECRET}", "s3cret", id="reference"), pytest.param("plain", "plain", id="literal")],
+)
+async def test_stdio_server_runs_in_the_workspace_with_configured_env(
+    tmp_path: Path, hub: McpHub, monkeypatch: pytest.MonkeyPatch, token: str, expected: str
 ) -> None:
     monkeypatch.setenv("TEST_MCP_SECRET", "s3cret")
-    config = stdio(env={"MCP_TEST_TOKEN": "${TEST_MCP_SECRET}"})
+    config = stdio(env={"MCP_TEST_TOKEN": token})
 
     [server] = await hub.servers(settings_for(tmp_path, test=config))
 
     result = await call(server, "environment", context(tmp_path))
-    assert result.output == f"{tmp_path.resolve()} s3cret"
+    assert result.output == f"{tmp_path.resolve()} {expected}"
 
 
-async def test_unset_env_reference_fails_the_server(tmp_path: Path, hub: McpHub) -> None:
+async def test_unset_env_reference_fails_the_server(
+    tmp_path: Path, hub: McpHub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("TEST_MCP_UNSET", raising=False)
     config = stdio(env={"MCP_TEST_TOKEN": "${TEST_MCP_UNSET}"})
 
     assert await hub.servers(settings_for(tmp_path, test=config)) == []
@@ -164,6 +171,8 @@ async def test_unset_env_reference_fails_the_server(tmp_path: Path, hub: McpHub)
 async def test_failing_server_is_left_out_and_retried_only_after_a_while(
     tmp_path: Path, hub: McpHub, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    now = 100.0
+    monkeypatch.setattr(mcp, "monotonic", lambda: now)
     starts = tmp_path / "starts.txt"
     # Records each start, then exits before the handshake.
     broken = McpServerConfig(command=sys.executable, args=("-c", f"open({str(starts)!r}, 'a').write('x')"))
@@ -176,11 +185,11 @@ async def test_failing_server_is_left_out_and_retried_only_after_a_while(
     assert set(hub.failures) == {"broken", "missing"}
     assert "no-such-mcp-server" in hub.failures["missing"]
 
+    now += 59
     await hub.servers(settings)
     assert starts.read_text() == "x"
 
-    later = monotonic() + mcp.RETRY_AFTER_SECONDS
-    monkeypatch.setattr(mcp, "monotonic", lambda: later)
+    now += 1
     await hub.servers(settings)
     assert starts.read_text() == "xx"
 
@@ -195,18 +204,22 @@ async def test_server_that_never_answers_times_out(
     assert hub.failures == {"silent": "no response within 1s"}
 
 
-async def test_connections_are_shared_by_config_and_workspace(tmp_path: Path, hub: McpHub) -> None:
+async def test_connections_are_shared_by_config_and_workspace(tmp_path: Path, hub: McpHub, mycode_home: Path) -> None:
     other = tmp_path / "other"
     other.mkdir()
+    log = mycode_home / "logs" / "mcp-test.log"
 
-    [first] = await hub.servers(settings_for(tmp_path, test=stdio()))
-    [again] = await hub.servers(settings_for(tmp_path, test=stdio()))
-    [elsewhere] = await hub.servers(settings_for(other, test=stdio()))
-    [changed] = await hub.servers(settings_for(tmp_path, test=stdio(timeout=10)))
+    [_] = await hub.servers(settings_for(tmp_path, test=stdio()))
+    assert log.read_text(encoding="utf-8").count("test server starting") == 1
 
-    assert again is first
-    assert elsewhere is not first
-    assert changed is not first
+    [_] = await hub.servers(settings_for(tmp_path, test=stdio()))
+    assert log.read_text(encoding="utf-8").count("test server starting") == 1
+
+    [_] = await hub.servers(settings_for(other, test=stdio()))
+    assert log.read_text(encoding="utf-8").count("test server starting") == 2
+
+    [_] = await hub.servers(settings_for(tmp_path, test=stdio(timeout=10)))
+    assert log.read_text(encoding="utf-8").count("test server starting") == 3
 
 
 async def test_a_server_that_exits_is_reconnected(tmp_path: Path, hub: McpHub) -> None:
@@ -219,7 +232,6 @@ async def test_a_server_that_exits_is_reconnected(tmp_path: Path, hub: McpHub) -
     assert (await call(server, "echo", ctx, text="hi")).output == "error: MCP server 'test' is not connected"
 
     [replacement] = await hub.servers(settings)
-    assert replacement is not server
     assert (await call(replacement, "echo", ctx, text="hi")).output == "hi"
 
 

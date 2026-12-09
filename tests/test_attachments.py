@@ -8,6 +8,7 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from conftest import image_bytes, pdf_bytes
 
 from mycode import Agent, Attachment, ErrorEvent
 from mycode.providers.base import MessageDone, ProviderStreamEvent
@@ -49,8 +50,8 @@ async def _send_attachments(agent: Agent, attachments: list[Any]) -> _Capture:
 @pytest.mark.parametrize(
     ("filename", "payload", "expected_type", "expected_mime"),
     [
-        ("pic.png", PNG, "image", "image/png"),
-        ("paper.pdf", PDF, "document", "application/pdf"),
+        ("pic", image_bytes((4, 4)), "image", "image/png"),
+        ("paper", pdf_bytes(1), "document", "application/pdf"),
     ],
 )
 async def test_path_attachment_picks_block_by_content(
@@ -60,8 +61,8 @@ async def test_path_attachment_picks_block_by_content(
     cap = await _send_attachments(_agent(), [tmp_path / filename])
     assert [block["type"] for block in cap.user_content] == ["text", expected_type]
     block = cap.user_content[1]
-    assert block["type"] == expected_type
     assert block["mime_type"] == expected_mime
+    assert block["name"] == filename
 
 
 @pytest.mark.asyncio
@@ -81,15 +82,15 @@ async def test_relative_text_attachment_uses_process_cwd(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("data", "media_type", "expected_type"),
+    ("media_type", "expected_type"),
     [
-        (PNG, "image/png", "image"),
-        (PDF, "application/pdf", "document"),
+        ("image/png", "image"),
+        ("application/pdf", "document"),
     ],
 )
-async def test_bytes_attachment_uses_declared_media_type(data: bytes, media_type: str, expected_type: str) -> None:
-    cap = await _send_attachments(_agent(), [Attachment.bytes(data, media_type=media_type)])
-    assert cap.user_content[-1]["type"] == expected_type
+async def test_bytes_attachment_uses_declared_media_type(media_type: str, expected_type: str) -> None:
+    cap = await _send_attachments(_agent(), [Attachment.bytes(b"opaque", media_type=media_type)])
+    assert cap.user_content[-1] == {"type": expected_type, "mime_type": media_type, "data": "b3BhcXVl"}
 
 
 @pytest.mark.asyncio
@@ -116,14 +117,14 @@ def test_bytes_without_media_type_is_rejected_at_construction() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("capability", "payload", "error_word"),
+    ("capability", "payload", "input_label"),
     [
-        ("supports_image_input", PNG, "image"),
-        ("supports_pdf_input", PDF, "PDF"),
+        ("supports_image_input", PNG, "image input"),
+        ("supports_pdf_input", PDF, "PDF input"),
     ],
 )
 async def test_unsupported_media_emits_error_event_without_calling_provider(
-    tmp_path: Path, capability: str, payload: bytes, error_word: str
+    tmp_path: Path, capability: str, payload: bytes, input_label: str
 ) -> None:
     (tmp_path / "f").write_bytes(payload)
     agent = _agent(**{capability: False})
@@ -142,4 +143,4 @@ async def test_unsupported_media_emits_error_event_without_calling_provider(
     assert called is False
     assert [e.type for e in events] == ["error"]
     assert isinstance(events[0], ErrorEvent)
-    assert error_word in events[0].message
+    assert events[0].message == f"current model does not support {input_label}"

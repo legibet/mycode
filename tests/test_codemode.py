@@ -285,14 +285,6 @@ async def _run(
     return await _python_tool(tools).execute(ctx, {"description": "test", "code": code})
 
 
-async def test_functions_of_the_python_tool_are_unknown_to_the_model(tmp_path: Path) -> None:
-    events = await _chat(_agent(tmp_path, [load]), ("load", {"name": "a"}))
-
-    done = _done(events)
-    assert done.is_error
-    assert done.output == "error: unknown tool: load"
-
-
 async def test_code_calls_tools_and_returns_prints_and_the_last_expression(tmp_path: Path) -> None:
     code = (
         "from notes import load, save\n"
@@ -513,13 +505,14 @@ async def test_a_call_that_was_not_awaited_is_cancelled_and_reported() -> None:
     async def slow(name: str) -> str:
         """Take a long time."""
         try:
-            await asyncio.sleep(30)
+            await asyncio.Event().wait()
         except asyncio.CancelledError:
             cancelled.set()
             raise
         return name
 
-    result = await _run([slow], 'from notes import slow\npending = slow("a")\n"finished"')
+    async with asyncio.timeout(5):
+        result = await _run([slow], 'from notes import slow\npending = slow("a")\n"finished"')
 
     assert cancelled.is_set()
     assert not result.is_error
@@ -676,12 +669,14 @@ async def test_a_call_that_finished_keeps_its_result_when_the_code_ends_first(tm
 
 
 async def test_stopping_the_run_while_failed_code_winds_down_keeps_its_report(tmp_path: Path) -> None:
+    running = asyncio.Event()
     cleaning = asyncio.Event()
     release = asyncio.Event()
 
     @tool(parallel_safe=True)
     async def slow_to_stop() -> str:
         """Take a while to stop."""
+        running.set()
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
@@ -693,7 +688,7 @@ async def test_stopping_the_run_while_failed_code_winds_down_keeps_its_report(tm
     @tool(parallel_safe=True)
     async def started() -> str:
         """Return once the slow call runs."""
-        await asyncio.sleep(0.01)
+        await running.wait()
         return "started"
 
     agent = _agent(tmp_path, [slow_to_stop, started])

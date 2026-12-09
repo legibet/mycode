@@ -80,16 +80,20 @@ async def test_enter_and_ctrl_q_while_busy_go_to_the_run(harness: TerminalHarnes
     terminal, pipe = harness.terminal, harness.pipe
     submitted: list[tuple[str, bool]] = []
     results: list[str] = []
+    refused = asyncio.Event()
 
     def on_submit(text: str, queue: bool) -> bool:
         submitted.append((text, queue))
-        return text != "refused"
+        if text == "refused":
+            refused.set()
+            return False
+        return True
 
     async def main() -> None:
         with terminal.running(on_cancel=lambda: None, on_submit=on_submit):
             # Ctrl+Q is XON on a tty; prompt_toolkit's raw mode turns flow control off.
             pipe.send_text("one\rtwo\x11refused\r")
-            await asyncio.sleep(0.2)
+            await asyncio.wait_for(refused.wait(), timeout=2)
         # A refused text stays in the input; idle, Ctrl+Q submits like Enter.
         pipe.send_text(" kept\x11")
         results.append(await terminal.read())
@@ -120,11 +124,16 @@ async def test_enter_while_busy_without_a_taker_keeps_the_input(harness: Termina
 async def test_alt_up_takes_back_while_busy(harness: TerminalHarness, keys: str) -> None:
     terminal, pipe = harness.terminal, harness.pipe
     calls: list[str] = []
+    took_back = asyncio.Event()
+
+    def on_take_back() -> None:
+        calls.append("take back")
+        took_back.set()
 
     async def main() -> None:
-        with terminal.running(on_cancel=lambda: calls.append("cancel"), on_take_back=lambda: calls.append("take back")):
+        with terminal.running(on_cancel=lambda: calls.append("cancel"), on_take_back=on_take_back):
             pipe.send_text(keys)
-            await asyncio.sleep(ESC_WAIT)
+            await asyncio.wait_for(took_back.wait(), timeout=2)
 
     await terminal.run(main)
 
@@ -154,11 +163,16 @@ async def test_ctrl_c_cancels_while_busy_and_clears_input_otherwise(harness: Ter
     terminal, pipe = harness.terminal, harness.pipe
     cancels: list[str] = []
     results: list[str] = []
+    cancelled = asyncio.Event()
+
+    def on_cancel() -> None:
+        cancels.append("cancel")
+        cancelled.set()
 
     async def main() -> None:
-        with terminal.running(on_cancel=lambda: cancels.append("cancel")):
+        with terminal.running(on_cancel=on_cancel):
             pipe.send_text(ctrl_c)
-            await asyncio.sleep(0.2)
+            await asyncio.wait_for(cancelled.wait(), timeout=2)
         pipe.send_text(f"draft{ctrl_c}kept\r")
         results.append(await terminal.read())
 
@@ -208,15 +222,8 @@ async def test_choose_selects_with_arrows_and_enter(harness: TerminalHarness) ->
     options = [("a", "Alpha"), ("b", "Beta"), ("c", "Gamma")]
 
     async def main() -> None:
-        async def keys() -> None:
-            await asyncio.sleep(0.1)
-            pipe.send_text("\x1b[B")
-            await asyncio.sleep(0.05)
-            pipe.send_text("\r")
-
-        task = asyncio.create_task(keys())
+        pipe.send_text("\x1b[B\r")
         results.append(await terminal.choose(options, default="b"))
-        await task
 
     await terminal.run(main)
 
@@ -303,8 +310,9 @@ async def test_tail_shows_the_last_lines(harness: TerminalHarness) -> None:
 
     rendered = harness.text()
     assert "row 39" in rendered
-    assert f"row {40 - harness.terminal.tail_height}" in rendered
-    assert f"row {39 - harness.terminal.tail_height}\r" not in rendered
+    # The 24-row test terminal gives the tail at most 12 rows.
+    assert "row 28" in rendered
+    assert "row 27\r" not in rendered
     assert "row 0\r" not in rendered
 
 
@@ -337,7 +345,9 @@ async def test_commit_redraws_the_new_tail_in_the_same_write(harness: TerminalHa
     await harness.terminal.run(main)
 
     # The frame drawn with the commit must not repeat the tail the commit replaced.
-    assert "old tail" not in harness.text()
+    rendered = harness.text()
+    assert rendered.index("prefix") < rendered.index("new tail")
+    assert "old tail" not in rendered
 
 
 async def test_log_records_go_through_the_terminal(harness: TerminalHarness) -> None:
@@ -366,7 +376,7 @@ async def test_tail_drops_hyperlink_sequences(harness: TerminalHarness, monkeypa
     await harness.terminal.run(main)
 
     assert "See docs." in harness.text()
-    assert "8;id=" not in harness.text()
+    assert "\x1b]8;" not in harness.output.getvalue()
 
 
 async def test_completion_menu_fits_a_short_terminal(tmp_path: Path) -> None:

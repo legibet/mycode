@@ -233,42 +233,46 @@ class TestPromptInput:
 
 
 class TestAttachments:
-    def test_builds_message_with_text_and_image_attachments(self, tmp_path: Path, cli_home: Path) -> None:
-        code_file = tmp_path / "main.py"
-        image_file = tmp_path / "diagram.png"
-        code_file.write_text("print('hello')\n", encoding="utf-8")
-        image_file.write_bytes(image_bytes((4, 4)))
+    async def test_turn_sends_text_and_media_at_the_attachment_limits(
+        self, harness: TerminalHarness, tmp_path: Path, cli_home: Path
+    ) -> None:
+        code_file = tmp_path.resolve() / "main.py"
+        image = image_bytes((2000, 10))
+        pdf = pdf_bytes(20)
+        code_file.write_text("print(42)\n", encoding="utf-8")
+        (tmp_path / "diagram.png").write_bytes(image)
+        (tmp_path / "report.pdf").write_bytes(pdf)
+        agent = _TurnAgent()
+        agent.finish.set()
+        chat = _chat(agent, tmp_path, harness)
 
-        chat = _chat(_AttachmentAgent(), tmp_path)
-        message = chat._build_user_message(f"check @{code_file} @{image_file}")
+        async def main() -> None:
+            await chat._run_turn("check @main.py @diagram.png @report.pdf")
 
+        await chat.terminal.run(main)
+
+        [message] = agent.turns
         assert message["role"] == "user"
-        assert message["content"][0] == {"type": "text", "text": f"check @{code_file} @{image_file}"}
-        assert message["content"][1]["type"] == "text"
-        assert message["content"][1]["meta"] == {"attachment": True, "path": str(code_file)}
-        assert "print('hello')" in message["content"][1]["text"]
-        assert message["content"][2] == {
-            "type": "image",
-            "data": base64.b64encode(image_file.read_bytes()).decode("utf-8"),
-            "mime_type": "image/png",
-            "name": "diagram.png",
-        }
-
-    def test_builds_message_with_pdf_attachment(self, tmp_path: Path, cli_home: Path) -> None:
-        pdf_file = tmp_path / "report.pdf"
-        pdf_file.write_bytes(pdf_bytes(1))
-
-        chat = _chat(_AttachmentAgent(), tmp_path)
-        message = chat._build_user_message(f"summarize @{pdf_file}")
-
-        assert message["role"] == "user"
-        assert message["content"][0] == {"type": "text", "text": f"summarize @{pdf_file}"}
-        assert message["content"][1] == {
-            "type": "document",
-            "data": base64.b64encode(pdf_file.read_bytes()).decode("utf-8"),
-            "mime_type": "application/pdf",
-            "name": "report.pdf",
-        }
+        assert message["content"] == [
+            {"type": "text", "text": "check @main.py @diagram.png @report.pdf"},
+            {
+                "type": "text",
+                "text": f'<file name="{code_file}">\nprint(42)\n</file>',
+                "meta": {"attachment": True, "path": str(code_file)},
+            },
+            {
+                "type": "image",
+                "data": base64.b64encode(image).decode("ascii"),
+                "mime_type": "image/png",
+                "name": "diagram.png",
+            },
+            {
+                "type": "document",
+                "data": base64.b64encode(pdf).decode("ascii"),
+                "mime_type": "application/pdf",
+                "name": "report.pdf",
+            },
+        ]
 
     def test_names_files_that_are_not_included_by_path_in_prompt_order(self, tmp_path: Path, cli_home: Path) -> None:
         image_file = tmp_path / "diagram.png"
@@ -535,18 +539,22 @@ class TestMidTurnInput:
     async def test_enter_steers_with_the_built_message(
         self, harness: TerminalHarness, tmp_path: Path, cli_home: Path
     ) -> None:
-        (tmp_path / "notes.txt").write_text("remember sqlite", encoding="utf-8")
+        notes = tmp_path.resolve() / "notes.txt"
+        notes.write_text("remember sqlite", encoding="utf-8")
         agent = _TurnAgent()
 
-        chat, _ = await self._turn(harness, tmp_path, agent, ["use @notes.txt\r"])
+        await self._turn(harness, tmp_path, agent, ["use @notes.txt\r"])
 
         [steer] = _steered(agent)
-        assert steer["content"] == chat._build_user_message("use @notes.txt")["content"]
-        attachment = steer["content"][1]
-        assert attachment["type"] == "text"
-        assert "remember sqlite" in attachment["text"]
+        assert steer["content"] == [
+            {"type": "text", "text": "use @notes.txt"},
+            {
+                "type": "text",
+                "text": f'<file name="{notes}">\nremember sqlite\n</file>',
+                "meta": {"attachment": True, "path": str(notes)},
+            },
+        ]
         assert len(steer["meta"]["input_ids"]) == 1
-        assert chat._steers == []
         rendered = harness.text()
         assert "steer use @notes.txt" in rendered
         assert "❯ use @notes.txt  steer" in rendered

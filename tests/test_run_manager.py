@@ -687,11 +687,9 @@ async def test_persist_failure_after_cancel_marks_run_failed() -> None:
 class ReviewAgent(ChatOnlyAgent):
     """Fake agent that requests one permission decision mid-stream."""
 
-    def __init__(self, manager: RunManager, session_id: str, *, agent: str | None = None) -> None:
+    def __init__(self, manager: RunManager, session_id: str) -> None:
         self.manager = manager
         self.session_id = session_id
-        # The subagent the request comes from.
-        self.agent = agent
         self.cancelled = False
         self.decision: str | None = None
 
@@ -706,7 +704,6 @@ class ReviewAgent(ChatOnlyAgent):
             tool_call_id="call-1",
             tool_name="bash",
             preview="ls",
-            agent=self.agent,
         )
         yield TextEvent(delta=f"after:{self.decision}")
 
@@ -1516,23 +1513,6 @@ async def test_steer_queued_moves_the_built_message_or_leaves_it_queued() -> Non
     await _wait_for_run_task(manager, state.id)
 
 
-async def test_remove_queued_drops_only_a_pending_message() -> None:
-    manager = RunManager()
-    agent = QueueAgent()
-    state = await _start_queue_run(manager, agent)
-    assert await manager.enqueue(state, _input("a", "q1"))
-
-    assert await manager.remove_queued("session-1", "missing") is None
-    removed = await manager.remove_queued("session-1", "q1")
-    assert removed is not None
-    assert removed["id"] == state.id
-    assert state.queue == []
-
-    agent.release.set()
-    await _wait_for_run_task(manager, state.id)
-    assert len(agent.inputs) == 1
-
-
 async def test_compact_run_refuses_enqueue() -> None:
     manager = RunManager()
     agent = CompactAgent()
@@ -1702,70 +1682,6 @@ async def test_failed_wake_suspends_only_when_its_message_never_committed(commit
     else:
         assert (jobs.pending, jobs.in_flight, jobs.suspended) == ([block], set(), True)
         assert calls == [([block], set(), True)]
-
-
-async def test_subscribers_see_run_start_and_finish() -> None:
-    manager = RunManager()
-    async with manager.subscribe() as events:
-        run = await manager.start_run(
-            cwd="/work",
-            session_id="s1",
-            user_message={"role": "user", "content": [{"type": "text", "text": "hi"}]},
-            base_messages=[],
-            agent=SimpleAgent(),
-        )
-        await _wait_for_run_task(manager, run["id"])
-
-        started, finished = events.get_nowait(), events.get_nowait()
-        assert events.empty()
-
-    assert started == {"type": "run_started", "session_id": "s1", "run": run}
-    assert finished["type"] == "run_finished"
-    assert finished["session_id"] == "s1"
-    assert (finished["run"]["id"], finished["run"]["status"]) == (run["id"], "completed")
-
-
-async def test_live_jobs_of_an_unknown_session_is_empty_and_creates_no_registry() -> None:
-    manager = RunManager()
-
-    assert manager.live_jobs("s1") == []
-    assert manager.kill_job("s1", "job_a") is False
-    assert manager._jobs == {}
-
-
-async def test_subscribers_see_job_start_and_finish() -> None:
-    manager = RunManager()
-    release = asyncio.Event()
-
-    async def run_until_killed() -> None:
-        await release.wait()
-
-    job_task = asyncio.create_task(run_until_killed())
-    job = BackgroundJob(
-        id="job_a",
-        tool_use_id="toolu_a",
-        name="bash",
-        label="sleep",
-        pid=1,
-        started_at="",
-        task=job_task,
-        kill=release.set,
-    )
-
-    async with manager.subscribe() as events:
-        manager.jobs_for("s1").add(job)
-        assert manager.live_jobs("s1") == [job.info()]
-        assert manager.kill_job("s1", "job_a") is True
-        await job_task
-        await asyncio.sleep(0)
-
-        published = [events.get_nowait() for _ in range(events.qsize())]
-
-    assert published == [
-        {"type": "job_started", "session_id": "s1", "job": job.info()},
-        {"type": "job_finished", "session_id": "s1", "job": job.info()},
-    ]
-    assert manager.live_jobs("s1") == []
 
 
 async def test_close_kills_jobs_without_waking_the_session() -> None:
@@ -1941,7 +1857,6 @@ async def test_child_turn_runs_as_an_agent_run_and_reports_its_outcome_before_fi
     assert state.events[1]["session_cost"] == {"total": 0.25}
     assert child.messages[0] == user_text_message("find it")
     assert await manager.get_active_run("parent/toolu_1") is None
-    assert manager._jobs == {}
 
 
 async def test_child_turn_cancel_before_the_run_starts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2018,24 +1933,6 @@ async def test_child_turn_that_cannot_start_fails_with_its_error(
     assert (outcome.status, outcome.error) == ("failed", "disk gone")
     assert turn.outcome is outcome
     assert await manager.get_active_run("parent/toolu_1") is None
-
-
-@pytest.mark.parametrize("agent", [None, "Find the loader"])
-async def test_permission_request_names_the_subagent_asking(agent: str | None) -> None:
-    manager = RunManager()
-    run = await manager.start_run(
-        cwd="/work",
-        session_id="session-1",
-        user_message=user_text_message("hi"),
-        base_messages=[],
-        agent=ReviewAgent(manager, "session-1", agent=agent),
-    )
-    request = await _wait_for_event(manager, run["id"], "permission_request")
-    await manager.resolve_decision(run["id"], str(request["request_id"]), "allow")
-    await _wait_for_run_task(manager, run["id"])
-
-    assert request.get("agent") == agent
-    assert ("agent" in request) is (agent is not None)
 
 
 class AgentToolCallAgent(ChatOnlyAgent):

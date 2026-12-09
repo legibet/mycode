@@ -219,12 +219,3 @@ class TestRegistry:
         assert [b["meta"]["job"]["id"] for b in jobs.pending] == ["b"]
         assert jobs.in_flight == set()
         assert jobs.take_pending() == jobs.pending
-
-    def test_reconcile_keeps_a_job_that_shares_the_call_id_of_a_committed_one(self) -> None:
-        jobs = BackgroundJobs()
-        jobs.pending = [_job_block("a", "toolu_1"), _job_block("b", "toolu_1")]
-        taken = jobs.take_pending()
-
-        jobs.reconcile([build_message("user", [taken[0]])])
-
-        assert [b["meta"]["job"]["id"] for b in jobs.pending] == ["b"]

@@ -4,6 +4,7 @@ import base64
 import json
 from collections.abc import Callable
 from dataclasses import replace
+from pathlib import Path
 from typing import Any, Literal
 from unittest.mock import AsyncMock, MagicMock
 
@@ -11,9 +12,9 @@ import httpx2
 import pytest
 from anthropic import APIStatusError as AnthropicAPIStatusError
 from google.genai import types
-from openai.types.responses import ResponseFunctionToolCall, ResponseReasoningItem
+from openai.types.responses import ResponseFunctionToolCall, ResponseOutputMessage, ResponseReasoningItem
 
-from mycode import Agent
+from mycode import Agent, SessionStore
 from mycode.messages import ConversationMessage
 from mycode.providers import (
     AnthropicAdapter,
@@ -343,74 +344,110 @@ def test_repair_messages_for_replay_downgrades_pdf_for_unsupported_models() -> N
 # Request replay and media
 
 
-def test_responses_replay_native_output_items_for_tool_results() -> None:
-    adapter = OpenAIResponsesAdapter()
-    request = request_obj(
-        model="gpt-5.4",
-        messages=[
-            {
-                "role": "assistant",
-                "content": [{"type": "tool_use", "id": "call_1", "name": "read", "input": {"path": "x.py"}}],
-                "meta": {
-                    "provider": "openai",
-                    "model": "gpt-5.4",
-                    "native": {
-                        "output_items": [
-                            {
-                                "type": "reasoning",
-                                "id": "rs_1",
-                                "status": "completed",
-                                "summary": [],
-                                "encrypted_content": "enc_1",
-                            },
-                            {
-                                "type": "message",
-                                "id": "msg_1",
-                                "role": "assistant",
-                                "phase": "commentary",
-                                "status": "completed",
-                                "content": [{"type": "output_text", "text": "Checking the file."}],
-                            },
-                            {
-                                "type": "function_call",
-                                "id": "fc_1",
-                                "call_id": "call_1",
-                                "name": "read",
-                                "arguments": '{"path": "x.py"}',
-                                "status": "completed",
-                            },
-                        ]
-                    },
-                },
-            },
-            {
-                "role": "user",
-                "content": [
-                    {
-                        "type": "tool_result",
-                        "tool_use_id": "call_1",
-                        "output": "file contents",
-                        "is_error": False,
-                    }
-                ],
-            },
-        ],
+async def test_responses_persist_and_replay_native_output_from_completed_items(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reasoning = {
+        "type": "reasoning",
+        "id": "rs_1",
+        "status": "completed",
+        "summary": [],
+        "encrypted_content": "enc_1",
+    }
+    commentary = {
+        "type": "message",
+        "id": "msg_1",
+        "role": "assistant",
+        "phase": "commentary",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "Checking the file.", "annotations": []}],
+    }
+    function_call = {
+        "type": "function_call",
+        "id": "fc_1",
+        "call_id": "call_1",
+        "name": "read",
+        "arguments": '{"path": "x.py"}',
+        "status": "completed",
+        "async": False,
+    }
+    completed = _Obj(type="response.completed", response=_Obj(id="resp_1", status="completed", output=[]))
+    client = _async_context_mock()
+    client.responses.create = AsyncMock(
+        side_effect=[
+            _stream_mock(
+                [
+                    _Obj(
+                        type="response.output_item.done",
+                        output_index=0,
+                        item=ResponseReasoningItem.model_validate(reasoning),
+                    ),
+                    _Obj(
+                        type="response.output_item.done",
+                        output_index=1,
+                        item=ResponseOutputMessage.model_validate(commentary),
+                    ),
+                    _Obj(
+                        type="response.output_item.done",
+                        output_index=2,
+                        item=ResponseFunctionToolCall.model_validate(function_call),
+                    ),
+                    completed,
+                ]
+            ),
+            _stream_mock([completed]),
+        ]
     )
+    monkeypatch.setattr("openai.AsyncOpenAI", lambda **_kwargs: client)
+    adapter = OpenAIResponsesAdapter()
+    request = request_obj(api_key="unused", model="gpt-5.4")
+    events = [event async for event in adapter.stream_turn(request)]
 
-    input_items = adapter._build_request_payload(request)["input"]
-
-    assert [item["type"] for item in input_items] == [
-        "reasoning",
-        "message",
-        "function_call",
-        "function_call_output",
+    store = SessionStore(data_dir=tmp_path)
+    await store.append_message("session", _final_message(events))
+    await store.append_message(
+        "session",
+        {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "call_1", "output": "file contents", "is_error": False}],
+        },
+    )
+    history = await store.load_messages("session")
+    assistant = history[0]
+    assert assistant["role"] == "assistant"
+    assert assistant["content"] == [
+        {"type": "thinking", "text": "", "meta": {"native": {"item_id": "rs_1", "status": "completed"}}},
+        {"type": "text", "text": "Checking the file."},
+        {
+            "type": "tool_use",
+            "id": "call_1",
+            "name": "read",
+            "input": {"path": "x.py"},
+            "meta": {"native": {"item_id": "fc_1", "status": "completed"}},
+        },
     ]
-    assert input_items[0]["encrypted_content"] == "enc_1"
-    assert input_items[1]["content"][0]["text"] == "Checking the file."
-    assert input_items[1]["phase"] == "commentary"
-    assert input_items[2]["call_id"] == "call_1"
-    assert input_items[2]["arguments"] == '{"path": "x.py"}'
-    assert input_items[3] == {"type": "function_call_output", "call_id": "call_1", "output": "file contents"}
+    stored_items = assistant["meta"]["native"]["output_items"]
+    assert stored_items == [reasoning, commentary, function_call]
+    assert stored_items[2]["async"] is False
+
+    _ = [event async for event in adapter.stream_turn(replace(request, messages=history))]
+
+    request_call = client.responses.create.await_args
+    assert request_call is not None
+    replay_items = request_call.kwargs["input"]
+    # Replay drops statuses and non-reasoning item IDs, but keeps the call ID.
+    assert replay_items == [
+        {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "enc_1"},
+        {
+            "type": "message",
+            "role": "assistant",
+            "phase": "commentary",
+            "content": [{"type": "output_text", "text": "Checking the file.", "annotations": []}],
+        },
+        {"type": "function_call", "call_id": "call_1", "name": "read", "arguments": '{"path": "x.py"}', "async": False},
+        {"type": "function_call_output", "call_id": "call_1", "output": "file contents"},
+    ]
+    assert replay_items[2]["async"] is False
 
 
 def test_openai_responses_serializes_tool_result_images(tmp_path) -> None:
@@ -614,32 +651,6 @@ def test_responses_build_stateless_request_payload() -> None:
     assert payload["max_output_tokens"] == request.max_tokens
     assert not {"max_tokens", "max_completion_tokens", "messages"} & payload.keys()
     assert payload["reasoning"] == {"effort": "high", "summary": "auto"}
-
-
-def test_responses_preserve_wire_fields_through_json_replay() -> None:
-    adapter = OpenAIResponsesAdapter()
-    item = ResponseReasoningItem(id="rs_1", type="reasoning", summary=[], encrypted_content="opaque")
-    assert "content" not in item.model_fields_set
-    assert item.model_dump()["content"] is None
-    message = adapter._convert_final_response(_Obj(id="resp_1", model="m", status="completed", output=[item]))
-    message = json.loads(json.dumps(message))
-
-    stored_item = message["meta"]["native"]["output_items"][0]
-    assert stored_item == item.model_dump(exclude_unset=True)
-    payload = adapter._build_request_payload(request_obj(model="m", messages=[message]))
-    assert payload["input"] == [stored_item]
-
-
-def test_responses_persist_aliased_fields_under_wire_names() -> None:
-    adapter = OpenAIResponsesAdapter()
-    item = ResponseFunctionToolCall.model_validate(
-        {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "read", "arguments": "{}", "async": False}
-    )
-    message = adapter._convert_final_response(_Obj(id="resp_1", model="m", status="completed", output=[item]))
-
-    stored_item = message["meta"]["native"]["output_items"][0]
-    assert stored_item["async"] is False
-    assert "async_" not in stored_item
 
 
 def test_xai_preserves_optional_tool_parameters() -> None:
@@ -850,39 +861,6 @@ async def test_openai_responses_handles_incomplete_stream(monkeypatch: pytest.Mo
     block = message["content"][0]
     assert block["type"] == "tool_use"
     assert block["input"] == {"path": "pyproject.toml"}
-
-
-def test_openai_responses_uses_stream_output_items_when_final_output_is_empty() -> None:
-    adapter = OpenAIResponsesAdapter()
-    response = _Obj(
-        id="resp_123",
-        model="gpt-5.4",
-        status="completed",
-        usage=_Obj(input_tokens=10, output_tokens=5),
-        output=[],
-    )
-
-    message = adapter._convert_final_response(
-        response,
-        output_items=[
-            _Obj(type="message", content=[_Obj(type="output_text", text="hello world", annotations=[])]),
-            _Obj(
-                type="function_call",
-                id="fc_1",
-                call_id="call_1",
-                name="read",
-                arguments='{"path":"pyproject.toml"}',
-                status="completed",
-            ),
-        ],
-    )
-
-    assert message["role"] == "assistant"
-    assert message["content"][0] == {"type": "text", "text": "hello world"}
-    assert message["content"][1]["type"] == "tool_use"
-    assert message["content"][1]["id"] == "call_1"
-    assert message["content"][1]["input"] == {"path": "pyproject.toml"}
-    assert message["content"][1]["meta"] == {"native": {"item_id": "fc_1", "status": "completed"}}
 
 
 def test_openai_responses_preserves_invalid_tool_arguments() -> None:
@@ -2678,8 +2656,7 @@ async def test_openai_chat_normalizes_usage_details(monkeypatch: pytest.MonkeyPa
                 completion_tokens=80,
                 completion_tokens_details=_Obj(reasoning_tokens=60),
                 total_tokens=1_080,
-                # A non-OpenRouter `cost` extension has unknown semantics and
-                # must not surface as a request cost (the exact match below proves it).
+                # A non-OpenRouter `cost` extension has unknown semantics.
                 cost=0.0123,
             ),
             choices=[_Obj(finish_reason="stop", delta=_Obj(content="done", tool_calls=[]))],
@@ -2690,14 +2667,16 @@ async def test_openai_chat_normalizes_usage_details(monkeypatch: pytest.MonkeyPa
 
     events = [event async for event in OpenAIChatAdapter().stream_turn(request_obj(api_key="k", model="m"))]
 
-    assert _final_message(events)["meta"]["stop_reason"] == "stop"
-    assert _final_message(events)["meta"]["usage"] == {
+    meta = _final_message(events)["meta"]
+    assert meta["stop_reason"] == "stop"
+    assert meta["usage"] == {
         "total_tokens": 1_080,
         "input_tokens": 1_000,
         "cache_read_tokens": 700,
         "output_tokens": 80,
         "reasoning_tokens": 60,
     }
+    assert "cost" not in meta
 
 
 async def test_deepseek_falls_back_to_its_cache_hit_extension_field(monkeypatch: pytest.MonkeyPatch) -> None:

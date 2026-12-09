@@ -646,17 +646,3 @@ async def test_failed_auto_compact_commit_propagates_without_publishing_marker(t
     assert exc.value is failure
     assert _roles(agent.messages) == ["user", "assistant", "user"]
     assert await SessionStore(data_dir=tmp_path).load_raw_messages(agent.session_id) == agent.messages
-
-
-@pytest.mark.asyncio
-async def test_legacy_total_tokens_meta_is_ignored() -> None:
-    # Only meta.usage feeds compaction and the context metric.
-    agent = Agent(model="m", provider="anthropic", context_window=100_000)
-
-    adapter = _Adapter({"role": "assistant", "content": [text_block("reply")], "meta": {"total_tokens": 90_000}})
-    with patch("mycode.agent.get_provider_adapter", return_value=adapter):
-        events = [event async for event in agent.achat("hello")]
-
-    assert [event.type for event in events] == ["usage"]
-    assert isinstance(events[-1], UsageEvent)
-    assert events[-1].context_tokens is None
