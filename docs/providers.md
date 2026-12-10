@@ -87,6 +87,7 @@ DeepSeek and Z.AI pin the legacy name via `max_tokens_field`. Generic `openai_ch
 - Default models: `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`
 - `supports_reasoning_effort`: true
 - Always sends `thinking: {type: "adaptive", display: "summarized"}`
+- Claude 5.1 and later tie each thinking block to everything before it. After compaction or a changed tool set or system prompt, a request can fail that check with a 400, so requests ask the API to drop those blocks instead (`block_binding.prefix_mismatch_behavior: "drop_block"`, beta `thinking-binding-controls-2026-08-01`)
 - Sends explicit values unchanged through `output_config.effort`
 - Replays same-model native `thinking` and `redacted_thinking` unchanged; thinking blocks without a native payload are dropped
 - Adds ephemeral `cache_control` to system prompt block and last user content block
@@ -256,7 +257,7 @@ Native replay state (signatures, encrypted reasoning, provider extras) is valid 
 
 Upstream behavior references:
 
-- Anthropic [preserved thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking): another provider's turn goes back as `text` and `tool_use`; between Claude models thinking may be sent unchanged, which mycode does not do yet.
+- Anthropic [preserved thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking): another provider's turn goes back as `text` and `tool_use`; between Claude models thinking may be sent unchanged, which mycode does not do yet. [Prefix checks](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks): what a thinking block is tied to and `prefix_mismatch_behavior`.
 - DeepSeek [thinking mode](https://api-docs.deepseek.com/guides/thinking_mode): a request with tools must pass back `reasoning_content` for every earlier turn.
 - Gemini [thought signatures](https://ai.google.dev/gemini-api/docs/generate-content/thought-signatures): replay signatures in their original parts; use the documented dummy signature for transferred tool traces.
 - OpenAI [reasoning](https://developers.openai.com/api/docs/guides/reasoning#preserve-reasoning-without-stored-responses): stateless Responses requests replay the complete native output items. [Prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching): reusable instructions go in the first `developer` message of `input`.

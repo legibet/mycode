@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import AsyncIterator
 from typing import Any, cast, override
 
@@ -282,6 +283,25 @@ class AnthropicAdapter(AnthropicLikeAdapter):
     # Current Claude models return empty thinking text by default; "summarized"
     # asks the API to return a readable summary of the model's reasoning.
     thinking = {"type": "adaptive", "display": "summarized"}
+
+    @override
+    def _build_request_payload(self, request: ProviderRequest) -> dict[str, Any]:
+        payload = super()._build_request_payload(request)
+        if _has_preserved_thinking(request.model):
+            # These models tie each thinking block to the system prompt, tools
+            # and earlier messages before it. Compaction or a changed tool set
+            # breaks that tie, and by default the request can fail with a 400;
+            # drop_block drops those blocks instead.
+            payload["thinking"] = payload["thinking"] | {"block_binding": {"prefix_mismatch_behavior": "drop_block"}}
+            payload["extra_headers"] = {"anthropic-beta": "thinking-binding-controls-2026-08-01"}
+        return payload
+
+
+def _has_preserved_thinking(model: str) -> bool:
+    """Return whether ``model`` is a Claude model from 5.1 on, the first with preserved thinking."""
+
+    match = re.search(r"claude-[a-z]+-(\d+)(?:[-.](\d{1,2}))?(?!\d)", model)
+    return match is not None and (int(match[1]), int(match[2] or 0)) >= (5, 1)
 
 
 class MoonshotAIAdapter(AnthropicLikeAdapter):

@@ -504,6 +504,38 @@ async def test_anthropic_like_adapters_set_thinking_and_reasoning_effort(
 
 
 @pytest.mark.parametrize(
+    ("model", "binds"),
+    [
+        ("claude-fable-5-2", True),
+        ("claude-fable-5-1", True),
+        ("claude-fable-5", False),
+        ("claude-opus-5-5", True),
+        ("claude-haiku-5-5-20261001", True),
+        ("claude-opus-5", False),
+        ("claude-haiku-4-5-20251001", False),
+    ],
+)
+async def test_anthropic_drops_thinking_that_fails_the_prefix_check_on_models_with_preserved_thinking(
+    monkeypatch: pytest.MonkeyPatch, model: str, binds: bool
+) -> None:
+    _, sent = await _stream_turn(monkeypatch, AnthropicAdapter(), _request(model=model))
+
+    assert ("block_binding" in sent["thinking"]) is binds
+    if binds:
+        assert sent["thinking"]["block_binding"] == {"prefix_mismatch_behavior": "drop_block"}
+        assert sent["extra_headers"] == {"anthropic-beta": "thinking-binding-controls-2026-08-01"}
+    else:
+        assert "extra_headers" not in sent
+
+
+async def test_anthropic_compatible_providers_never_bind_thinking(monkeypatch: pytest.MonkeyPatch) -> None:
+    _, sent = await _stream_turn(monkeypatch, MoonshotAIAdapter(), _request(model="claude-opus-5-5"))
+
+    assert "thinking" not in sent
+    assert "extra_headers" not in sent
+
+
+@pytest.mark.parametrize(
     ("error_type", "retryable"),
     [("overloaded_error", True), ("invalid_request_error", False)],
 )
