@@ -562,7 +562,7 @@ Every event also carries `seq: int` for reconnect support. The web UI uses `afte
 - `aclose()` cancels unfinished runs, awaits their cleanup, and releases cached state, then closes the MCP connections
 - Finished runs pruned after 300 seconds (`FINISHED_RUN_TTL_SECONDS`)
 - `snapshot_session()` returns reconnect data for active runs: the history through the run's last committed user message, the buffered events after it, pending steers and queue, and current cost. The run records its commits through `achat(on_persist=...)`; a steer or queued message joins the history at its `user_message` event, the point clients start its segment from
-- A chat run keeps a queue of messages. When `achat()` completes normally, the run takes the queue; if it is not empty and no stop was requested, it merges the items, records the merged turn in the catalog, and calls `achat()` again on the same agent, until the queue is empty
+- A chat run keeps a queue of messages. When `achat()` completes normally, the run takes the queue; if it is not empty and no stop was requested, it merges the items, records the merged turn in the catalog, and calls `achat()` again on the same agent, until the queue is empty. A stop that lands while the turn is recorded ends the run before that call
 - `user_message` for the merged message is emitted at the first event of that call, since `achat()` commits its user message before yielding anything; a failed commit surfaces as `error` with no `user_message`
 - The final take and leaving the session's active slot happen together, so no enqueue is accepted and then dropped
 - A cancelled or failed run drops its queue; the SDK discards pending steers. The client still holds those items and restores them

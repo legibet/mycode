@@ -705,7 +705,9 @@ async def test_enqueue_is_refused_once_the_run_has_finished(monkeypatch: pytest.
     assert not await manager.enqueue(state, _input("late", "q1"))
 
 
-async def test_stop_between_queued_turns_drops_the_rest_of_the_queue(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_stop_while_a_queued_turn_is_recorded_ends_the_run_before_that_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     adapter = _ScriptedAdapter(hold=0)
     _use_adapter(monkeypatch, adapter)
     manager = RunManager()
@@ -713,7 +715,7 @@ async def test_stop_between_queued_turns_drops_the_rest_of_the_queue(monkeypatch
     release_record = asyncio.Event()
 
     async def record_queued_turn(message: ConversationMessage) -> None:
-        # The run is between turns: the agent has no operation a stop could reach.
+        # The run has taken the queue but not started the turn's agent operation.
         if not recording.is_set():
             recording.set()
             await release_record.wait()
@@ -739,9 +741,9 @@ async def test_stop_between_queued_turns_drops_the_rest_of_the_queue(monkeypatch
     await _wait_for_run_task(manager, state.id)
 
     assert state.status == "cancelled"
-    assert [text_block("b")] not in [request.messages[-1]["content"] for request in adapter.requests]
-    announced = [event["message"]["meta"]["input_ids"] for event in state.events if event["type"] == "user_message"]
-    assert ["q2"] not in announced
+    # Only the first turn reached the provider; neither queued message was announced.
+    assert len(adapter.requests) == 1
+    assert [event["type"] for event in state.events if event["type"] == "user_message"] == []
 
 
 async def test_enqueue_is_refused_while_a_stop_winds_down_and_the_queue_is_dropped(

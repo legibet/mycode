@@ -616,8 +616,8 @@ class RunManager:
                         # One turn, no queue; the run stays active until its outcome is saved.
                         break
                     # Stop requests and enqueue() run on this loop, so they land
-                    # either before this hold or once the next achat() has its
-                    # run: a stop after the take still ends the queued turn.
+                    # before this hold, while the taken turn is recorded below,
+                    # or once the next achat() has its run; each ends the run.
                     async with self._lock:
                         queued, state.queue = state.queue, []
                         # A stop drops the queue; the client restores its items.
@@ -637,6 +637,9 @@ class RunManager:
                     # an item removed from the queue first never touches the catalog.
                     if state.on_queued_turn is not None:
                         await state.on_queued_turn(message)
+                        # The agent had no operation for this stop to cancel.
+                        if state.cancel_requested:
+                            break
         except asyncio.CancelledError:
             # Manual compaction and external task cancellation both end the run.
             cancelled = True
