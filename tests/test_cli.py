@@ -14,6 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
+import click
 import pytest
 import uvicorn
 from typer.testing import CliRunner
@@ -342,8 +343,10 @@ def test_cli_rejects_non_positive_max_turns() -> None:
 
     assert result.exit_code == 2
     assert result.stdout == ""
-    assert "--max-turns" in result.stderr
-    assert "greater than or equal to 1" in result.stderr
+    # Typer forces colored output when GITHUB_ACTIONS is set, which splits option names with ANSI codes.
+    stderr = click.unstyle(result.stderr)
+    assert "--max-turns" in stderr
+    assert "greater than or equal to 1" in stderr
 
 
 def test_web_dev_enables_backend_reload(monkeypatch: pytest.MonkeyPatch) -> None:
