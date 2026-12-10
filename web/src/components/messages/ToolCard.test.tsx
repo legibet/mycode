@@ -66,7 +66,7 @@ describe("ToolCard background bash", () => {
     expect(screen.queryByText(/Started in background/)).toBeNull();
   });
 
-  it("streams a running command's log only while open, resuming after the bytes read", async () => {
+  it("streams a running command's log once opened, resuming after the bytes read", async () => {
     vi.useFakeTimers();
     const advanceTimers = vi.advanceTimersByTime.bind(vi);
     // RTL's asyncWrapper checks globalThis.jest to drain its 0ms timer under fake timers.

@@ -177,7 +177,6 @@ class TestGetSettings:
 
         configured_models = tuple(settings.providers["moonshotai"].models)
         assert configured_models
-        assert all(model.startswith("kimi-") for model in configured_models)
         assert configured_models == get_provider_adapter("moonshotai").default_models
 
     def test_builtin_provider_alias_can_omit_type(

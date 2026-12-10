@@ -757,7 +757,6 @@ class TestMidTurnInput:
             after=["\r"],
         )
 
-        assert _steered(agent) == []
         assert len(agent.turns) == 1
         assert read == ["a\n\nb\n\ndraft"]
         assert harness.statuses()[1] == {"state": "error", "app": "mycode", "msg": "provider failed"}

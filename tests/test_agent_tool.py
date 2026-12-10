@@ -880,10 +880,16 @@ class TestModelSelection:
 
 
 class TestChildSetup:
-    async def test_a_readonly_child_in_deny_mode_has_its_writes_denied(
+    async def test_a_readonly_child_keeps_the_parents_deny_mode_and_never_asks(
         self, tmp_path: Path, provider: _Provider
     ) -> None:
-        parent = _parent(tmp_path, permission=PermissionConfig(level="yolo", mode="deny"))
+        reviewed: list[ToolReviewRequest] = []
+
+        async def review(request: ToolReviewRequest) -> ToolReviewDecision:
+            reviewed.append(request)
+            return "allow"
+
+        parent = _parent(tmp_path, permission=PermissionConfig(level="yolo", mode="deny"), review=review)
         provider.script(
             "child_a",
             _assistant(
@@ -897,6 +903,7 @@ class TestChildSetup:
         result = await _call_tool(parent, "call_e", permission="readonly")
 
         assert result.output.startswith("nothing changed")
+        assert reviewed == []
         results = _host(parent).children.load_messages_sync("child_a")[2]["content"]
         outputs = [block["output"] for block in results if block["type"] == "tool_result"]
         assert outputs[0] == "error: permission denied: write call needs level safe, this agent allows readonly"

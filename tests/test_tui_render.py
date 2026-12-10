@@ -28,7 +28,6 @@ from mycode import (
 )
 from mycode.messages import ConversationMessage, TextBlock, text_block
 from mycode_cli.sessions import SessionTotals
-from mycode_cli.tui import render as render_module
 from mycode_cli.tui.render import TurnRenderer, agent_transcript, history_preview, job_lines
 from mycode_cli.tui.theme import ERROR, ERROR_MARKER, MUTED, PENDING_MARKER, THINKING_SYMBOL, TOOL_MARKER
 
@@ -258,6 +257,7 @@ class TestTurnRenderer:
 
         async def main() -> None:
             turn = asyncio.create_task(renderer.render(cast(Any, agent), "hi"))
+            # The first call is the last branch until the second starts.
             await harness.wait_for(lambda: "└ Bash  rg TODO" in harness.text())
             second_started.set()
             await turn
@@ -265,8 +265,6 @@ class TestTurnRenderer:
         await harness.terminal.run(main)
 
         rendered = harness.text()
-        # The first call is the last branch until the second starts.
-        assert "└ Bash  rg TODO" in rendered
         assert f"{TOOL_MARKER} Python  Count the TODOs\n  ├ Bash  rg TODO\n  └ Read  a.py\n" in rendered
         assert "(no output)" not in rendered
 
@@ -306,10 +304,7 @@ class TestTurnRenderer:
 
         assert expected in rendered
 
-    async def test_streamed_markdown_is_printed_once_in_order(
-        self, harness: TerminalHarness, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(render_module, "_TEXT_TICK_SECONDS", 0)
+    async def test_streamed_markdown_is_printed_once_in_order(self, harness: TerminalHarness) -> None:
         paragraphs = [f"Paragraph {index} has a few words in it." for index in range(30)]
         head = "# Title\n\n" + "\n\n".join(paragraphs) + "\n\n"
         tail = "```py\n" + "\n".join(f"value_{index} = {index}" for index in range(40)) + "\n```\n"

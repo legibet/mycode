@@ -207,12 +207,9 @@ describe("TranscriptDialog", () => {
   });
 
   it("shows a running child's elapsed time and stops its background job", async () => {
-    vi.useFakeTimers();
+    vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-11-06T10:01:05Z"));
-    const advanceTimers = vi.advanceTimersByTime.bind(vi);
-    // RTL's asyncWrapper checks globalThis.jest to drain its 0ms timer under fake timers.
-    vi.stubGlobal("jest", { advanceTimersByTime: advanceTimers });
-    const user = userEvent.setup({ advanceTimers });
+    const user = userEvent.setup();
     const stream = openStream();
     mockFetch({
       [CHILD_URL]: childSnapshot({ active_run: run }),
@@ -231,8 +228,7 @@ describe("TranscriptDialog", () => {
       ],
     });
 
-    await act(() => vi.advanceTimersByTimeAsync(0));
-    expect(screen.getByText("running · 1m 5s")).toBeInTheDocument();
+    expect(await screen.findByText("running · 1m 5s")).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "Stop" }));
     expect(onStopJob).toHaveBeenCalledWith("job-r");
@@ -240,7 +236,7 @@ describe("TranscriptDialog", () => {
   });
 
   it("times the turn from its opening message, not from a message steered into it", async () => {
-    vi.useFakeTimers();
+    vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-11-06T10:01:05Z"));
     const stream = openStream();
     mockFetch({
@@ -264,8 +260,7 @@ describe("TranscriptDialog", () => {
     });
     renderDialog(childTranscript);
 
-    await act(() => vi.advanceTimersByTimeAsync(0));
-    expect(screen.getByText("running · 1m 5s")).toBeInTheDocument();
+    expect(await screen.findByText("running · 1m 5s")).toBeInTheDocument();
     stream.end();
   });
 
@@ -398,6 +393,15 @@ describe("TranscriptDialog", () => {
     await act(async () => answer(childSnapshot({ active_run: run })));
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("closes from its header", async () => {
+    const user = userEvent.setup();
+    mockFetch({ [CHILD_URL]: childSnapshot({}) });
+    const { onClose } = renderDialog(childTranscript);
+
+    await user.click(screen.getByRole("button", { name: "Close" }));
+    expect(onClose).toHaveBeenCalled();
   });
 
   it("answers the parent's permission request inside the dialog, without closing it", async () => {

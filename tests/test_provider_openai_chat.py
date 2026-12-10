@@ -464,3 +464,65 @@ async def test_openrouter_stores_the_charged_cost(monkeypatch: pytest.MonkeyPatc
     # Usage accounting is on by default at OpenRouter; no opt-in is sent.
     assert "extra_body" not in sent
     assert _final_message(events)["meta"]["cost"] == {"total": 0.0123}
+
+
+async def test_deepseek_tool_turn_round_trips_calls_results_and_reasoning_marker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter = DeepSeekAdapter()
+
+    def _tool_delta(index: int, call_id: str | None, name: str | None, arguments: str) -> _Obj:
+        return _Obj(index=index, id=call_id, function=_Obj(name=name, arguments=arguments))
+
+    def _chunk(*tool_calls: _Obj, reasoning: str | None = None, finish_reason: str | None = None) -> _Obj:
+        delta = _Obj(content=None, tool_calls=list(tool_calls), reasoning_content=reasoning)
+        return _Obj(id="response-1", usage=None, choices=[_Obj(finish_reason=finish_reason, delta=delta)])
+
+    # Each call's arguments arrive in pieces, keyed by index; only the first piece has the id and name.
+    chunks = [
+        _chunk(reasoning=""),
+        _chunk(_tool_delta(0, "call_1", "read", '{"pa')),
+        _chunk(_tool_delta(1, "call_2", "bash", '{"command": "ls"}')),
+        _chunk(_tool_delta(0, None, None, 'th": "x.py"}'), finish_reason="tool_calls"),
+    ]
+    first_events, _ = await _stream_turn(monkeypatch, adapter, _request(model="deepseek-flash"), chunks=chunks)
+    assistant = _final_message(first_events)
+
+    assert [block for block in assistant["content"] if block["type"] == "tool_use"] == [
+        {"type": "tool_use", "id": "call_1", "name": "read", "input": {"path": "x.py"}},
+        {"type": "tool_use", "id": "call_2", "name": "bash", "input": {"command": "ls"}},
+    ]
+
+    history: list[ConversationMessage] = [
+        {"role": "user", "content": [{"type": "text", "text": "build it"}]},
+        assistant,
+        {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "call_1", "output": "contents of x.py", "is_error": False},
+                {"type": "tool_result", "tool_use_id": "call_2", "output": "x.py", "is_error": False},
+            ],
+        },
+        {
+            "role": "user",
+            "content": [{"type": "text", "text": "use sqlite"}],
+            "meta": {"steer": True, "input_ids": ["c1"]},
+        },
+    ]
+    _, sent = await _stream_turn(monkeypatch, adapter, _request(model="deepseek-flash", messages=history))
+
+    assert sent["messages"] == [
+        {"role": "user", "content": "build it"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "read", "arguments": '{"path": "x.py"}'}},
+                {"id": "call_2", "type": "function", "function": {"name": "bash", "arguments": '{"command": "ls"}'}},
+            ],
+            "reasoning_content": None,
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "contents of x.py"},
+        {"role": "tool", "tool_call_id": "call_2", "content": "x.py"},
+        {"role": "user", "content": "use sqlite"},
+    ]

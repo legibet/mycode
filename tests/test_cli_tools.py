@@ -294,7 +294,7 @@ class TestEdit:
             ),
             pytest.param(
                 "test.txt",
-                [{"oldText": "apple", "newText": "apple"}],
+                [{"oldText": "pear", "newText": "pear"}],
                 "error: oldText and newText are identical",
                 id="no-op",
             ),
@@ -310,12 +310,12 @@ class TestEdit:
         self, tmp_path: Path, path: str, edits: list[dict[str, str]], expected: str
     ) -> None:
         test_file = tmp_path / "test.txt"
-        test_file.write_text("apple apple apple")
+        test_file.write_text("apple apple apple pear")
 
         result = await _call(_ctx(tmp_path), "edit", {"path": path, "edits": edits})
 
         assert result == ToolExecutionResult(output=expected, is_error=True)
-        assert test_file.read_text() == "apple apple apple"
+        assert test_file.read_text() == "apple apple apple pear"
         assert list(tmp_path.iterdir()) == [test_file]
 
     async def test_edit_not_found_includes_closest_hint(self, tmp_path: Path) -> None:

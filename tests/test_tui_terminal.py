@@ -322,12 +322,10 @@ async def test_pending_lines_appear_above_the_input_while_busy(harness: Terminal
     async def main() -> None:
         terminal.set_pending([Text("steer use sqlite"), Text("queued run the tests")])
         with terminal.running(on_cancel=lambda: None, on_submit=lambda _text, _queue: True):
+            # Above the input.
             await harness.wait_for(lambda: "steer use sqlite\r\nqueued run the tests\r\n❯" in harness.text())
 
     await terminal.run(main)
-
-    # Above the input.
-    assert "steer use sqlite\r\nqueued run the tests\r\n❯" in harness.text()
 
 
 async def test_commit_redraws_the_new_tail_in_the_same_write(harness: TerminalHarness) -> None:

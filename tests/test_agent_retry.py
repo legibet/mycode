@@ -123,7 +123,6 @@ async def test_transient_failures_retry_until_success(tmp_path: Path) -> None:
     with (
         patch("mycode.agent.get_provider_adapter", return_value=adapter),
         patch("mycode.agent.asyncio.sleep", side_effect=fake_sleep),
-        patch("mycode.agent.random.random", return_value=0.5),
     ):
         events = await _collect(agent)
 
@@ -134,8 +133,9 @@ async def test_transient_failures_retry_until_success(tmp_path: Path) -> None:
     assert retries[0].message == "overloaded"
     assert retries[0].delay_seconds == 0.01
     assert retries[1].reason == "connection_error"
-    assert retries[1].delay_seconds == 0.875
-    assert sleeps == [0.01, 0.875]
+    # Second backoff: 0.5s doubled once, lowered by jitter.
+    assert 0.5 <= retries[1].delay_seconds <= 1.0
+    assert sleeps == [0.01, pytest.approx(retries[1].delay_seconds, abs=0.001)]
     assert adapter.attempts == 3
     assert any(event.type == "text" and event.delta == "recovered" for event in events)
     assert not any(event.type == "error" for event in events)

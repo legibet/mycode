@@ -19,9 +19,9 @@ from fastapi import FastAPI
 from starlette.testclient import TestClient
 from starlette.types import Message
 
-from mycode import tool
+from mycode import ToolContext, ToolExecutionResult, tool
 from mycode.compact import build_marker
-from mycode.messages import ConversationMessage, build_message, text_block, tool_use_block
+from mycode.messages import ConversationMessage, ToolUseBlock, build_message, text_block, tool_use_block
 from mycode.providers import get_provider_adapter, list_supported_providers
 from mycode.providers.base import MessageDone, ProviderError, ProviderRequest, ProviderStreamEvent, TextDelta
 from mycode_cli.attachments import MAX_PDF_PAGES
@@ -819,6 +819,327 @@ def test_run_stream_resumes_after_seq_omits_retries_and_404s_unknown_run(
     assert after_all == []
 
 
+# Reconnect snapshots
+
+
+async def test_session_snapshot_replays_pending_events_in_their_live_shape(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = resolve_mycode_home()
+    home.mkdir(parents=True)
+    (home / "config.json").write_text(json.dumps({"permission": {"level": "yolo"}}))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    holding = asyncio.Event()
+    release = asyncio.Event()
+
+    @tool
+    def look(path: str) -> ToolExecutionResult:
+        """Return an image."""
+        return ToolExecutionResult(
+            output=f"looked at {path}",
+            content=[{"type": "image", "data": "aGk=", "mime_type": "image/png"}],
+        )
+
+    @tool
+    async def hold() -> str:
+        """Pause before the tool results commit."""
+        holding.set()
+        await release.wait()
+        return "held"
+
+    monkeypatch.setattr("mycode_cli.runtime.DEFAULT_TOOLS", (*DEFAULT_TOOLS, look, hold))
+    look_call: ToolUseBlock = {
+        "type": "tool_use",
+        "id": "call-1",
+        "name": "look",
+        "input": {"path": "shot.png"},
+        "meta": {"native": {"signature": "sig"}},
+    }
+    adapter = _CaptureAdapter(
+        build_message(
+            "assistant",
+            [look_call, tool_use_block(tool_id="call-2", name="hold", input={})],
+            meta={"stop_reason": "tool_use"},
+        ),
+        build_message("assistant", [text_block("done")]),
+    )
+    monkeypatch.setattr("mycode.agent.get_provider_adapter", lambda _provider: adapter)
+
+    app = create_api_app()
+    async with (
+        app.router.lifespan_context(app),
+        httpx2.AsyncClient(transport=httpx2.ASGITransport(app), base_url="http://test") as client,
+    ):
+        chat = await client.post(
+            "/api/chat",
+            json={
+                "session_id": "s1",
+                "cwd": str(tmp_path),
+                "provider": "anthropic",
+                "model": "claude-sonnet-4-6",
+                "message": "look",
+            },
+        )
+        assert chat.status_code == 200, chat.text
+        run_id = chat.json()["run"]["id"]
+        await asyncio.wait_for(holding.wait(), 2)
+        session = (await client.get("/api/sessions/s1")).json()
+        release.set()
+        live, done = _parse_sse((await client.get(f"/api/runs/{run_id}/stream")).text)
+
+    pending = session["pending_events"]
+    assert pending == [
+        {
+            "seq": 1,
+            "type": "usage",
+            "context_window": 1_000_000,
+            "model": "claude-sonnet-4-6",
+            "turn_usage": {},
+            "turn_duration_ms": pending[0]["turn_duration_ms"],
+        },
+        {"seq": 2, "type": "tool_start", "tool_call": {"id": "call-1", "name": "look", "input": {"path": "shot.png"}}},
+        {"seq": 3, "type": "tool_done", "tool_use_id": "call-1", "output": "looked at shot.png", "is_error": False},
+        {"seq": 4, "type": "tool_start", "tool_call": {"id": "call-2", "name": "hold", "input": {}}},
+    ]
+    assert done
+    assert live[: len(pending)] == pending
+
+
+async def test_session_snapshot_drops_live_output_only_of_the_finished_nested_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = resolve_mycode_home()
+    home.mkdir(parents=True)
+    (home / "config.json").write_text(json.dumps({"permission": {"level": "yolo"}}))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    # Each tool waits until the stream shows its last output, so no two outputs merge.
+    shown = {"printed\n": asyncio.Event(), "chunk1\n": asyncio.Event(), "chunk2\n": asyncio.Event()}
+    holding = asyncio.Event()
+    release = asyncio.Event()
+
+    @tool(streams_output=True)
+    async def inner(ctx: ToolContext[Any]) -> str:
+        """Emit two live output chunks before completing."""
+        assert ctx.emit is not None
+        ctx.emit("chunk1\n")
+        await shown["chunk1\n"].wait()
+        ctx.emit("chunk2\n")
+        await shown["chunk2\n"].wait()
+        return "nested"
+
+    @tool(streams_output=True)
+    async def outer(ctx: ToolContext[Any]) -> str:
+        """Emit output, call inner, then pause."""
+        assert ctx.emit is not None
+        ctx.emit("printed\n")
+        await shown["printed\n"].wait()
+        await ctx.acall(inner, {})
+        holding.set()
+        await release.wait()
+        return "done"
+
+    monkeypatch.setattr("mycode_cli.runtime.DEFAULT_TOOLS", (*DEFAULT_TOOLS, outer, inner))
+    adapter = _CaptureAdapter(
+        build_message(
+            "assistant", [tool_use_block(tool_id="p1", name="outer", input={})], meta={"stop_reason": "tool_use"}
+        ),
+        build_message("assistant", [text_block("ok")]),
+    )
+    monkeypatch.setattr("mycode.agent.get_provider_adapter", lambda _provider: adapter)
+
+    app = create_api_app()
+    async with (
+        app.router.lifespan_context(app),
+        httpx2.AsyncClient(transport=httpx2.ASGITransport(app), base_url="http://test") as client,
+    ):
+        chat = await client.post(
+            "/api/chat",
+            json={"session_id": "s1", "cwd": str(tmp_path), "provider": "anthropic", "message": "run"},
+        )
+        assert chat.status_code == 200, chat.text
+        async with _LiveSSEStream(app, f"/api/runs/{chat.json()['run']['id']}/stream") as stream:
+            for output, event in shown.items():
+                shown_output, _ = await stream.wait_for_event("tool_output")
+                assert shown_output["output"] == output
+                event.set()
+            await asyncio.wait_for(holding.wait(), 2)
+            session = (await client.get("/api/sessions/s1")).json()
+            release.set()
+            await stream.drain_events()
+
+    # The outputs of p1/1 at seq 5 and 6 went with its tool_done (seq 7);
+    # the outer tool's own live output at seq 3 stays buffered.
+    assert session["pending_events"][1:] == [
+        {"seq": 2, "type": "tool_start", "tool_call": {"id": "p1", "name": "outer", "input": {}}},
+        {"seq": 3, "type": "tool_output", "tool_use_id": "p1", "output": "printed\n"},
+        {
+            "seq": 4,
+            "type": "tool_start",
+            "tool_call": {"id": "p1/1", "name": "inner", "input": {}},
+            "parent_tool_use_id": "p1",
+        },
+        {
+            "seq": 7,
+            "type": "tool_done",
+            "tool_use_id": "p1/1",
+            "output": "nested",
+            "is_error": False,
+            "parent_tool_use_id": "p1",
+        },
+    ]
+
+
+async def test_session_snapshot_reports_evicted_output_as_a_seq_gap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("mycode_cli.server.run_manager.RUN_TOOL_OUTPUT_BUFFER_BYTES", 10)
+    home = resolve_mycode_home()
+    home.mkdir(parents=True)
+    (home / "config.json").write_text(json.dumps({"permission": {"level": "yolo"}}))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    first_shown = asyncio.Event()
+    holding = asyncio.Event()
+    release = asyncio.Event()
+
+    @tool(streams_output=True)
+    async def emit_twice(ctx: ToolContext[Any]) -> str:
+        """Emit two 8-byte chunks exceeding the 10-byte cap."""
+        assert ctx.emit is not None
+        ctx.emit("a" * 8)
+        await first_shown.wait()
+        ctx.emit("b" * 8)
+        holding.set()
+        await release.wait()
+        return "final"
+
+    monkeypatch.setattr("mycode_cli.runtime.DEFAULT_TOOLS", (*DEFAULT_TOOLS, emit_twice))
+    adapter = _CaptureAdapter(
+        build_message(
+            "assistant",
+            [tool_use_block(tool_id="call-1", name="emit_twice", input={})],
+            meta={"stop_reason": "tool_use"},
+        ),
+        build_message("assistant", [text_block("ok")]),
+    )
+    monkeypatch.setattr("mycode.agent.get_provider_adapter", lambda _provider: adapter)
+
+    app = create_api_app()
+    async with (
+        app.router.lifespan_context(app),
+        httpx2.AsyncClient(transport=httpx2.ASGITransport(app), base_url="http://test") as client,
+    ):
+        chat = await client.post(
+            "/api/chat",
+            json={"session_id": "s1", "cwd": str(tmp_path), "provider": "anthropic", "message": "run"},
+        )
+        assert chat.status_code == 200, chat.text
+        async with _LiveSSEStream(app, f"/api/runs/{chat.json()['run']['id']}/stream") as stream:
+            first, _ = await stream.wait_for_event("tool_output")
+            assert first["output"] == "a" * 8
+            first_shown.set()
+            second, _ = await stream.wait_for_event("tool_output")
+            assert second["output"] == "b" * 8
+            await asyncio.wait_for(holding.wait(), 2)
+            session = (await client.get("/api/sessions/s1")).json()
+            release.set()
+            await stream.drain_events()
+
+    assert session["pending_events"] == [{"seq": 4, "type": "tool_output", "tool_use_id": "call-1", "output": "b" * 8}]
+
+
+async def test_session_snapshot_history_ends_at_the_last_committed_user_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("mycode_cli.server.run_manager.RUN_EVENT_BUFFER_SIZE", 2)
+    home = resolve_mycode_home()
+    home.mkdir(parents=True)
+    (home / "config.json").write_text(json.dumps({"permission": {"level": "yolo"}}))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    store = SessionStore(data_dir=resolve_sessions_dir())
+    await store.create_session("s1", cwd=str(tmp_path))
+    await store.append_message("s1", build_message("user", [text_block("earlier")]))
+    await store.append_message("s1", build_message("assistant", [text_block("answer")]))
+    paused = asyncio.Event()
+    resume = asyncio.Event()
+
+    @tool
+    def step() -> str:
+        """Simple tool."""
+        return "ok"
+
+    class _PausingAdapter:
+        """Step 1 calls ``step``; steps 2 and 3 stream one delta, then pause."""
+
+        def __init__(self) -> None:
+            self.steps = 0
+
+        async def stream_turn(self, request: ProviderRequest) -> AsyncIterator[ProviderStreamEvent]:
+            del request
+            self.steps += 1
+            if self.steps == 1:
+                yield TextDelta("a")
+                yield MessageDone(
+                    build_message(
+                        "assistant",
+                        [text_block("a"), tool_use_block(tool_id="call-1", name="step", input={})],
+                        meta={"stop_reason": "tool_use"},
+                    )
+                )
+                return
+            text = "b" if self.steps == 2 else "c"
+            yield TextDelta(text)
+            paused.set()
+            await resume.wait()
+            resume.clear()
+            yield MessageDone(build_message("assistant", [text_block(text)]))
+
+    monkeypatch.setattr("mycode_cli.runtime.DEFAULT_TOOLS", (*DEFAULT_TOOLS, step))
+    adapter = _PausingAdapter()
+    monkeypatch.setattr("mycode.agent.get_provider_adapter", lambda _provider: adapter)
+
+    app = create_api_app()
+    async with (
+        app.router.lifespan_context(app),
+        httpx2.AsyncClient(transport=httpx2.ASGITransport(app), base_url="http://test") as client,
+    ):
+        chat = await client.post(
+            "/api/chat",
+            json={"session_id": "s1", "cwd": str(tmp_path), "provider": "anthropic", "message": "run"},
+        )
+        assert chat.status_code == 200, chat.text
+        run_id = chat.json()["run"]["id"]
+
+        await asyncio.wait_for(paused.wait(), 2)
+        paused.clear()
+        during_step = (await client.get("/api/sessions/s1")).json()
+        steer = await client.post(f"/api/runs/{run_id}/steer", json={"message": "now", "input_id": "s1"})
+        assert steer.status_code == 200, steer.text
+        resume.set()
+
+        await asyncio.wait_for(paused.wait(), 2)
+        after_steer = (await client.get("/api/sessions/s1")).json()
+        resume.set()
+        _, done = _parse_sse((await client.get(f"/api/runs/{run_id}/stream")).text)
+
+    # Step 1 events were evicted (buffer size 2); history covers them through
+    # the tool result, and only the current step's events replay onto it.
+    messages = during_step["messages"]
+    assert [message["role"] for message in messages] == ["user", "assistant", "user", "assistant", "user"]
+    assert messages[2]["content"][-1] == text_block("run")
+    assert messages[3]["content"] == [text_block("a"), tool_use_block(tool_id="call-1", name="step", input={})]
+    assert messages[4]["content"] == [
+        {"type": "tool_result", "tool_use_id": "call-1", "output": "ok", "is_error": False}
+    ]
+    assert during_step["pending_events"] == [{"seq": 5, "type": "text", "delta": "b"}]
+
+    # The steer enters history with its user_message event, so reconnects replay from there.
+    steered = after_steer["messages"][-1]
+    assert (steered["role"], steered["content"]) == ("user", [text_block("now")])
+    assert (steered["meta"]["steer"], steered["meta"]["input_ids"]) == (True, ["s1"])
+    assert after_steer["pending_events"] == [{"seq": 9, "type": "text", "delta": "c"}]
+    assert done
+
+
 # Steers and queue
 
 
@@ -1012,6 +1333,60 @@ async def test_queued_turns_reach_the_catalog_only_when_the_run_takes_them(
     assert before is not None
     assert after is not None
     assert after["updated_at"] > before["updated_at"]
+
+
+async def test_session_lists_a_queued_message_until_its_turn_is_announced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    started = [asyncio.Event(), asyncio.Event()]
+    release = [asyncio.Event(), asyncio.Event()]
+
+    class _TwoGatedAdapter:
+        """Each of the two turns waits for its release before streaming."""
+
+        def __init__(self) -> None:
+            self.turns = 0
+
+        async def stream_turn(self, request: ProviderRequest) -> AsyncIterator[ProviderStreamEvent]:
+            del request
+            turn = self.turns
+            self.turns += 1
+            started[turn].set()
+            await release[turn].wait()
+            yield TextDelta(f"reply{turn + 1}")
+            yield MessageDone(build_message("assistant", [text_block(f"reply{turn + 1}")]))
+
+    adapter = _TwoGatedAdapter()
+    monkeypatch.setattr("mycode.agent.get_provider_adapter", lambda _provider: adapter)
+    app = create_api_app()
+    async with (
+        app.router.lifespan_context(app),
+        httpx2.AsyncClient(transport=httpx2.ASGITransport(app), base_url="http://test") as client,
+    ):
+        chat = await client.post(
+            "/api/chat",
+            json={"session_id": "s1", "cwd": str(tmp_path), "provider": "anthropic", "message": "first"},
+        )
+        assert chat.status_code == 200, chat.text
+        run_id = chat.json()["run"]["id"]
+        await asyncio.wait_for(started[0].wait(), 2)
+        queued = await client.post("/api/sessions/s1/queue", json={"message": "a", "input_id": "q1"})
+        assert queued.status_code == 200, queued.text
+        release[0].set()
+
+        # The queued turn has committed its message, but the provider has yielded no event yet.
+        await asyncio.wait_for(started[1].wait(), 2)
+        session = (await client.get("/api/sessions/s1")).json()
+        removed = await client.delete("/api/sessions/s1/queue/q1")
+        release[1].set()
+        events, done = _parse_sse((await client.get(f"/api/runs/{run_id}/stream")).text)
+
+    assert session["pending"]["queue"] == [{"role": "user", "content": [text_block("a")], "meta": {"input_id": "q1"}}]
+    assert [event["type"] for event in session["pending_events"]] == ["text", "usage"]
+    assert removed.status_code == 404
+    assert done
+    assert [event["type"] for event in events] == ["text", "usage", "user_message", "text", "usage"]
 
 
 async def test_steers_and_queue_are_delivered_and_persisted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -805,7 +805,7 @@ describe("useChat", () => {
     expect(loadActiveSession("/workspace/a")).toBe("");
   });
 
-  it("replays pending permission requests and clears them on decide", async () => {
+  it("replays a pending permission request and keeps it through decide until permission_resolved", async () => {
     const live = openStream();
     let decideAttempts = 0;
     const fetchMock = mockFetch({

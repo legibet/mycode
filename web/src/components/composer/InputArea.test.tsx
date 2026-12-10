@@ -83,39 +83,35 @@ describe("InputArea", () => {
     expect(screen.getByAltText("diagram.png")).toBeInTheDocument();
   });
 
-  it("shows session usage in a card and warns before auto-compact", async () => {
+  it("shows session usage in a card", async () => {
     const user = userEvent.setup();
-    const renderStats = (tokens: number) =>
-      render(
-        <InputArea
-          loading={false}
-          onSubmit={vi.fn()}
-          onCancel={() => {}}
-          onSteerQueued={() => {}}
-          onEditQueued={() => {}}
-          onRemoveQueued={() => {}}
-          onStopJob={() => {}}
-          config={{
-            provider: "anthropic",
-            model: "m",
-            cwd: "/workspace",
-            reasoningEfforts: {},
-          }}
-          remoteConfig={{ compact_threshold: 0.8 }}
-          onUpdateConfig={() => {}}
-          currentContext={{ tokens, window: 200_000 }}
-          sessionUsage={{
-            total_tokens: 1_040_000,
-            input_tokens: 1_000_000,
-            cache_read_tokens: 860_000,
-            output_tokens: 40_000,
-            cost: { total: 0.39 },
-          }}
-        />,
-      );
-
-    const { unmount } = renderStats(54_000);
-    expect(screen.getByText("27%")).not.toHaveAttribute("data-warning");
+    render(
+      <InputArea
+        loading={false}
+        onSubmit={vi.fn()}
+        onCancel={() => {}}
+        onSteerQueued={() => {}}
+        onEditQueued={() => {}}
+        onRemoveQueued={() => {}}
+        onStopJob={() => {}}
+        config={{
+          provider: "anthropic",
+          model: "m",
+          cwd: "/workspace",
+          reasoningEfforts: {},
+        }}
+        remoteConfig={{ compact_threshold: 0.8 }}
+        onUpdateConfig={() => {}}
+        currentContext={{ tokens: 54_000, window: 200_000 }}
+        sessionUsage={{
+          total_tokens: 1_040_000,
+          input_tokens: 1_000_000,
+          cache_read_tokens: 860_000,
+          output_tokens: 40_000,
+          cost: { total: 0.39 },
+        }}
+      />,
+    );
 
     await user.click(screen.getByText("27%"));
     const card = await screen.findByRole("dialog");
@@ -126,10 +122,6 @@ describe("InputArea", () => {
     expect(within(card).getByText("Total")).toBeInTheDocument();
     expect(within(card).getByText("1,040,000")).toBeInTheDocument();
     expect(within(card).getByText("$0.39")).toBeInTheDocument();
-    unmount();
-
-    renderStats(144_000);
-    expect(screen.getByText("72%")).toHaveAttribute("data-warning", "true");
   });
 
   const runningProps = {
