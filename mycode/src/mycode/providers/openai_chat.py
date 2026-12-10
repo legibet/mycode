@@ -394,9 +394,18 @@ class OpenRouterAdapter(OpenAIChatAdapter):
 
     @override
     def _build_provider_payload_overrides(self, request: ProviderRequest) -> dict[str, Any]:
+        extra_body: dict[str, Any] = {}
         if request.reasoning_effort:
-            return {"extra_body": {"reasoning": {"effort": request.reasoning_effort}}}
-        return {}
+            extra_body["reasoning"] = {"effort": request.reasoning_effort}
+        # Routes every request of a session to the same upstream, keeping its cache warm.
+        if request.session_id:
+            extra_body["session_id"] = request.session_id
+        # Claude caches only when asked; top-level cache_control moves the
+        # breakpoint to the last cacheable block as the conversation grows.
+        # "~anthropic/..." ids are OpenRouter's latest-in-family aliases.
+        if request.model.removeprefix("~").startswith("anthropic/"):
+            extra_body["cache_control"] = {"type": "ephemeral"}
+        return {"extra_body": extra_body} if extra_body else {}
 
 
 def _join_thinking(thinking_blocks: list[ThinkingBlock]) -> str:

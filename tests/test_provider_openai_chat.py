@@ -626,3 +626,33 @@ async def test_deepseek_tool_turn_round_trips_calls_results_and_empty_reasoning_
         {"role": "tool", "tool_call_id": "call_2", "content": "x.py"},
         {"role": "user", "content": "use sqlite"},
     ]
+
+
+@pytest.mark.parametrize(
+    ("model", "expected_extra_body"),
+    [
+        pytest.param(
+            "anthropic/claude-sonnet-4.6",
+            {"session_id": "session-1", "cache_control": {"type": "ephemeral"}},
+            id="anthropic",
+        ),
+        pytest.param(
+            "~anthropic/claude-sonnet-latest",
+            {"session_id": "session-1", "cache_control": {"type": "ephemeral"}},
+            id="anthropic-latest-alias",
+        ),
+        pytest.param("openai/gpt-5.6", {"session_id": "session-1"}, id="non-anthropic"),
+    ],
+)
+async def test_openrouter_sends_session_id_and_caches_anthropic_models(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    expected_extra_body: dict[str, Any],
+) -> None:
+    _, sent = await _stream_turn(
+        monkeypatch,
+        OpenRouterAdapter(),
+        _request(model=model, session_id="session-1"),
+    )
+
+    assert sent["extra_body"] == expected_extra_body

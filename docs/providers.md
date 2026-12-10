@@ -212,6 +212,8 @@ DeepSeek and Z.AI pin the legacy name via `max_tokens_field`. Generic `openai_ch
 - `supports_reasoning_effort`: true (forwarded through `extra_body.reasoning.effort`)
 - `auto_discoverable`: true
 - Replays same-model `reasoning_details` unchanged
+- Sends the session id as top-level `session_id`, so the session sticks to one upstream and its cache
+- For `anthropic/` models sends top-level `cache_control: {type: "ephemeral"}`: Claude caches only when asked
 - Same image format as `openai_chat`
 - Same PDF format as `openai_chat`
 
@@ -260,5 +262,6 @@ Upstream behavior references:
 - OpenAI [reasoning](https://developers.openai.com/api/docs/guides/reasoning#preserve-reasoning-without-stored-responses): stateless Responses requests replay the complete native output items. [Prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching): reusable instructions go in the first `developer` message of `input`.
 - OpenAI Chat/SDK: additive response fields are allowed by the [API compatibility policy](https://developers.openai.com/api/reference/overview#backwards-compatibility), and the official Python SDK exposes undocumented response properties through [`model_extra`](https://github.com/openai/openai-python#undocumented-request-params).
 - xAI: [stateless Responses and encrypted reasoning](https://docs.x.ai/developers/model-capabilities/text/generate-text), [cache routing](https://docs.x.ai/developers/advanced-api-usage/prompt-caching/maximizing-cache-hits), [tool schemas](https://docs.x.ai/developers/model-capabilities/text/structured-outputs), and [request cost tracking](https://docs.x.ai/developers/cost-tracking).
+- OpenRouter: [prompt caching](https://openrouter.ai/docs/guides/best-practices/prompt-caching) recommends top-level `cache_control` for multi-turn Claude conversations and takes `session_id` as the sticky routing key.
 - OpenRouter: [reasoning tokens](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens#preserving-reasoning) can be returned and replayed as `reasoning`, `reasoning_content`, or structured `reasoning_details`; streamed `reasoning_details` chunks must be concatenated in order and replayed unmodified.
 - Z.AI: [preserved/interleaved thinking](https://docs.z.ai/guides/capabilities/thinking-mode#preserved-thinking) requires returning historical `reasoning_content` unmodified when `clear_thinking: false` is used.
