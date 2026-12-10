@@ -302,54 +302,56 @@ async def test_google_closes_sdk_clients_with_agent_owned_timeout_and_retries(
     assert client.aio.async_closed is True
 
 
-async def test_google_gemini_replays_foreign_thinking_as_plain_model_text(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _, sent = await _stream_turn(
-        monkeypatch,
-        GoogleGeminiAdapter(),
-        _request(
-            messages=[
-                {"role": "user", "content": [{"type": "text", "text": "double 21"}]},
-                {
-                    "role": "assistant",
-                    "content": [
-                        {"type": "thinking", "text": "Need the tool first."},
-                        {"type": "text", "text": "I will inspect the file."},
-                        {"type": "tool_use", "id": "call_1", "name": "read", "input": {"path": "x.py"}},
-                    ],
-                    "meta": {"provider": "anthropic", "model": "claude-sonnet-4-6"},
-                },
-                {
-                    "role": "user",
-                    "content": [{"type": "tool_result", "tool_use_id": "call_1", "output": "42", "is_error": False}],
-                },
-            ]
+@pytest.mark.parametrize(
+    ("assistant_content", "source_meta"),
+    [
+        pytest.param(
+            [
+                {"type": "thinking", "text": "Need the tool result first."},
+                {"type": "tool_use", "id": "call_1", "name": "read", "input": {}},
+            ],
+            {"provider": "anthropic", "model": "claude-sonnet-4-6"},
+            id="other-provider",
         ),
-    )
-
-    assert sent["contents"] == [
-        {"role": "user", "parts": [{"text": "double 21"}]},
-        {
-            "role": "model",
-            "parts": [
-                {"text": "Need the tool first."},
-                {"text": "I will inspect the file."},
+        pytest.param(
+            [
                 {
-                    "function_call": {"id": "call_1", "name": "read", "args": {"path": "x.py"}},
-                    "thought_signature": "skip_thought_signature_validator",
+                    "type": "thinking",
+                    "text": "Need the tool result first.",
+                    "meta": {
+                        "native": {
+                            "part": {
+                                "text": "Need the tool result first.",
+                                "thought": True,
+                                "thought_signature": "old-thinking-signature",
+                            }
+                        }
+                    },
+                },
+                {
+                    "type": "tool_use",
+                    "id": "call_1",
+                    "name": "read",
+                    "input": {},
+                    "meta": {
+                        "native": {
+                            "part": {
+                                "function_call": {"id": "call_1", "name": "read", "args": {}},
+                                "thought_signature": "old-tool-signature",
+                            }
+                        }
+                    },
                 },
             ],
-        },
-        {
-            "role": "user",
-            "parts": [{"function_response": {"id": "call_1", "name": "read", "response": {"result": "42"}}}],
-        },
-    ]
-
-
-async def test_google_gemini_replaces_native_signatures_after_model_switch(
+            {"provider": "google", "model": "gemini-3.1-pro-preview"},
+            id="same-provider-other-model",
+        ),
+    ],
+)
+async def test_google_gemini_drops_foreign_thinking_and_signs_tool_calls_with_dummy_signature(
     monkeypatch: pytest.MonkeyPatch,
+    assistant_content: list[dict[str, Any]],
+    source_meta: dict[str, Any],
 ) -> None:
     _, sent = await _stream_turn(
         monkeypatch,
@@ -357,39 +359,7 @@ async def test_google_gemini_replaces_native_signatures_after_model_switch(
         _request(
             model="gemini-3.6-flash",
             messages=[
-                {
-                    "role": "assistant",
-                    "content": [
-                        {
-                            "type": "thinking",
-                            "text": "Need the tool result first.",
-                            "meta": {
-                                "native": {
-                                    "part": {
-                                        "text": "Need the tool result first.",
-                                        "thought": True,
-                                        "thought_signature": "old-thinking-signature",
-                                    }
-                                }
-                            },
-                        },
-                        {
-                            "type": "tool_use",
-                            "id": "call_1",
-                            "name": "read",
-                            "input": {},
-                            "meta": {
-                                "native": {
-                                    "part": {
-                                        "function_call": {"id": "call_1", "name": "read", "args": {}},
-                                        "thought_signature": "old-tool-signature",
-                                    }
-                                }
-                            },
-                        },
-                    ],
-                    "meta": {"provider": "google", "model": "gemini-3.1-pro-preview"},
-                },
+                {"role": "assistant", "content": assistant_content, "meta": source_meta},
                 {
                     "role": "user",
                     "content": [{"type": "tool_result", "tool_use_id": "call_1", "output": "done", "is_error": False}],
@@ -402,7 +372,6 @@ async def test_google_gemini_replaces_native_signatures_after_model_switch(
         {
             "role": "model",
             "parts": [
-                {"text": "Need the tool result first."},
                 {
                     "function_call": {"id": "call_1", "name": "read", "args": {}},
                     "thought_signature": "skip_thought_signature_validator",

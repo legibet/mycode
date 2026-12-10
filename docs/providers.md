@@ -21,6 +21,7 @@ class ProviderAdapter(ABC):
 `prepare_messages()` converts canonical session history to provider-safe wire format. The base implementation in `base.py` handles:
 
 - Stripping error/cancelled assistant turns
+- Dropping thinking and native replay state from another model's assistant turns
 - Projecting tool call IDs (some providers restrict charset/length)
 - Replacing replay images with a short text notice when `request.supports_image_input` is false
 - Replacing replay PDFs with a short text notice when `request.supports_pdf_input` is false
@@ -177,11 +178,7 @@ DeepSeek and Z.AI pin the legacy name via `max_tokens_field`. Generic `openai_ch
 - Forwards any explicit effort through the standard top-level `reasoning_effort`; `None` leaves it unset
 - `auto_discoverable`: false (base class only, not used directly)
 - Intended for third-party OpenAI-compatible providers when Responses API is unavailable
-- Preserves same-model reasoning extensions from SDK extras:
-  - `reasoning` replays as `reasoning`
-  - `reasoning_content` replays as `reasoning_content`, including empty field markers
-  - `reasoning_details` replays as `reasoning_details`
-- Empty provider-native reasoning blocks are retained for replay even when no reasoning text was shown to the user
+- Reads reasoning from the non-standard `reasoning_content`, `reasoning`, `reasoning_text`, and `reasoning_details` fields, and replays same-model reasoning in the field it arrived in
 - Sends `stream_options: {include_usage: true}`
 - Images serialize as `image_url` parts with data URLs
 - PDFs serialize as `file` parts with base64 data URLs
@@ -194,7 +191,7 @@ DeepSeek and Z.AI pin the legacy name via `max_tokens_field`. Generic `openai_ch
 - Default models: `deepseek-flash`, `deepseek-v4-pro`
 - `supports_reasoning_effort`: true; `none` sends `thinking: {type: "disabled"}`, while other explicit values pass through unchanged with thinking enabled
 - `auto_discoverable`: true
-- Same-model `reasoning_content` is replayed on later requests, including empty markers after tool turns
+- Every replayed assistant message carries `reasoning_content`, `""` when it has none: in thinking mode a request with tools fails with 400 without it
 
 ### `zai` — `openai_chat.py`
 
@@ -214,8 +211,7 @@ DeepSeek and Z.AI pin the legacy name via `max_tokens_field`. Generic `openai_ch
 - Default models: `openrouter/auto`
 - `supports_reasoning_effort`: true (forwarded through `extra_body.reasoning.effort`)
 - `auto_discoverable`: true
-- Replays `reasoning_details` unchanged across OpenRouter models
-- Accepts `reasoning` and `reasoning_content`; foreign readable thinking uses `reasoning`
+- Replays same-model `reasoning_details` unchanged
 - Same image format as `openai_chat`
 - Same PDF format as `openai_chat`
 
@@ -250,18 +246,16 @@ Before serialization, replay history is normalized:
 
 1. Skip assistant messages with `stop_reason` in `{error, cancelled}`
 2. Project tool call IDs to provider-safe format (only Anthropic-like adapters override this)
-3. Preserve native reasoning data only when the source provider and selected model match the target
-4. Replay readable foreign or different-model thinking as assistant text and drop opaque native state
-5. Replace unsupported replay images and PDFs with short text notices
-6. Insert synthetic error tool results when pending tool calls would otherwise make replay invalid
+3. Replace unsupported replay images and PDFs with short text notices
+4. Insert synthetic error tool results when pending tool calls would otherwise make replay invalid
+5. Drop thinking and native replay state from assistant messages of another provider or model
 
-OpenRouter is the documented exception: its `reasoning_details` remains portable across models within OpenRouter, and readable foreign thinking uses OpenRouter's normalized `reasoning` field.
-
-For OpenAI-compatible chat providers, empty `thinking` blocks with `block.meta.native` are intentionally preserved. Some providers require a reasoning field to be returned even when its value is empty or null.
+Native replay state (signatures, encrypted reasoning, provider extras) is valid only for the model that produced it, OpenRouter included. Another model's thinking is dropped rather than replayed as text, which the new model would read as part of its own reply. Its text and tool calls stay; adapters add what their endpoint requires (Gemini's dummy thought signature, DeepSeek's empty `reasoning_content`).
 
 Upstream behavior references:
 
-- Anthropic [thinking](https://platform.claude.com/docs/en/build-with-claude/thinking): replay native blocks unchanged and strip them when switching models.
+- Anthropic [preserved thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking): another provider's turn goes back as `text` and `tool_use`; between Claude models thinking may be sent unchanged, which mycode does not do yet.
+- DeepSeek [thinking mode](https://api-docs.deepseek.com/guides/thinking_mode): a request with tools must pass back `reasoning_content` for every earlier turn.
 - Gemini [thought signatures](https://ai.google.dev/gemini-api/docs/generate-content/thought-signatures): replay signatures in their original parts; use the documented dummy signature for transferred tool traces.
 - OpenAI [reasoning](https://developers.openai.com/api/docs/guides/reasoning#preserve-reasoning-without-stored-responses): stateless Responses requests replay the complete native output items. [Prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching): reusable instructions go in the first `developer` message of `input`.
 - OpenAI Chat/SDK: additive response fields are allowed by the [API compatibility policy](https://developers.openai.com/api/reference/overview#backwards-compatibility), and the official Python SDK exposes undocumented response properties through [`model_extra`](https://github.com/openai/openai-python#undocumented-request-params).

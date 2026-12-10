@@ -24,7 +24,6 @@ from mycode.messages import (
     ConversationMessage,
     ImageBlock,
     TextBlock,
-    ThinkingBlock,
     ToolResultBlock,
     build_message,
     text_block,
@@ -261,17 +260,20 @@ class ProviderAdapter(ABC):
         used_tool_call_ids: set[str] = set()
 
         for message in repaired_messages:
-            portable_replay = message["role"] == "assistant" and not self._can_replay_native_history(message, request)
+            meta = message.get("meta", {})
+            # Native replay state (signatures, encrypted reasoning, provider extras)
+            # is valid only for the model that produced it.
+            foreign = message["role"] == "assistant" and (
+                meta.get("provider") != self.provider_id or meta.get("model") != request.model
+            )
             projected_blocks: list[ContentBlock] = []
             for block in message["content"]:
-                if portable_replay:
+                if foreign:
+                    # Another model's thinking is dropped: replayed as text, the new
+                    # model reads it as part of its own visible reply.
                     if block["type"] == "thinking":
-                        projected_thinking = self._project_incompatible_thinking(block)
-                        if projected_thinking is None:
-                            continue
-                        block = projected_thinking
-                    else:
-                        block = _without_native_meta(block)
+                        continue
+                    block = _without_native_meta(block)
 
                 if block["type"] == "tool_use":
                     tool_use_id = block["id"]
@@ -284,23 +286,14 @@ class ProviderAdapter(ABC):
 
                 projected_blocks.append(block)
 
+            if not projected_blocks:
+                continue
             message["content"] = projected_blocks
-            if portable_replay:
+            if foreign:
                 message = _without_native_meta(message)
             prepared_messages.append(message)
 
         return prepared_messages
-
-    def _can_replay_native_history(self, message: ConversationMessage, request: ProviderRequest) -> bool:
-        """Return whether provider-native history is valid for the target model."""
-
-        meta = message.get("meta", {})
-        return meta.get("provider") == self.provider_id and meta.get("model") == request.model
-
-    def _project_incompatible_thinking(self, block: ThinkingBlock) -> ContentBlock | None:
-        """Keep readable thinking without replaying incompatible native state."""
-
-        return text_block(block["text"]) if block["text"] else None
 
     def project_tool_call_id(self, tool_call_id: str, used_tool_call_ids: set[str]) -> str:
         """Project one canonical tool call ID into a provider-safe ID.

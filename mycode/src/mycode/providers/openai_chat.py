@@ -37,11 +37,16 @@ from mycode.providers.base import (
 from mycode.tools import ToolDefinition
 from mycode.usage import build_usage
 
+# Assistant message fields that carry plain reasoning text, in the order the
+# stream prefers them when an upstream sends more than one.
+_REASONING_FIELDS = ("reasoning_content", "reasoning", "reasoning_text")
+
 
 @dataclass
 class _ChatToolCallState:
     """Accumulate one streamed tool call from chat-completions deltas."""
 
+    index: int | None = None
     tool_id: str | None = None
     name: str = ""
     arguments_parts: list[str] = field(default_factory=list)
@@ -80,7 +85,7 @@ class OpenAIChatAdapter(ProviderAdapter):
 
         api_key = self.require_api_key(request.api_key)
 
-        tool_calls: dict[int, _ChatToolCallState] = {}
+        tool_calls: list[_ChatToolCallState] = []
         text_parts: list[str] = []
         thinking_parts: list[str] = []
         thinking_native_meta: dict[str, Any] = {}
@@ -130,10 +135,7 @@ class OpenAIChatAdapter(ProviderAdapter):
                             yield TextDelta(delta.content)
 
                         for tool_call in delta.tool_calls or []:
-                            index = tool_call.index or 0
-                            if index not in tool_calls:
-                                tool_calls[index] = _ChatToolCallState()
-                            state = tool_calls[index]
+                            state = _tool_call_state(tool_calls, tool_call)
                             if tool_call.id:
                                 state.tool_id = tool_call.id
                             function = tool_call.function
@@ -157,8 +159,7 @@ class OpenAIChatAdapter(ProviderAdapter):
         if text_parts:
             blocks.append(text_block("".join(text_parts)))
 
-        for index in sorted(tool_calls):
-            state = tool_calls[index]
+        for state in tool_calls:
             tool_input, invalid_meta = parse_tool_call_input("".join(state.arguments_parts))
             blocks.append(
                 tool_use_block(
@@ -251,9 +252,13 @@ class OpenAIChatAdapter(ProviderAdapter):
             )
             return payload_messages
 
-        payload: dict[str, Any] = {"role": "assistant", "content": "\n".join(texts)}
-
         tool_use_blocks = [block for block in blocks if block["type"] == "tool_use"]
+        # Endpoints reject an assistant message with neither content nor tool
+        # calls, such as a reply cut off while it was still reasoning.
+        if not texts and not tool_use_blocks:
+            return []
+
+        payload: dict[str, Any] = {"role": "assistant", "content": "\n".join(texts)}
         if tool_use_blocks:
             payload["tool_calls"] = [
                 {
@@ -263,31 +268,23 @@ class OpenAIChatAdapter(ProviderAdapter):
                 }
                 for block in tool_use_blocks
             ]
-
-        thinking_blocks = [block for block in blocks if block["type"] == "thinking"]
-        if thinking_blocks:
-            payload.update(self._serialize_reasoning(thinking_blocks))
-
+        payload.update(self._serialize_reasoning([block for block in blocks if block["type"] == "thinking"]))
         return [payload]
 
     def _serialize_reasoning(self, thinking_blocks: list[ThinkingBlock]) -> dict[str, Any]:
-        """Replay canonical thinking through the provider's reasoning field.
+        """Replay same-model reasoning in the field it streamed in.
 
-        When the source provider did not record a native field name, default to
-        `reasoning_content`, which is the common reasoning slot used by the
-        OpenAI-compatible thinking providers we support.
+        Thinking from other models never gets here; ``prepare_messages()`` drops it.
         """
 
-        thinking_text = _join_thinking(thinking_blocks)
+        if not thinking_blocks:
+            return {}
         native_meta = get_native_meta(thinking_blocks[0])
-        reasoning_field = native_meta.get("reasoning_field")
-        if reasoning_field == "reasoning_details":
-            return {"reasoning_details": native_meta.get("reasoning_details") or []}
-        if reasoning_field == "reasoning":
-            return {"reasoning": thinking_text or None}
-        if reasoning_field == "reasoning_content":
-            return {"reasoning_content": thinking_text or None}
-        return {"reasoning_content": thinking_text} if thinking_text else {}
+        if details := native_meta.get("reasoning_details"):
+            return {"reasoning_details": details}
+        if reasoning_field := native_meta.get("reasoning_field"):
+            return {reasoning_field: _join_thinking(thinking_blocks)}
+        return {}
 
     def _consume_reasoning_delta(
         self,
@@ -295,42 +292,25 @@ class OpenAIChatAdapter(ProviderAdapter):
         native_meta: dict[str, Any],
         delta: Any,
     ) -> str:
-        # Third-party providers surface reasoning through non-standard extras.
-        # We check both the delta root and model_extra to cover both patterns.
-        # Known fields: reasoning, reasoning_content, reasoning_details.
-        values: dict[str, Any] = {}
-        for source in (delta, getattr(delta, "model_extra", None) or {}):
-            for name in ("reasoning", "reasoning_content", "reasoning_details"):
-                if name in values:
-                    continue
-                if isinstance(source, dict):
-                    if name not in source:
-                        continue
-                    values[name] = source[name]
-                    continue
-                value = getattr(source, name, None)
-                if value is not None:
-                    values[name] = value
+        """Collect one delta's reasoning: text for display, fields for replay.
 
-        raw_details = dump_model(values.get("reasoning_details"))
-        details = [item for item in raw_details if isinstance(item, dict)] if isinstance(raw_details, list) else None
-        if details:
-            stored_details = native_meta.setdefault("reasoning_details", [])
-            stored_details.extend(details)
-            native_meta["reasoning_field"] = "reasoning_details"
-        elif native_meta.get("reasoning_field") != "reasoning_details":
-            for name in ("reasoning", "reasoning_content"):
-                if name in values:
-                    native_meta["reasoning_field"] = name
-                    break
+        Upstreams put reasoning in non-standard fields, sometimes the same text
+        in more than one; the first field with text is the one replayed.
+        """
 
         text = ""
-        for name in ("reasoning", "reasoning_content"):
-            value = values.get(name)
-            if isinstance(value, str):
+        for name in _REASONING_FIELDS:
+            value = getattr(delta, name, None)
+            if isinstance(value, str) and value:
+                native_meta.setdefault("reasoning_field", name)
                 text = value
                 break
-        if not text and details:
+
+        raw_details = dump_model(getattr(delta, "reasoning_details", None))
+        details = [item for item in raw_details if isinstance(item, dict)] if isinstance(raw_details, list) else []
+        for detail in details:
+            _append_reasoning_detail(native_meta.setdefault("reasoning_details", []), detail)
+        if not text:
             text = "".join(str(item.get("text") or item.get("summary") or "") for item in details)
 
         if text:
@@ -367,6 +347,13 @@ class DeepSeekAdapter(OpenAIChatAdapter):
                 "extra_body": {"thinking": {"type": "enabled"}},
             }
         return {}
+
+    @override
+    def _serialize_reasoning(self, thinking_blocks: list[ThinkingBlock]) -> dict[str, Any]:
+        # In thinking mode a request with tools must pass reasoning_content back
+        # for every earlier assistant turn, or DeepSeek returns 400. Replies from
+        # another model or from a turn with thinking disabled get "".
+        return {"reasoning_content": _join_thinking(thinking_blocks)}
 
 
 class ZAIAdapter(OpenAIChatAdapter):
@@ -406,22 +393,6 @@ class OpenRouterAdapter(OpenAIChatAdapter):
     supports_reasoning_effort = True
 
     @override
-    def _can_replay_native_history(self, message: ConversationMessage, request: ProviderRequest) -> bool:
-        return message.get("meta", {}).get("provider") == self.provider_id
-
-    @override
-    def _project_incompatible_thinking(self, block: ThinkingBlock) -> ThinkingBlock | None:
-        return thinking_block(block["text"]) if block["text"] else None
-
-    @override
-    def _serialize_reasoning(self, thinking_blocks: list[ThinkingBlock]) -> dict[str, Any]:
-        if get_native_meta(thinking_blocks[0]):
-            return super()._serialize_reasoning(thinking_blocks)
-
-        thinking_text = _join_thinking(thinking_blocks)
-        return {"reasoning": thinking_text} if thinking_text else {}
-
-    @override
     def _build_provider_payload_overrides(self, request: ProviderRequest) -> dict[str, Any]:
         if request.reasoning_effort:
             return {"extra_body": {"reasoning": {"effort": request.reasoning_effort}}}
@@ -430,6 +401,61 @@ class OpenRouterAdapter(OpenAIChatAdapter):
 
 def _join_thinking(thinking_blocks: list[ThinkingBlock]) -> str:
     return "\n".join(block["text"] for block in thinking_blocks if block["text"])
+
+
+def _tool_call_state(tool_calls: list[_ChatToolCallState], delta: Any) -> _ChatToolCallState:
+    """Return the accumulated call that one streamed tool-call delta belongs to.
+
+    Deltas are matched by index, then by id: some compatible upstreams omit
+    the index, or send it only after the id. A delta with neither continues
+    the latest call.
+    """
+
+    index = getattr(delta, "index", None)
+    tool_id = getattr(delta, "id", None)
+    state = next((state for state in tool_calls if index is not None and state.index == index), None) or next(
+        (state for state in tool_calls if tool_id and state.tool_id == tool_id), None
+    )
+    if state is None:
+        if index is None and not tool_id and tool_calls:
+            return tool_calls[-1]
+        state = _ChatToolCallState()
+        tool_calls.append(state)
+    if state.index is None:
+        state.index = index
+    return state
+
+
+def _append_reasoning_detail(details: list[dict[str, Any]], detail: dict[str, Any]) -> None:
+    """Merge one streamed ``reasoning_details`` entry into the accumulated list.
+
+    OpenRouter streams an entry in pieces: consecutive text or summary pieces
+    of one entry merge into it. A piece starts a new entry when its id or index
+    differs, or when the text entry before it is already signed: a signature
+    closes the block it signs. Encrypted entries never merge. A signature-only
+    text piece has no text.
+    """
+
+    kind = detail.get("type")
+    key = {"reasoning.text": "text", "reasoning.summary": "summary"}.get(kind)
+    last = details[-1] if details else None
+    if (
+        key is not None
+        and last is not None
+        and last.get("type") == kind
+        and not last.get("signature")
+        and all(last.get(name) is None or detail.get(name) in (None, last[name]) for name in ("id", "index"))
+    ):
+        last[key] = (last.get(key) or "") + (detail.get(key) or "")
+        # Later pieces fill what earlier ones lacked, e.g. the final signature.
+        for name, value in detail.items():
+            if value is not None and last.get(name) is None:
+                last[name] = value
+        return
+    entry = dict(detail)
+    if key is not None:
+        entry[key] = entry.get(key) or ""
+    details.append(entry)
 
 
 def _media_content_part(block: ContentBlock) -> dict[str, Any] | None:

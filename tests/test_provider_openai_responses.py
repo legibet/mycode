@@ -344,7 +344,7 @@ async def test_openai_responses_falls_back_to_completed_response_output(monkeypa
     ]
 
 
-async def test_openai_responses_replays_foreign_thinking_as_assistant_text(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_openai_responses_drops_foreign_thinking(monkeypatch: pytest.MonkeyPatch) -> None:
     _, sent = await _stream_turn(
         monkeypatch,
         OpenAIResponsesAdapter(),
@@ -373,7 +373,7 @@ async def test_openai_responses_replays_foreign_thinking_as_assistant_text(monke
         {
             "type": "message",
             "role": "assistant",
-            "content": [{"type": "output_text", "text": "Need the tool first.\nI will inspect the file."}],
+            "content": [{"type": "output_text", "text": "I will inspect the file."}],
         },
         {"type": "function_call", "call_id": "call_1", "name": "read", "arguments": '{"path": "x.py"}'},
         {"type": "function_call_output", "call_id": "call_1", "output": "42"},

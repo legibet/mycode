@@ -125,6 +125,18 @@ async def test_provider_clients_preserve_timeout_and_disable_sdk_retries(
             [
                 {
                     "role": "assistant",
+                    "content": [{"type": "thinking", "text": "partial"}],
+                    "meta": {"provider": "other", "model": "other-model"},
+                },
+                {"role": "user", "content": [{"type": "text", "text": "hello"}]},
+            ],
+            [{"role": "user", "content": [{"type": "text", "text": "hello"}]}],
+            id="drops-foreign-assistant-turn-with-only-thinking",
+        ),
+        pytest.param(
+            [
+                {
+                    "role": "assistant",
                     "content": [{"type": "tool_use", "id": "call_1", "name": "read", "input": {"path": "x.py"}}],
                 },
                 {

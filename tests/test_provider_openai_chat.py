@@ -135,143 +135,198 @@ async def test_openai_chat_serializes_user_image_and_pdf_blocks(monkeypatch: pyt
     ]
 
 
-async def test_openai_chat_replays_foreign_thinking_as_assistant_content(monkeypatch: pytest.MonkeyPatch) -> None:
-    _, sent = await _stream_turn(
-        monkeypatch,
-        OpenAIChatAdapter(),
-        _request(
-            model="target-model",
-            messages=[
-                {
-                    "role": "assistant",
-                    "content": [
-                        {"type": "thinking", "text": "Need the tool first."},
-                        {"type": "text", "text": "I will inspect the file."},
-                    ],
-                    "meta": {"provider": "anthropic", "model": "claude-sonnet-4-6"},
-                }
-            ],
+@pytest.mark.parametrize(
+    ("adapter", "model", "thinking", "source_meta", "expected_reasoning"),
+    [
+        pytest.param(
+            OpenAIChatAdapter(),
+            "target-model",
+            {"type": "thinking", "text": "Need the tool first."},
+            {"provider": "anthropic", "model": "claude-sonnet-4-6"},
+            {},
+            id="openai-chat-other-provider",
         ),
-    )
-
-    assert sent["messages"] == [{"role": "assistant", "content": "Need the tool first.\nI will inspect the file."}]
-
-
-async def test_openrouter_replays_foreign_thinking_through_reasoning_channel(
+        pytest.param(
+            OpenRouterAdapter(),
+            "openai/gpt-5.6",
+            {
+                "type": "thinking",
+                "text": "Need the tool first.",
+                "meta": {
+                    "native": {
+                        "reasoning_field": "reasoning",
+                        "reasoning_details": [
+                            {"type": "reasoning.text", "text": "Need the tool first.", "signature": "sig", "index": 0}
+                        ],
+                    }
+                },
+            },
+            {"provider": "openrouter", "model": "anthropic/claude-sonnet-4.6"},
+            {},
+            id="openrouter-other-model",
+        ),
+        pytest.param(
+            DeepSeekAdapter(),
+            "deepseek-flash",
+            {"type": "thinking", "text": "Need the tool first."},
+            {"provider": "anthropic", "model": "claude-sonnet-4-6"},
+            {"reasoning_content": ""},
+            id="deepseek-other-provider",
+        ),
+    ],
+)
+async def test_chat_adapters_drop_thinking_from_other_models(
     monkeypatch: pytest.MonkeyPatch,
+    adapter: OpenAIChatAdapter,
+    model: str,
+    thinking: dict[str, Any],
+    source_meta: dict[str, Any],
+    expected_reasoning: dict[str, Any],
 ) -> None:
     _, sent = await _stream_turn(
         monkeypatch,
-        OpenRouterAdapter(),
+        adapter,
         _request(
-            model="openai/gpt-5.6",
+            model=model,
             messages=[
                 {
                     "role": "assistant",
                     "content": [
-                        {"type": "thinking", "text": "Need the tool first."},
+                        thinking,
                         {"type": "text", "text": "I will inspect the file."},
+                        {"type": "tool_use", "id": "call_1", "name": "read", "input": {}},
                     ],
-                    "meta": {"provider": "anthropic", "model": "claude-sonnet-4-6"},
-                }
+                    "meta": source_meta,
+                },
+                {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": "call_1", "output": "done", "is_error": False}],
+                },
             ],
         ),
     )
 
     assert sent["messages"] == [
-        {"role": "assistant", "content": "I will inspect the file.", "reasoning": "Need the tool first."}
+        {
+            "role": "assistant",
+            "content": "I will inspect the file.",
+            "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "read", "arguments": "{}"}}],
+            **expected_reasoning,
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "done"},
     ]
 
 
-async def test_openrouter_preserves_structured_reasoning_across_models(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_openrouter_merges_streamed_reasoning_details_and_replays_them_to_the_same_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     adapter = OpenRouterAdapter()
-    reasoning_details = [
-        {
-            "type": "reasoning.text",
-            "text": "first",
-            "signature": "signature",
-            "id": "reasoning-1",
-            "format": "anthropic-claude-v1",
-            "index": 0,
-        },
-        {
-            "type": "reasoning.encrypted",
-            "data": "encrypted",
-            "id": "reasoning-2",
-            "format": "anthropic-claude-v1",
-            "index": 1,
-        },
-    ]
-    chunks = [
-        _Obj(
-            id="response-1",
-            model="anthropic/claude-sonnet-4.6",
-            usage=None,
-            choices=[
-                _Obj(
-                    finish_reason=None,
-                    delta=_Obj(
-                        reasoning="first",
-                        reasoning_details=[reasoning_details[0]],
-                        content=None,
-                        tool_calls=[],
-                    ),
-                )
-            ],
-        ),
-        _Obj(
-            id="response-1",
-            model="anthropic/claude-sonnet-4.6",
-            usage=None,
-            choices=[
-                _Obj(
-                    finish_reason="stop",
-                    delta=_Obj(
-                        reasoning=" second",
-                        reasoning_details=[reasoning_details[1]],
-                        content="answer",
-                        tool_calls=[],
-                    ),
-                )
-            ],
-        ),
-    ]
 
+    def _chunk(detail: dict[str, Any], *, reasoning: str | None, content: str | None = None) -> _Obj:
+        delta = _Obj(reasoning=reasoning, reasoning_details=[detail], content=content, tool_calls=[])
+        return _Obj(id="response-1", usage=None, choices=[_Obj(finish_reason=None, delta=delta)])
+
+    # Anthropic reasoning arrives as text pieces of one entry, then its signature, then a second
+    # signed block with the same index (a signature closes its block), then an encrypted entry.
+    chunks = [
+        _chunk(
+            {"type": "reasoning.text", "text": "Let me", "format": "anthropic-claude-v1", "index": 0},
+            reasoning="Let me",
+        ),
+        _chunk(
+            {"type": "reasoning.text", "text": " think", "format": "anthropic-claude-v1", "index": 0},
+            reasoning=" think",
+        ),
+        _chunk(
+            {"type": "reasoning.text", "text": None, "signature": "sig", "format": "anthropic-claude-v1", "index": 0},
+            reasoning=None,
+        ),
+        _chunk(
+            {
+                "type": "reasoning.text",
+                "text": " more",
+                "signature": "sig2",
+                "format": "anthropic-claude-v1",
+                "index": 0,
+            },
+            reasoning=" more",
+        ),
+        _chunk(
+            {"type": "reasoning.encrypted", "data": "encrypted", "format": "anthropic-claude-v1", "index": 1},
+            reasoning=None,
+            content="answer",
+        ),
+    ]
     first_events, _ = await _stream_turn(
-        monkeypatch,
-        adapter,
-        _request(model="anthropic/claude-sonnet-4.6"),
-        chunks=chunks,
+        monkeypatch, adapter, _request(model="anthropic/claude-sonnet-4.6"), chunks=chunks
     )
     stored_message = _final_message(first_events)
-    block = stored_message["content"][0]
-    assert block["type"] == "thinking"
-    assert block["text"] == "first second"
+    assert [block["text"] for block in stored_message["content"] if block["type"] == "thinking"] == [
+        "Let me think more"
+    ]
 
     _, second_sent = await _stream_turn(
         monkeypatch,
         adapter,
         _request(
-            model="openai/gpt-5.6",
+            model="anthropic/claude-sonnet-4.6",
             messages=[stored_message, {"role": "user", "content": [{"type": "text", "text": "continue"}]}],
         ),
     )
-    assert second_sent["messages"][0]["reasoning_details"] == reasoning_details
+
+    assert second_sent["messages"][0] == {
+        "role": "assistant",
+        "content": "answer",
+        "reasoning_details": [
+            {
+                "type": "reasoning.text",
+                "text": "Let me think",
+                "signature": "sig",
+                "format": "anthropic-claude-v1",
+                "index": 0,
+            },
+            {
+                "type": "reasoning.text",
+                "text": " more",
+                "signature": "sig2",
+                "format": "anthropic-claude-v1",
+                "index": 0,
+            },
+            {"type": "reasoning.encrypted", "data": "encrypted", "format": "anthropic-claude-v1", "index": 1},
+        ],
+    }
 
 
 @pytest.mark.parametrize(
-    ("reasoning_field", "thinking_text", "expected_value"),
+    ("delta_fields", "expected_thinking", "expected_replay"),
     [
-        pytest.param("reasoning_content", "Need to run tests.", "Need to run tests.", id="reasoning-content-text"),
-        pytest.param("reasoning_content", "", None, id="reasoning-content-empty-marker"),
-        pytest.param("reasoning", "think", "think", id="reasoning-text"),
+        pytest.param(
+            {"reasoning_content": "Need to run tests."},
+            ["Need to run tests."],
+            {"reasoning_content": "Need to run tests."},
+            id="reasoning-content",
+        ),
+        pytest.param({"reasoning": "think"}, ["think"], {"reasoning": "think"}, id="reasoning"),
+        pytest.param({"reasoning_content": ""}, [], {}, id="empty-field-is-not-thinking"),
+        pytest.param(
+            {"reasoning_content": None, "reasoning": "abc"}, ["abc"], {"reasoning": "abc"}, id="skips-null-field"
+        ),
+        pytest.param(
+            {"reasoning_content": "", "reasoning": "abc"}, ["abc"], {"reasoning": "abc"}, id="skips-empty-field"
+        ),
+        pytest.param(
+            {"reasoning_content": "abc", "reasoning": "abc"},
+            ["abc"],
+            {"reasoning_content": "abc"},
+            id="same-text-in-two-fields",
+        ),
     ],
 )
-async def test_openai_chat_replays_its_native_reasoning_field(
+async def test_openai_chat_replays_reasoning_in_the_field_it_streamed_in(
     monkeypatch: pytest.MonkeyPatch,
-    reasoning_field: str,
-    thinking_text: str,
-    expected_value: str | None,
+    delta_fields: dict[str, str | None],
+    expected_thinking: list[str],
+    expected_replay: dict[str, str],
 ) -> None:
     adapter = OpenAIChatAdapter()
     chunks = [
@@ -279,17 +334,13 @@ async def test_openai_chat_replays_its_native_reasoning_field(
             id="response-1",
             model="resolved-model-version",
             usage=None,
-            choices=[
-                _Obj(
-                    finish_reason="stop",
-                    delta=_Obj(content="done", tool_calls=[], **{reasoning_field: thinking_text}),
-                )
-            ],
+            choices=[_Obj(finish_reason="stop", delta=_Obj(content="done", tool_calls=[], **delta_fields))],
         )
     ]
 
     first_events, _ = await _stream_turn(monkeypatch, adapter, _request(), chunks=chunks)
     stored_message = _final_message(first_events)
+    assert [block["text"] for block in stored_message["content"] if block["type"] == "thinking"] == expected_thinking
 
     _, second_sent = await _stream_turn(
         monkeypatch,
@@ -297,7 +348,57 @@ async def test_openai_chat_replays_its_native_reasoning_field(
         _request(messages=[stored_message, {"role": "user", "content": [{"type": "text", "text": "continue"}]}]),
     )
 
-    assert second_sent["messages"][0][reasoning_field] == expected_value
+    assert second_sent["messages"][0] == {"role": "assistant", "content": "done", **expected_replay}
+
+
+async def test_openai_chat_does_not_send_an_assistant_message_with_only_thinking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, sent = await _stream_turn(
+        monkeypatch,
+        OpenAIChatAdapter(),
+        _request(
+            messages=[
+                {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "thinking",
+                            "text": "Still thinking",
+                            "meta": {"native": {"reasoning_field": "reasoning_content"}},
+                        }
+                    ],
+                    "meta": {"provider": "openai_chat", "model": "test-model"},
+                },
+                {"role": "user", "content": [{"type": "text", "text": "continue"}]},
+            ]
+        ),
+    )
+
+    assert sent["messages"] == [{"role": "user", "content": "hi"}, {"role": "user", "content": "continue"}]
+
+
+async def test_openai_chat_assembles_tool_calls_streamed_without_an_index(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _chunk(call_id: str | None, name: str | None, arguments: str, index: int | None = None) -> _Obj:
+        fields = {"index": index} if index is not None else {}
+        tool_call = _Obj(id=call_id, function=_Obj(name=name, arguments=arguments), **fields)
+        delta = _Obj(content=None, tool_calls=[tool_call])
+        return _Obj(id="response-1", usage=None, choices=[_Obj(finish_reason=None, delta=delta)])
+
+    chunks = [
+        _chunk("call_1", "read", '{"pa'),
+        _chunk(None, None, 'th": "x.py"}'),
+        _chunk("call_2", "bash", '{"command": '),
+        # The index arrives only after the id.
+        _chunk("call_2", None, '"ls"}', index=1),
+    ]
+    events, _ = await _stream_turn(monkeypatch, OpenAIChatAdapter(), _request(), chunks=chunks)
+
+    assert _final_message(events)["content"] == [
+        {"type": "tool_use", "id": "call_1", "name": "read", "input": {"path": "x.py"}},
+        {"type": "tool_use", "id": "call_2", "name": "bash", "input": {"command": "ls"}},
+    ]
 
 
 @pytest.mark.parametrize(
@@ -466,7 +567,7 @@ async def test_openrouter_stores_the_charged_cost(monkeypatch: pytest.MonkeyPatc
     assert _final_message(events)["meta"]["cost"] == {"total": 0.0123}
 
 
-async def test_deepseek_tool_turn_round_trips_calls_results_and_reasoning_marker(
+async def test_deepseek_tool_turn_round_trips_calls_results_and_empty_reasoning_content(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     adapter = DeepSeekAdapter()
@@ -474,13 +575,12 @@ async def test_deepseek_tool_turn_round_trips_calls_results_and_reasoning_marker
     def _tool_delta(index: int, call_id: str | None, name: str | None, arguments: str) -> _Obj:
         return _Obj(index=index, id=call_id, function=_Obj(name=name, arguments=arguments))
 
-    def _chunk(*tool_calls: _Obj, reasoning: str | None = None, finish_reason: str | None = None) -> _Obj:
-        delta = _Obj(content=None, tool_calls=list(tool_calls), reasoning_content=reasoning)
+    def _chunk(*tool_calls: _Obj, finish_reason: str | None = None) -> _Obj:
+        delta = _Obj(content=None, tool_calls=list(tool_calls))
         return _Obj(id="response-1", usage=None, choices=[_Obj(finish_reason=finish_reason, delta=delta)])
 
     # Each call's arguments arrive in pieces, keyed by index; only the first piece has the id and name.
     chunks = [
-        _chunk(reasoning=""),
         _chunk(_tool_delta(0, "call_1", "read", '{"pa')),
         _chunk(_tool_delta(1, "call_2", "bash", '{"command": "ls"}')),
         _chunk(_tool_delta(0, None, None, 'th": "x.py"}'), finish_reason="tool_calls"),
@@ -520,7 +620,7 @@ async def test_deepseek_tool_turn_round_trips_calls_results_and_reasoning_marker
                 {"id": "call_1", "type": "function", "function": {"name": "read", "arguments": '{"path": "x.py"}'}},
                 {"id": "call_2", "type": "function", "function": {"name": "bash", "arguments": '{"command": "ls"}'}},
             ],
-            "reasoning_content": None,
+            "reasoning_content": "",
         },
         {"role": "tool", "tool_call_id": "call_1", "content": "contents of x.py"},
         {"role": "tool", "tool_call_id": "call_2", "content": "x.py"},

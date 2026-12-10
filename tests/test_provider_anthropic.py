@@ -361,22 +361,53 @@ async def test_anthropic_like_preserves_native_thinking_across_tool_turns(
     }
 
 
-async def test_anthropic_replays_foreign_thinking_as_assistant_text(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("thinking", "source_meta"),
+    [
+        pytest.param(
+            {"type": "thinking", "text": "Need the tool result first."},
+            {"provider": "openai", "model": "gpt-5.6"},
+            id="other-provider",
+        ),
+        pytest.param(
+            {
+                "type": "thinking",
+                "text": "Need the tool result first.",
+                "meta": {
+                    "native": {
+                        "anthropic_block": {
+                            "type": "thinking",
+                            "thinking": "Need the tool result first.",
+                            "signature": "old-signature",
+                        }
+                    }
+                },
+            },
+            {"provider": "anthropic", "model": "claude-sonnet-4-6"},
+            id="same-provider-other-model",
+        ),
+    ],
+)
+async def test_anthropic_drops_thinking_from_other_models(
+    monkeypatch: pytest.MonkeyPatch,
+    thinking: dict[str, Any],
+    source_meta: dict[str, Any],
+) -> None:
     _, sent = await _stream_turn(
         monkeypatch,
         AnthropicAdapter(),
         _request(
-            model="claude-sonnet-4-6",
+            model="claude-sonnet-5",
             messages=[
                 {"role": "user", "content": [{"type": "text", "text": "Inspect x.py"}]},
                 {
                     "role": "assistant",
                     "content": [
-                        {"type": "thinking", "text": "Need the tool result first."},
+                        thinking,
                         {"type": "text", "text": "I will inspect the file."},
                         {"type": "tool_use", "id": "call_1", "name": "read", "input": {}},
                     ],
-                    "meta": {"provider": "openai", "model": "gpt-5.6"},
+                    "meta": source_meta,
                 },
                 {
                     "role": "user",
@@ -389,54 +420,7 @@ async def test_anthropic_replays_foreign_thinking_as_assistant_text(monkeypatch:
     assert sent["messages"][1] == {
         "role": "assistant",
         "content": [
-            {"type": "text", "text": "Need the tool result first."},
             {"type": "text", "text": "I will inspect the file."},
-            {"type": "tool_use", "id": "call_1", "name": "read", "input": {}},
-        ],
-    }
-
-
-async def test_anthropic_does_not_reuse_thinking_signature_after_model_switch(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _, sent = await _stream_turn(
-        monkeypatch,
-        AnthropicAdapter(),
-        _request(
-            model="claude-sonnet-5",
-            messages=[
-                {
-                    "role": "assistant",
-                    "content": [
-                        {
-                            "type": "thinking",
-                            "text": "Need the tool result first.",
-                            "meta": {
-                                "native": {
-                                    "anthropic_block": {
-                                        "type": "thinking",
-                                        "thinking": "Need the tool result first.",
-                                        "signature": "old-signature",
-                                    }
-                                }
-                            },
-                        },
-                        {"type": "tool_use", "id": "call_1", "name": "read", "input": {}},
-                    ],
-                    "meta": {"provider": "anthropic", "model": "claude-sonnet-4-6"},
-                },
-                {
-                    "role": "user",
-                    "content": [{"type": "tool_result", "tool_use_id": "call_1", "output": "done", "is_error": False}],
-                },
-            ],
-        ),
-    )
-
-    assert sent["messages"][0] == {
-        "role": "assistant",
-        "content": [
-            {"type": "text", "text": "Need the tool result first."},
             {"type": "tool_use", "id": "call_1", "name": "read", "input": {}},
         ],
     }
