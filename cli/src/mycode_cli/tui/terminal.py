@@ -193,7 +193,7 @@ class _KittyKeyParser(Vt100Parser):
     def _call_handler(self, key: str | Keys | tuple[Keys, ...], insert_text: str) -> None:
         # For ``CSI u``, emit each key's legacy char/byte as ``KeyPress.data`` rather than
         # the raw escape sequence (so e.g. Ctrl+Z carries ``\x1a`` and Alt+ß carries ``ß``).
-        if insert_text.startswith("\x1b[") and insert_text.endswith("u"):
+        if _KITTY_CSI_U.fullmatch(insert_text):
             for part in key if isinstance(key, tuple) else (key,):
                 data = _LEGACY_CONTROL_DATA.get(part, insert_text) if isinstance(part, Keys) else part
                 self.feed_key_callback(KeyPress(part, data))
