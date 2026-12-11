@@ -31,7 +31,7 @@ from prompt_toolkit.input.vt100 import Vt100Input
 from prompt_toolkit.input.vt100_parser import Vt100Parser
 from prompt_toolkit.key_binding import ConditionalKeyBindings, KeyBindings, merge_key_bindings
 from prompt_toolkit.key_binding.defaults import load_key_bindings
-from prompt_toolkit.key_binding.key_processor import KeyPressEvent
+from prompt_toolkit.key_binding.key_processor import KeyPress, KeyPressEvent
 from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout import ConditionalContainer, Float, FloatContainer, HSplit, Layout, ScrollOffsets, Window
 from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
@@ -57,15 +57,11 @@ _KEY_SEQUENCE_TIMEOUT = 0.4
 _MENU_RESERVED_LINES = 8
 # OSC 8 hyperlink sequences from rich; prompt_toolkit's ANSI parser does not understand them.
 _HYPERLINK = re.compile("\x1b]8;.*?\x1b\\\\")
-# Kitty keyboard protocol, "disambiguate escape codes" level, so that keys such as
-# Shift+Enter arrive as distinct ``CSI code;modifiers u`` sequences.
+# Kitty keyboard protocol, "disambiguate escape codes" level (flag 1), so that keys
+# such as Shift+Enter arrive as distinct escape sequences.
 # https://sw.kovidgoyal.net/kitty/keyboard-protocol/
 _KITTY_KEYS_ON = "\x1b[>1u"
 _KITTY_KEYS_OFF = "\x1b[<u"
-_KITTY_KEY = re.compile(r"\x1b\[(\d+)(?:;(\d+))?u")
-_SHIFT, _ALT, _CTRL = 1, 2, 4
-_CAPS_LOCK, _NUM_LOCK = 64, 128
-_KP_ENTER = 0xE046
 # Program status reports (OSC 7501) tell the terminal whether the session is
 # working, waiting on the user, or finished.
 # https://www.superlogical.com/rex/docs/build/program-status
@@ -98,34 +94,158 @@ def _render(renderables: Iterable[RenderableType], width: int, *, end: str = "\n
     return file.getvalue()
 
 
-class _KittyKeyParser(Vt100Parser):
-    """Parse kitty ``CSI u`` key sequences into the keys their legacy encodings stand for.
+# Under flag 1 ("disambiguate escape codes"), non-text keys use three CSI forms:
+#   CSI code[;mods] u
+#   CSI [1;mods] [ABCDEFHPQS]   (R excluded: CSI row;col R is a CPR response)
+#   CSI num[;mods] ~
+_KITTY_CSI_U = re.compile(r"\x1b\[(\d+)(?:;(\d+))?u")
+_KITTY_CSI_LETTER = re.compile(r"\x1b\[(?:1;(\d+))?([ABCDEFHPQS])")
+_KITTY_CSI_TILDE = re.compile(r"\x1b\[(\d+)(?:;(\d+))?~")
+_SHIFT, _ALT, _CTRL = 1, 2, 4
+_LEGACY_MODS = _SHIFT | _ALT | _CTRL
+_LOCK_MODS = 64 | 128  # CapsLock | NumLock
+_KP_ENTER = 57414
 
-    Shift+Enter becomes Esc+Enter, the newline key. prompt_toolkit already waits
-    for the rest of any ``CSI digits;digits`` prefix, so sequences arrive whole.
+# Functional key definitions from the Kitty spec, mapped directly to prompt_toolkit Keys.
+_KITTY_LETTER_KEYS: dict[str, Keys] = {
+    "A": Keys.Up,
+    "B": Keys.Down,
+    "C": Keys.Right,
+    "D": Keys.Left,
+    "E": Keys.Ignore,  # KP_BEGIN
+    "F": Keys.End,
+    "H": Keys.Home,
+    "P": Keys.F1,
+    "Q": Keys.F2,
+    "S": Keys.F4,
+}
+_KITTY_TILDE_KEYS: dict[int, Keys] = {
+    2: Keys.Insert,
+    3: Keys.Delete,
+    5: Keys.PageUp,
+    6: Keys.PageDown,
+    7: Keys.Home,
+    8: Keys.End,
+    11: Keys.F1,
+    12: Keys.F2,
+    13: Keys.F3,
+    14: Keys.F4,
+    15: Keys.F5,
+    17: Keys.F6,
+    18: Keys.F7,
+    19: Keys.F8,
+    20: Keys.F9,
+    21: Keys.F10,
+    23: Keys.F11,
+    24: Keys.F12,
+    57427: Keys.Ignore,  # KP_BEGIN
+}
+_KITTY_KP_KEYS: dict[int, Keys] = {
+    57417: Keys.Left,
+    57418: Keys.Right,
+    57419: Keys.Up,
+    57420: Keys.Down,
+    57421: Keys.PageUp,
+    57422: Keys.PageDown,
+    57423: Keys.Home,
+    57424: Keys.End,
+    57425: Keys.Insert,
+    57426: Keys.Delete,
+}
+# Legacy Ctrl mapping for non-letter ASCII keys (C0 controls / DEL).
+_KITTY_CTRL_CHARS: dict[str, str] = {
+    "@": "\x00",
+    " ": "\x00",
+    "[": "\x1b",
+    "\\": "\x1c",
+    "]": "\x1d",
+    "^": "\x1e",
+    "~": "\x1e",
+    "_": "\x1f",
+    "/": "\x1f",
+    "?": "\x7f",
+}
+# Single-byte legacy data for C0/DEL keys so ``CSI u`` emits the same ``KeyPress.data`` as legacy input.
+_LEGACY_CONTROL_DATA: dict[Keys, str] = {cast(Keys, ANSI_SEQUENCES[chr(byte)]): chr(byte) for byte in (*range(32), 127)}
+
+
+class _KittyKeyParser(Vt100Parser):
+    """Parse kitty keyboard protocol (flag 1) sequences into prompt_toolkit keys.
+
+    Handles ``CSI u``, ``CSI [1;mods] [ABCDEFHPQS]``, and ``CSI num[;mods] ~``,
+    stripping lock modifiers (CapsLock, NumLock) and ignoring unsupported
+    modifiers (Super, Hyper, Meta). Shift+Enter maps to Esc+Enter (newline).
+    prompt_toolkit already buffers any ``CSI digits;digits`` prefix, so
+    sequences arrive whole.
     """
 
     @override
     def _get_match(self, prefix: str) -> None | Keys | tuple[Keys, ...]:
-        match = _KITTY_KEY.fullmatch(prefix)
-        if match is None:
-            return super()._get_match(prefix)
-        code = 13 if int(match[1]) == _KP_ENTER else int(match[1])
-        mods = (int(match[2] or 1) - 1) & ~(_CAPS_LOCK | _NUM_LOCK)
+        if match := _KITTY_CSI_U.fullmatch(prefix):
+            return self._match_csi_u(int(match[1]), self._decode_mods(match[2]))
+        if match := _KITTY_CSI_LETTER.fullmatch(prefix):
+            return self._apply_functional_mods(_KITTY_LETTER_KEYS[match[2]], self._decode_mods(match[1]))
+        if (match := _KITTY_CSI_TILDE.fullmatch(prefix)) and (base := _KITTY_TILDE_KEYS.get(int(match[1]))):
+            return self._apply_functional_mods(base, self._decode_mods(match[2]))
+        return super()._get_match(prefix)
+
+    @override
+    def _call_handler(self, key: str | Keys | tuple[Keys, ...], insert_text: str) -> None:
+        # For ``CSI u``, emit each key's legacy char/byte as ``KeyPress.data`` rather than
+        # the raw escape sequence (so e.g. Ctrl+Z carries ``\x1a`` and Alt+ß carries ``ß``).
+        if insert_text.startswith("\x1b[") and insert_text.endswith("u"):
+            for part in key if isinstance(key, tuple) else (key,):
+                data = _LEGACY_CONTROL_DATA.get(part, insert_text) if isinstance(part, Keys) else part
+                self.feed_key_callback(KeyPress(part, data))
+            return
+        super()._call_handler(key, insert_text)
+
+    @staticmethod
+    def _decode_mods(raw: str | None) -> int:
+        return (int(raw or 1) - 1) & ~_LOCK_MODS
+
+    @staticmethod
+    def _apply_functional_mods(base: Keys, mods: int) -> Keys | tuple[Keys, ...]:
+        if base is Keys.Ignore or mods & ~_LEGACY_MODS:
+            return Keys.Ignore
+        if base.value.startswith("f"):
+            num = int(base.value[1:]) + (12 if mods & _SHIFT else 0)
+            key = Keys(f"c-f{num}" if mods & _CTRL else f"f{num}")
+        else:
+            prefix = ("c-" if mods & _CTRL else "") + ("s-" if mods & _SHIFT else "")
+            key = Keys(f"{prefix}{base.value}")
+        return (Keys.Escape, key) if mods & _ALT else key
+
+    def _match_csi_u(self, code: int, mods: int) -> Keys | tuple[Keys, ...]:
+        if base := _KITTY_KP_KEYS.get(code):
+            return self._apply_functional_mods(base, mods)
+        if mods & ~_LEGACY_MODS:
+            return Keys.Ignore
+        if code == _KP_ENTER:
+            code = 13
         if code == 13 and mods & (_SHIFT | _ALT):
             return (Keys.Escape, Keys.ControlM)
-        if code == 9 and mods == _SHIFT:
-            return Keys.BackTab
-        # Super/Hyper/Meta combinations and keys without a legacy encoding (private-use codes).
-        if mods & ~(_SHIFT | _ALT | _CTRL) or 0xE000 <= code <= 0xF8FF:
+        if code == 9 and mods & _SHIFT:
+            return (Keys.Escape, Keys.BackTab) if mods & _ALT else Keys.BackTab
+        # Private-use codes (non-Unicode keys without a legacy mapping), surrogates, or out-of-range.
+        if code > 0x10FFFF or 0xD800 <= code <= 0xF8FF:
             return Keys.Ignore
 
         char = chr(code)
-        if mods & _CTRL and ("a" <= char <= "z" or char in "@[\\]^_ "):
-            char = chr(ord(char.upper()) & 0x1F)
+        if code in (9, 13, 27, 127):
+            pass
+        elif mods & _CTRL:
+            if "a" <= char <= "z":
+                char = chr(ord(char.upper()) & 0x1F)
+            elif mapped := _KITTY_CTRL_CHARS.get(char):
+                char = mapped
+            else:
+                return Keys.Ignore
         elif mods & _SHIFT:
-            char = char.upper()
-        # Control characters map to their keys; printable characters are their own key.
+            # prompt_toolkit's KeyPress requires single-codepoint string keys (e.g. "ß".upper() == "SS").
+            upper = char.upper()
+            if len(upper) == 1:
+                char = upper
         key = cast(Keys, ANSI_SEQUENCES.get(char, char))
         return (Keys.Escape, key) if mods & _ALT else key
 
