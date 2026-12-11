@@ -2580,7 +2580,7 @@
       "supports_pdf_input": false
     },
     "grok-imagine-video": {
-      "context_window": 1024,
+      "context_window": 0,
       "max_output_tokens": 0,
       "reasoning_efforts": null,
       "supports_image_input": true,
