@@ -12,12 +12,14 @@ from conftest import TerminalHarness
 from prompt_toolkit.completion import WordCompleter
 from prompt_toolkit.data_structures import Size
 from prompt_toolkit.input.defaults import create_pipe_input
+from prompt_toolkit.key_binding.key_processor import KeyPress
+from prompt_toolkit.keys import Keys
 from prompt_toolkit.output.vt100 import Vt100_Output
 from rich.text import Text
 
 from mycode_cli.tui import terminal as terminal_module
 from mycode_cli.tui.markdown import MarkdownBlock
-from mycode_cli.tui.terminal import Terminal
+from mycode_cli.tui.terminal import Terminal, _KittyKeyParser
 
 
 async def test_print_treats_strings_as_plain_text(harness: TerminalHarness) -> None:
@@ -114,7 +116,7 @@ async def test_enter_while_busy_without_a_taker_keeps_the_input(harness: Termina
     assert results == ["later!"]
 
 
-@pytest.mark.parametrize("keys", ["\x1b[1;3A", "\x1b\x1b[A"], ids=["csi", "esc-prefix"])
+@pytest.mark.parametrize("keys", ["\x1b[1;3A", "\x1b\x1b[A", "\x1b[1;131A"], ids=["csi", "esc-prefix", "kitty-numlock"])
 async def test_alt_up_takes_back_while_busy(harness: TerminalHarness, keys: str) -> None:
     terminal, pipe = harness.terminal, harness.pipe
     calls: list[str] = []
@@ -192,6 +194,79 @@ async def test_kitty_keys_edit_like_their_legacy_keys(harness: TerminalHarness) 
     assert results == ["one three"]
 
 
+async def test_kitty_functional_keys_strip_lock_and_ignore_unsupported_modifiers(harness: TerminalHarness) -> None:
+    terminal, pipe = harness.terminal, harness.pipe
+    results: list[str] = []
+
+    async def main() -> None:
+        # NumLock Home, NumLock Delete, insert "a", NumLock End, NumLock Left, keypad Left, insert "-";
+        # Super+Up (plain / NumLock), Super+Shift+Enter, Ctrl+8, Ctrl+;, and kitty F1 must not leak text;
+        # NumLock keypad Enter submits.
+        pipe.send_text(
+            "xbcd"
+            "\x1b[1;129H\x1b[3;129~a"
+            "\x1b[1;129F\x1b[1;129D\x1b[57417u-"
+            "\x1b[1;9A\x1b[1;137B\x1b[13;10u\x1b[56;5u\x1b[59;5u\x1b[P\x1b[1;129P"
+            "\x1b[57414;129u"
+        )
+        results.append(await asyncio.wait_for(terminal.read(), timeout=2))
+
+    await terminal.run(main)
+
+    assert results == ["ab-cd"]
+
+
+@pytest.mark.parametrize(
+    ("sequence", "expected"),
+    [
+        ("\x1b[P", [Keys.F1]),
+        ("\x1b[1;129P", [Keys.F1]),
+        ("\x1b[1;130P", [Keys.F13]),
+        ("\x1b[13;133~", [Keys.ControlF3]),
+        ("\x1b[7;133~", [Keys.ControlHome]),
+        ("\x1b[1;132A", [Keys.Escape, Keys.ShiftUp]),
+        ("\x1b[5;135~", [Keys.Escape, Keys.ControlPageUp]),
+        ("\x1b[1;9A", [Keys.Ignore]),
+        ("\x1b[1;137A", [Keys.Ignore]),
+        ("\x1b[1;129E", [Keys.Ignore]),
+        ("\x1b[57427;129~", [Keys.Ignore]),
+        ("\x1b[9;4u", [Keys.Escape, Keys.BackTab]),
+        ("\x1b[9;6u", [Keys.BackTab]),
+        ("\x1b[47;5u", [Keys.ControlUnderscore]),
+        ("\x1b[56;5u", [Keys.Ignore]),
+        ("\x1b[59;5u", [Keys.Ignore]),
+        ("\x1b[9999999u", [Keys.Ignore]),
+        ("\x1b[24;80R", [Keys.CPRResponse]),
+        ("\x1b[<0;10;20M", [Keys.Vt100MouseEvent]),
+    ],
+)
+def test_kitty_parser_maps_functional_and_csi_u_sequences(sequence: str, expected: list[Keys]) -> None:
+    keys: list[KeyPress] = []
+    _KittyKeyParser(keys.append).feed_and_flush(sequence)
+    assert [press.key for press in keys] == expected
+
+
+def test_kitty_parser_preserves_bracketed_paste_and_legacy_csi_u_data() -> None:
+    keys: list[KeyPress] = []
+    parser = _KittyKeyParser(keys.append)
+    # Non-Kitty tilde numbers with modifiers must not enter bracketed-paste mode; following text arrives normally.
+    parser.feed_and_flush("\x1b[200;129~x")
+    assert keys[-1] == KeyPress("x", "x")
+
+    keys.clear()
+    # Genuine paste, shifted printable CSI u, Ctrl+Z legacy byte, and Alt+(Shift+)ß without crashing.
+    parser.feed_and_flush("\x1b[200~pasted\x1b[201~\x1b[97;130u\x1b[122;5u\x1b[223;3u\x1b[223;4u")
+    assert keys == [
+        KeyPress(Keys.BracketedPaste, "pasted"),
+        KeyPress("A", "A"),
+        KeyPress(Keys.ControlZ, "\x1a"),
+        KeyPress(Keys.Escape, "\x1b"),
+        KeyPress("ß", "ß"),
+        KeyPress(Keys.Escape, "\x1b"),
+        KeyPress("ß", "ß"),
+    ]
+
+
 async def test_run_turns_the_kitty_keyboard_protocol_on_and_off(harness: TerminalHarness) -> None:
     async def main() -> None:
         assert "\x1b[>1u" in harness.output.getvalue()
@@ -212,13 +287,16 @@ async def test_ctrl_d_on_empty_input_raises_eof(harness: TerminalHarness) -> Non
         await terminal.run(main)
 
 
-async def test_choose_selects_with_arrows_and_enter(harness: TerminalHarness) -> None:
+@pytest.mark.parametrize(
+    "down", ["\x1b[B", "\x1b[1;129B", "\x1b[1;65B", "\x1b[57420u"], ids=["legacy", "numlock", "capslock", "keypad"]
+)
+async def test_choose_selects_with_arrows_and_enter(harness: TerminalHarness, down: str) -> None:
     terminal, pipe = harness.terminal, harness.pipe
     results: list[str | None] = []
     options = [("a", "Alpha"), ("b", "Beta"), ("c", "Gamma")]
 
     async def main() -> None:
-        pipe.send_text("\x1b[B\r")
+        pipe.send_text(f"{down}\r")
         results.append(await terminal.choose(options, default="b"))
 
     await terminal.run(main)
