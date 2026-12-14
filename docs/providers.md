@@ -90,7 +90,7 @@ DeepSeek and Z.AI pin the legacy name via `max_tokens_field`. Generic `openai_ch
 - Claude 5.1 and later tie each thinking block to everything before it. After compaction or a changed tool set or system prompt, a request can fail that check with a 400, so requests ask the API to drop those blocks instead (`block_binding.prefix_mismatch_behavior: "drop_block"`, beta `thinking-binding-controls-2026-08-01`)
 - Sends explicit values unchanged through `output_config.effort`
 - Replays same-model native `thinking` and `redacted_thinking` unchanged; thinking blocks without a native payload are dropped
-- Adds ephemeral `cache_control` to system prompt block and last user content block
+- Sends top-level ephemeral `cache_control` for automatic conversation caching and an explicit `cache_control` breakpoint on the system prompt block
 - Tool call IDs projected to ASCII-safe format (letters, numbers, underscores, dashes, max 64 chars) with SHA1 collision suffix
 - Images serialize as Anthropic `image` blocks with base64 `source`
 - PDFs serialize as Anthropic `document` blocks with base64 `source`
@@ -104,7 +104,8 @@ DeepSeek and Z.AI pin the legacy name via `max_tokens_field`. Generic `openai_ch
 - `supports_reasoning_effort`: true; explicit values pass unchanged through `output_config.effort`
 - Does not send a `thinking` field: K3 models always reason, and the endpoint has no setting to turn reasoning on or off
 - Replays native thinking blocks unchanged across tool loops
-- Shares Anthropic-like ephemeral cache markers and tool call ID projection
+- Relies on Moonshot's automatic prefix caching without sending `cache_control`, and sends `session_id` as `metadata.user_id` for cache routing
+- Shares Anthropic-like tool call ID projection
 - Same image format as `anthropic`
 - Same PDF format as `anthropic`
 
@@ -117,7 +118,8 @@ DeepSeek and Z.AI pin the legacy name via `max_tokens_field`. Generic `openai_ch
 - `supports_reasoning_effort`: true; explicit values pass unchanged through `output_config.effort`
 - Does not send a `thinking` field: current MiniMax models always reason
 - Replays native thinking blocks unchanged across tool loops
-- Shares Anthropic-like ephemeral cache markers and tool call ID projection
+- Relies on MiniMax's automatic prefix caching without sending `cache_control`
+- Shares Anthropic-like tool call ID projection
 - Same image format as `anthropic`
 - Same PDF format as `anthropic`
 
@@ -257,7 +259,9 @@ Native replay state (signatures, encrypted reasoning, provider extras) is valid 
 
 Upstream behavior references:
 
-- Anthropic [preserved thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking): another provider's turn goes back as `text` and `tool_use`; between Claude models thinking may be sent unchanged, which mycode does not do yet. [Prefix checks](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks): what a thinking block is tied to and `prefix_mismatch_behavior`.
+- Anthropic [preserved thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking): another provider's turn goes back as `text` and `tool_use`; between Claude models thinking may be sent unchanged, which mycode does not do yet. [Prefix checks](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks): what a thinking block is tied to and `prefix_mismatch_behavior`. [Prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching): top-level `cache_control` moves the conversation breakpoint automatically and combines with an explicit `system` breakpoint.
+- Moonshot [Messages API](https://platform.kimi.ai/docs/api/messages.md): `cache_control` applies only at the top level (markers inside `messages` are ignored) and only selects the TTL, since prefixes are cached without it; `metadata.user_id` improves session cache hit rates.
+- MiniMax [prompt caching](https://platform.minimax.io/docs/api-reference/text-prompt-caching.md): prefix caching is automatic without `cache_control`.
 - DeepSeek [thinking mode](https://api-docs.deepseek.com/guides/thinking_mode): a request with tools must pass back `reasoning_content` for every earlier turn.
 - Gemini [thought signatures](https://ai.google.dev/gemini-api/docs/generate-content/thought-signatures): replay signatures in their original parts; use the documented dummy signature for transferred tool traces.
 - OpenAI [reasoning](https://developers.openai.com/api/docs/guides/reasoning#preserve-reasoning-without-stored-responses): stateless Responses requests replay the complete native output items. [Prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching): reusable instructions go in the first `developer` message of `input`.

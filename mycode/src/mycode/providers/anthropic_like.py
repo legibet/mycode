@@ -63,25 +63,13 @@ class AnthropicLikeAdapter(ProviderAdapter):
             message = self._serialize_message(replay_message)
             if message["content"]:
                 messages.append(message)
-        # Serialized user messages contain only cacheable blocks and are non-empty.
-        for message in reversed(messages):
-            if message["role"] == "user":
-                message["content"][-1]["cache_control"] = {"type": "ephemeral"}
-                break
-
         payload: dict[str, Any] = {
             "model": request.model,
             "max_tokens": request.max_tokens,
             "messages": messages,
         }
         if request.system:
-            payload["system"] = [
-                {
-                    "type": "text",
-                    "text": request.system,
-                    "cache_control": {"type": "ephemeral"},
-                }
-            ]
+            payload["system"] = request.system
         if request.tools:
             payload["tools"] = [self._serialize_tool(tool) for tool in request.tools]
             payload["tool_choice"] = {"type": "auto"}
@@ -287,6 +275,18 @@ class AnthropicAdapter(AnthropicLikeAdapter):
     @override
     def _build_request_payload(self, request: ProviderRequest) -> dict[str, Any]:
         payload = super()._build_request_payload(request)
+        # Top-level cache_control moves the breakpoint to the last block as the
+        # conversation grows. The system breakpoint keeps tools and system
+        # cached when earlier messages change, as after compaction or rewind.
+        payload["cache_control"] = {"type": "ephemeral"}
+        if request.system:
+            payload["system"] = [
+                {
+                    "type": "text",
+                    "text": request.system,
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ]
         if _has_preserved_thinking(request.model):
             # These models tie each thinking block to the system prompt, tools
             # and earlier messages before it. Compaction or a changed tool set
@@ -319,11 +319,21 @@ class MoonshotAIAdapter(AnthropicLikeAdapter):
     env_api_key_names = ("MOONSHOT_API_KEY",)
     default_models = ("kimi-k3.1-pro", "kimi-k3.1-pro-highspeed")
 
+    @override
+    def _build_request_payload(self, request: ProviderRequest) -> dict[str, Any]:
+        payload = super()._build_request_payload(request)
+        # Moonshot caches prefixes without cache_control; a constant user_id
+        # routes a session's requests to its cache.
+        if request.session_id:
+            payload["metadata"] = {"user_id": request.session_id}
+        return payload
+
 
 class MiniMaxAdapter(AnthropicLikeAdapter):
     """MiniMax's Anthropic-compatible Messages endpoint.
 
     Current MiniMax models always reason and do not need a `thinking` field.
+    Prompt caching is automatic on this endpoint without `cache_control`.
     """
 
     provider_id = "minimax"

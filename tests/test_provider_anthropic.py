@@ -146,7 +146,6 @@ async def test_anthropic_serializes_user_image_and_pdf_blocks(monkeypatch: pytes
                 {
                     "type": "document",
                     "source": {"type": "base64", "media_type": "application/pdf", "data": _PDF_B64},
-                    "cache_control": {"type": "ephemeral"},
                 },
             ],
         }
@@ -244,7 +243,6 @@ async def test_anthropic_normalizes_conflicting_tool_ids_without_collisions(
                     "tool_use_id": second_id,
                     "content": [{"type": "text", "text": "done b"}],
                     "is_error": False,
-                    "cache_control": {"type": "ephemeral"},
                 },
             ],
         },
@@ -426,7 +424,7 @@ async def test_anthropic_drops_thinking_from_other_models(
     }
 
 
-async def test_anthropic_adds_cache_control_to_system_and_last_user_block(
+async def test_anthropic_sets_top_level_and_system_cache_control(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _, sent = await _stream_turn(
@@ -452,9 +450,57 @@ async def test_anthropic_adds_cache_control_to_system_and_last_user_block(
         ),
     )
 
+    assert sent["cache_control"] == {"type": "ephemeral"}
     assert sent["system"] == [{"type": "text", "text": "You are helpful.", "cache_control": {"type": "ephemeral"}}]
-    assert sent["messages"][0] == {"role": "user", "content": [{"type": "text", "text": "first user message"}]}
-    assert sent["messages"][3]["content"][1]["cache_control"] == {"type": "ephemeral"}
+    assert "cache_control" not in sent["messages"][0]["content"][0]
+    assert "cache_control" not in sent["messages"][3]["content"][1]
+
+
+@pytest.mark.parametrize(
+    ("session_id", "expected_metadata"),
+    [
+        pytest.param("session-1", {"user_id": "session-1"}, id="with-session"),
+        pytest.param(None, None, id="without-session"),
+    ],
+)
+async def test_moonshot_sends_session_metadata_without_cache_control(
+    monkeypatch: pytest.MonkeyPatch,
+    session_id: str | None,
+    expected_metadata: dict[str, str] | None,
+) -> None:
+    _, sent = await _stream_turn(
+        monkeypatch,
+        MoonshotAIAdapter(),
+        _request(
+            provider="moonshotai",
+            model="kimi-k3.1-pro",
+            session_id=session_id,
+            system="You are helpful.",
+            messages=[{"role": "user", "content": [{"type": "text", "text": "hello"}]}],
+        ),
+    )
+
+    assert "cache_control" not in sent
+    assert sent["system"] == "You are helpful."
+    assert "cache_control" not in sent["messages"][0]["content"][0]
+    assert sent.get("metadata") == expected_metadata
+
+
+async def test_minimax_omits_cache_control(monkeypatch: pytest.MonkeyPatch) -> None:
+    _, sent = await _stream_turn(
+        monkeypatch,
+        MiniMaxAdapter(),
+        _request(
+            provider="minimax",
+            model="MiniMax-M4",
+            system="You are helpful.",
+            messages=[{"role": "user", "content": [{"type": "text", "text": "hello"}]}],
+        ),
+    )
+
+    assert "cache_control" not in sent
+    assert sent["system"] == "You are helpful."
+    assert "cache_control" not in sent["messages"][0]["content"][0]
 
 
 @pytest.mark.parametrize(
