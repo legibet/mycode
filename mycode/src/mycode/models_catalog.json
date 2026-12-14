@@ -1612,70 +1612,6 @@
       "supports_image_input": true,
       "supports_pdf_input": true
     },
-    "gpt-5": {
-      "context_window": 400000,
-      "cost": {
-        "cache_read": 0.125,
-        "input": 1.25,
-        "output": 10
-      },
-      "max_output_tokens": 128000,
-      "reasoning_efforts": [
-        "minimal",
-        "low",
-        "medium",
-        "high"
-      ],
-      "supports_image_input": true,
-      "supports_pdf_input": false
-    },
-    "gpt-5-mini": {
-      "context_window": 400000,
-      "cost": {
-        "cache_read": 0.025,
-        "input": 0.25,
-        "output": 2
-      },
-      "max_output_tokens": 128000,
-      "reasoning_efforts": [
-        "minimal",
-        "low",
-        "medium",
-        "high"
-      ],
-      "supports_image_input": true,
-      "supports_pdf_input": false
-    },
-    "gpt-5-nano": {
-      "context_window": 400000,
-      "cost": {
-        "cache_read": 0.005,
-        "input": 0.05,
-        "output": 0.4
-      },
-      "max_output_tokens": 128000,
-      "reasoning_efforts": [
-        "minimal",
-        "low",
-        "medium",
-        "high"
-      ],
-      "supports_image_input": true,
-      "supports_pdf_input": false
-    },
-    "gpt-5-pro": {
-      "context_window": 400000,
-      "cost": {
-        "input": 15,
-        "output": 120
-      },
-      "max_output_tokens": 272000,
-      "reasoning_efforts": [
-        "high"
-      ],
-      "supports_image_input": true,
-      "supports_pdf_input": false
-    },
     "gpt-5.1": {
       "context_window": 400000,
       "cost": {
@@ -2075,6 +2011,35 @@
       "supports_image_input": true,
       "supports_pdf_input": true
     },
+    "gpt-6-luna-healthcare": {
+      "context_window": 1050000,
+      "cost": {
+        "cache_read": 0.01,
+        "cache_write": 0.125,
+        "input": 0.1,
+        "output": 0.5,
+        "tiers": [
+          {
+            "cache_read": 0.02,
+            "cache_write": 0.25,
+            "input": 0.2,
+            "output": 0.75,
+            "size": 272000
+          }
+        ]
+      },
+      "max_output_tokens": 128000,
+      "reasoning_efforts": [
+        "none",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "supports_image_input": true,
+      "supports_pdf_input": true
+    },
     "gpt-6-sol": {
       "context_window": 1050000,
       "cost": {
@@ -2159,6 +2124,35 @@
       "supports_pdf_input": true
     },
     "gpt-6.1-terra": {
+      "context_window": 1050000,
+      "cost": {
+        "cache_read": 0.05,
+        "cache_write": 1.25,
+        "input": 1,
+        "output": 5,
+        "tiers": [
+          {
+            "cache_read": 0.1,
+            "cache_write": 2.5,
+            "input": 2,
+            "output": 7.5,
+            "size": 272000
+          }
+        ]
+      },
+      "max_output_tokens": 128000,
+      "reasoning_efforts": [
+        "none",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "supports_image_input": true,
+      "supports_pdf_input": true
+    },
+    "gpt-6.1-terra-healthcare": {
       "context_window": 1050000,
       "cost": {
         "cache_read": 0.05,
@@ -2284,6 +2278,62 @@
             "cache_write": 5,
             "input": 4,
             "output": 15,
+            "size": 272000
+          }
+        ]
+      },
+      "max_output_tokens": 128000,
+      "reasoning_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "supports_image_input": true,
+      "supports_pdf_input": true
+    },
+    "gpt-6.3-astra": {
+      "context_window": 1050000,
+      "cost": {
+        "cache_read": 0.4,
+        "cache_write": 10,
+        "input": 8,
+        "output": 40,
+        "tiers": [
+          {
+            "cache_read": 0.8,
+            "cache_write": 20,
+            "input": 16,
+            "output": 60,
+            "size": 272000
+          }
+        ]
+      },
+      "max_output_tokens": 128000,
+      "reasoning_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "supports_image_input": true,
+      "supports_pdf_input": true
+    },
+    "gpt-6.3-astra-healthcare": {
+      "context_window": 1050000,
+      "cost": {
+        "cache_read": 0.4,
+        "cache_write": 10,
+        "input": 8,
+        "output": 40,
+        "tiers": [
+          {
+            "cache_read": 0.8,
+            "cache_write": 20,
+            "input": 16,
+            "output": 60,
             "size": 272000
           }
         ]
@@ -2677,21 +2727,6 @@
         "high"
       ],
       "supports_image_input": true,
-      "supports_pdf_input": false
-    },
-    "hy4-preview": {
-      "context_window": 1048576,
-      "cost": {
-        "cache_read": 0.042,
-        "input": 0.834,
-        "output": 2.501
-      },
-      "max_output_tokens": 65536,
-      "reasoning_efforts": [
-        "none",
-        "high"
-      ],
-      "supports_image_input": false,
       "supports_pdf_input": false
     },
     "image-01": {
@@ -3299,37 +3334,6 @@
       "max_output_tokens": 16000,
       "reasoning_efforts": null,
       "supports_image_input": false,
-      "supports_pdf_input": false
-    },
-    "o3": {
-      "context_window": 200000,
-      "cost": {
-        "cache_read": 0.5,
-        "input": 2,
-        "output": 8
-      },
-      "max_output_tokens": 100000,
-      "reasoning_efforts": [
-        "low",
-        "medium",
-        "high"
-      ],
-      "supports_image_input": true,
-      "supports_pdf_input": true
-    },
-    "o3-pro": {
-      "context_window": 200000,
-      "cost": {
-        "input": 20,
-        "output": 80
-      },
-      "max_output_tokens": 100000,
-      "reasoning_efforts": [
-        "low",
-        "medium",
-        "high"
-      ],
-      "supports_image_input": true,
       "supports_pdf_input": false
     },
     "qwen-flash": {
