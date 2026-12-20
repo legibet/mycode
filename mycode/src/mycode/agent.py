@@ -91,8 +91,15 @@ from mycode.usage import Cost, Usage, add_cost, add_usage, estimate_cost
 
 logger = logging.getLogger(__name__)
 
-# Tokens left free between the context and the output limit of a request; the context size is partly an estimate.
+# Sizing the output limit: the estimated part of the context (four characters
+# per token) runs low on code, numbers and CJK text, so it counts this many
+# times. The margin covers what neither part counts, such as chat template
+# tokens.
+_ESTIMATE_FACTOR = 2
 _OUTPUT_MARGIN_TOKENS = 4_096
+# Floor of the lowered output limit. With the estimate counted twice, the true
+# room is usually larger than the computed room.
+_MIN_OUTPUT_TOKENS = 4_096
 
 PersistCallback = Callable[[ConversationMessage], Awaitable[None]]
 
@@ -1131,28 +1138,31 @@ class Agent:
         notices.
 
         The output limit is the model's maximum, lowered to the room the
-        context leaves in the window. With no room left it is not lowered: the
-        provider decides whether the request fits.
+        context leaves in the window, but not below ``_MIN_OUTPUT_TOKENS``.
+        The room counts the reported part of the context once and the
+        estimated part ``_ESTIMATE_FACTOR`` times.
         """
 
         messages = project(history, self.transcript_path)
         if self.include_current_date:
             messages = _with_date_notices(messages)
-        messages = [*messages, *extra]
         tools = [spec.definition for spec in self.tools.values()]
-        context = context_size(history)
-        if context is None:
+        if (size := context_size(history)) is not None:
+            reported, estimated = size
+        else:
             # No response has reported usage for this context: estimate the whole request.
-            context = sum(map(estimate_tokens, messages)) + (len(self.system) + len(json.dumps(tools))) // 4
-        room = self.context_window - context - _OUTPUT_MARGIN_TOKENS
+            reported = 0
+            estimated = sum(map(estimate_tokens, messages)) + (len(self.system) + len(json.dumps(tools))) // 4
+        estimated += sum(map(estimate_tokens, extra))
+        room = self.context_window - reported - _ESTIMATE_FACTOR * estimated - _OUTPUT_MARGIN_TOKENS
         return ProviderRequest(
             provider=self.provider,
             model=self.model,
             session_id=self.session_id,
-            messages=messages,
+            messages=[*messages, *extra],
             system=self.system,
             tools=tools,
-            max_tokens=min(self.max_tokens, room) if room > 0 else self.max_tokens,
+            max_tokens=min(self.max_tokens, max(room, _MIN_OUTPUT_TOKENS)),
             api_key=self.api_key,
             api_base=self.api_base,
             reasoning_effort=self.reasoning_effort,

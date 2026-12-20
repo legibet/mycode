@@ -507,10 +507,11 @@ async def test_output_limit_fits_the_room_the_context_leaves() -> None:
 
     first, second, third = adapter.requests
     assert first.max_tokens == 50_000
-    # 70,000 tokens reported, plus about 10,000 for the tool result.
-    assert 0 < second.max_tokens <= 100_000 - 80_000
-    # No room is left by this measure: the limit is not lowered and the provider decides.
-    assert third.max_tokens == 50_000
+    # 70,000 tokens reported, plus 10,000 estimated for the tool result,
+    # counted twice, plus the 4,096-token margin.
+    assert second.max_tokens == 100_000 - 70_000 - 2 * 10_000 - 4_096
+    # No room is left by this measure: the limit drops to its floor.
+    assert third.max_tokens == 4_096
 
 
 @pytest.mark.asyncio
@@ -532,8 +533,9 @@ async def test_output_limit_of_the_summary_request_ignores_the_tail() -> None:
     assert agent.messages[5]["meta"]["keep_from"] == 3
     assert adapter.requests[2].max_tokens == 50_000
     # No response has reported usage after the marker: the request with the
-    # 75,000-token tail is sized by an estimate.
-    assert 0 < adapter.requests[3].max_tokens <= 100_000 - 75_000
+    # 75,000-token tail is sized by an estimate, which counted twice leaves
+    # no room, so the limit drops to its floor.
+    assert adapter.requests[3].max_tokens == 4_096
 
 
 @pytest.mark.asyncio

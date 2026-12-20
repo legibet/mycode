@@ -100,11 +100,11 @@ def estimate_tokens(message: ConversationMessage) -> int:
     return chars // 4 + attachments * ATTACHMENT_TOKENS
 
 
-def context_size(messages: list[ConversationMessage]) -> int | None:
+def context_size(messages: list[ConversationMessage]) -> tuple[int, int] | None:
     """Tokens of the context the next request sends, or ``None`` when no response after the latest marker reported usage.
 
-    The size is the usage the last valid response reported plus an estimate of
-    the messages after it.
+    Returns ``(reported, estimated)``: the usage the last valid response
+    reported, and an estimate of the messages after it.
     """
 
     for i in range(len(messages) - 1, _latest_marker(messages), -1):
@@ -113,7 +113,7 @@ def context_size(messages: list[ConversationMessage]) -> int | None:
         if message["role"] != "assistant" or meta.get("stop_reason") in ("error", "cancelled"):
             continue
         if total := (meta.get("usage") or {}).get("total_tokens"):
-            return total + sum(estimate_tokens(later) for later in messages[i + 1 :])
+            return total, sum(estimate_tokens(later) for later in messages[i + 1 :])
     return None
 
 
@@ -122,8 +122,8 @@ def should_compact(messages: list[ConversationMessage], context_window: int, thr
 
     if threshold <= 0:
         return False
-    tokens = context_size(messages)
-    return tokens is not None and tokens >= context_window * threshold
+    size = context_size(messages)
+    return size is not None and sum(size) >= context_window * threshold
 
 
 def _starts_step(message: ConversationMessage) -> bool:
