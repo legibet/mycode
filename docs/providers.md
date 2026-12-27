@@ -238,12 +238,14 @@ Adapters persist only these canonical values: `stop`, `tool_use`, `length`, `err
 
 | adapter          | provider values                                                                                                                                        |
 | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Anthropic-like   | `end_turn`, `stop_sequence` -> `stop`; `tool_use` -> `tool_use`; `max_tokens`, `model_context_window_exceeded` -> `length`                             |
+| Anthropic-like   | `end_turn`, `stop_sequence` -> `stop`; `tool_use` -> `tool_use`; `max_tokens`, `model_context_window_exceeded` -> `length`; `refusal` -> `error`       |
 | OpenAI Chat      | `stop` -> `stop`; `tool_calls`, `function_call` -> `tool_use`; `length`, `model_context_window_exceeded` -> `length`; `content_filter` -> `error`      |
 | Gemini           | `STOP` -> `stop`; `MAX_TOKENS` -> `length`; documented safety, policy, recitation, and malformed tool-call reasons -> `error`                          |
 | OpenAI Responses | `completed` -> `stop` or `tool_use` from output items; `incomplete.max_output_tokens` -> `length`; `incomplete.content_filter` and `failed` -> `error` |
 
 An adapter returns `unknown` for a provider value outside its documented mapping. Raw provider values are not stored in assistant metadata.
+
+For an `error` response, an adapter may set `meta.error` to the provider's own reason, as Anthropic-like adapters do for a refusal. Otherwise the Agent stores a generic message.
 
 ## Message Replay
 

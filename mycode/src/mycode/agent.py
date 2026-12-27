@@ -492,7 +492,7 @@ class Agent:
             meta = assistant_message["meta"]
             stop_reason = meta.get("stop_reason")
             if stop_reason == "error":
-                meta["error"] = "provider returned an error response"
+                meta.setdefault("error", "provider returned an error response")
             await self._commit(assistant_message, on_persist)
 
             context_tokens = (meta.get("usage") or {}).get("total_tokens")

@@ -402,7 +402,16 @@ async def test_invalid_tool_calls_are_reported_without_execution(
     assert SessionStore(data_dir=tmp_path).load_messages_sync(agent.session_id) == agent.messages
 
 
-async def test_provider_error_message_ends_turn_without_executing_tools(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("meta", "error"),
+    [
+        ({"stop_reason": "error"}, "provider returned an error response"),
+        ({"stop_reason": "error", "error": "blocked by policy"}, "blocked by policy"),
+    ],
+)
+async def test_provider_error_message_ends_turn_without_executing_tools(
+    tmp_path: Path, meta: MessageMeta, error: str
+) -> None:
     calls: list[str] = []
 
     @tool
@@ -412,14 +421,14 @@ async def test_provider_error_message_ends_turn_without_executing_tools(tmp_path
         calls.append(value)
         return value
 
-    adapter = _FakeProviderAdapter([_tool_turn("optional_tool", meta={"stop_reason": "error"})])
+    adapter = _FakeProviderAdapter([_tool_turn("optional_tool", meta=meta)])
     agent = _new_agent(tmp_path, tools=[optional_tool])
 
     with patch("mycode.agent.get_provider_adapter", return_value=adapter):
         events = _chat_events(await _collect_events(agent.achat("run the tool")))
 
-    assert events == [ErrorEvent(message="provider returned an error response")]
-    assert agent.messages[-1]["meta"]["error"] == "provider returned an error response"
+    assert events == [ErrorEvent(message=error)]
+    assert agent.messages[-1]["meta"]["error"] == error
     assert calls == []
     assert len(adapter.message_snapshots) == 1
 

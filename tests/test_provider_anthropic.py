@@ -662,3 +662,32 @@ async def test_anthropic_like_normalizes_usage_details(
     meta = _final_message(events)["meta"]
     assert meta["usage"] == expected_usage
     assert "native" not in meta
+
+
+@pytest.mark.parametrize(
+    ("explanation", "error"),
+    [
+        pytest.param("This request could enable cyber harm.", "This request could enable cyber harm.", id="explained"),
+        pytest.param(None, "the model refused the request", id="unexplained"),
+    ],
+)
+async def test_anthropic_reports_a_refusal_as_an_error(
+    monkeypatch: pytest.MonkeyPatch, explanation: str | None, error: str
+) -> None:
+    events, _ = await _stream_turn(
+        monkeypatch,
+        AnthropicAdapter(),
+        _request(),
+        final_message=_Obj(
+            id="msg_1",
+            model="claude-sonnet-5",
+            stop_reason="refusal",
+            stop_details=_Obj(type="refusal", category=None, explanation=explanation),
+            content=[],
+            usage=_Obj(input_tokens=10, output_tokens=0),
+        ),
+    )
+
+    meta = _final_message(events)["meta"]
+    assert meta["stop_reason"] == "error"
+    assert meta["error"] == error
