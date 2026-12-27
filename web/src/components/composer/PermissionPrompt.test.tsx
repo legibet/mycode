@@ -7,25 +7,41 @@ import { PermissionPrompt } from "@/components/composer/PermissionPrompt";
 const REQUEST = { request_id: "req-1", tool_use_id: "call-1", tool_name: "bash", preview: "ls" };
 
 describe("PermissionPrompt", () => {
-  it("allows on Enter in the prompt and denies on Escape", async () => {
+  it("leaves focus and Enter to the field the user is typing in", async () => {
     const user = userEvent.setup();
     const onDecide = vi.fn();
-    render(<PermissionPrompt request={REQUEST} onDecide={onDecide} />);
+    const { rerender } = render(<input key="input" />);
+    await user.click(screen.getByRole("textbox"));
 
-    await user.keyboard("{Enter}{Escape}");
-
-    expect(onDecide.mock.calls).toEqual([["allow"], ["deny"]]);
-  });
-
-  it("denies once when Enter activates the focused Deny button", async () => {
-    const user = userEvent.setup();
-    const onDecide = vi.fn();
-    render(<PermissionPrompt request={REQUEST} onDecide={onDecide} />);
-
-    screen.getByRole("button", { name: "Deny" }).focus();
+    rerender(
+      <>
+        <PermissionPrompt request={REQUEST} onDecide={onDecide} />
+        <input key="input" />
+      </>,
+    );
     await user.keyboard("{Enter}");
 
-    expect(onDecide).toHaveBeenCalledExactlyOnceWith("deny");
+    expect(onDecide).not.toHaveBeenCalled();
+  });
+
+  it("takes one decision, and another only after sending it failed", async () => {
+    const user = userEvent.setup();
+    let fail!: (error: Error) => void;
+    const onDecide = vi
+      .fn<(decision: "allow" | "deny") => Promise<void>>()
+      .mockReturnValueOnce(new Promise((_, reject) => (fail = reject)))
+      .mockResolvedValueOnce();
+    render(<PermissionPrompt request={REQUEST} onDecide={onDecide} />);
+
+    await user.click(screen.getByRole("button", { name: "Allow" }));
+    await user.click(screen.getByRole("button", { name: /deny/i }));
+    expect(onDecide.mock.calls).toEqual([["allow"]]);
+
+    fail(new Error("server error"));
+    expect(await screen.findByText("server error")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /deny/i }));
+    expect(onDecide.mock.calls).toEqual([["allow"], ["deny"]]);
+    expect(screen.queryByText("server error")).not.toBeInTheDocument();
   });
 
   it("names a tool without a title of its own, such as an MCP tool", () => {

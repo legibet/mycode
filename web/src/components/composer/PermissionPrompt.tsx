@@ -6,8 +6,8 @@
  * payload is typeset; the shell never changes.
  */
 
-import { CornerDownLeft, SquareCode, Terminal } from "lucide-react";
-import { type KeyboardEvent, memo, useCallback } from "react";
+import { SquareCode, Terminal } from "lucide-react";
+import { type KeyboardEvent, memo, useState } from "react";
 
 import { toolLabel } from "@/components/messages/toolArgs";
 import { TOOL_ICON } from "@/components/messages/toolIcons";
@@ -26,7 +26,8 @@ const TOOL_TITLE: Record<string, string> = {
 
 interface PermissionPromptProps {
   request: PermissionRequest;
-  onDecide: (decision: "allow" | "deny") => void;
+  /** Rejects when the decision could not be sent. */
+  onDecide: (decision: "allow" | "deny") => Promise<void>;
 }
 
 /**
@@ -60,25 +61,35 @@ function Payload({ toolName, preview }: { toolName: string; preview: string }) {
   );
 }
 
+/**
+ * One request's prompt; key it by `request_id`. It never takes focus: the user
+ * may be typing, and a key meant for the composer must not answer it.
+ */
 export const PermissionPrompt = memo(function PermissionPrompt({
   request,
   onDecide,
 }: PermissionPromptProps) {
-  const setDialogElement = useCallback((el: HTMLDivElement | null) => {
-    el?.focus();
-  }, []);
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
-  const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    // Enter on a focused button is that button's own click.
-    if (event.key === "Enter" && event.target === event.currentTarget) {
-      event.preventDefault();
-      onDecide("allow");
-    } else if (event.key === "Escape") {
-      // Escape answers the prompt; it does not also close a dialog around it.
-      event.preventDefault();
-      event.stopPropagation();
-      onDecide("deny");
+  const decide = async (decision: "allow" | "deny") => {
+    setSending(true);
+    setError(null);
+    try {
+      // Once sent, the buttons stay disabled until permission_resolved removes the prompt.
+      await onDecide(decision);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to send the decision");
+      setSending(false);
     }
+  };
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    if (event.key !== "Escape" || sending) return;
+    // Escape answers the prompt; it does not also close a dialog around it.
+    event.preventDefault();
+    event.stopPropagation();
+    void decide("deny");
   };
 
   const Icon = TOOL_ICON[request.tool_name] ?? Terminal;
@@ -87,15 +98,11 @@ export const PermissionPrompt = memo(function PermissionPrompt({
 
   return (
     <div className="mx-auto max-w-4xl px-5 pt-3 pb-1 max-md:max-w-none max-md:px-3 max-md:pt-2">
-      {/* oxlint-disable-next-line jsx-a11y/no-noninteractive-element-interactions -- the dialog owns its keyboard shortcuts */}
-      <div
-        key={request.request_id}
-        ref={setDialogElement}
-        role="dialog"
+      {/* oxlint-disable-next-line jsx-a11y/no-noninteractive-element-interactions -- Escape on one of its buttons denies */}
+      <section
         aria-label="Tool permission request"
-        tabIndex={-1}
         onKeyDown={handleKeyDown}
-        className="flex animate-fade-in-up flex-col gap-3 rounded-lg bg-card px-3.5 py-3 shadow-card focus:outline-none"
+        className="flex animate-fade-in-up flex-col gap-3 rounded-lg bg-card px-3.5 py-3 shadow-card"
       >
         <div className="flex items-center gap-2">
           {/* Gives the header row enough weight to hold its end of the panel,
@@ -103,7 +110,10 @@ export const PermissionPrompt = memo(function PermissionPrompt({
           <span className="grid size-6 shrink-0 place-items-center rounded-md bg-primary/10 text-primary">
             <Icon className="size-3.5" aria-hidden="true" />
           </span>
-          <span className="shrink-0 text-sm text-foreground/90">{title}</span>
+          {/* Announced by screen readers, since the prompt does not take focus. */}
+          <span role="alert" className="shrink-0 text-sm text-foreground/90">
+            {title}
+          </span>
           {/* A subagent's call names the agent asking, as the TUI does, and a
               call made by code names the script, as its row is titled. */}
           {(request.agent || request.script) && (
@@ -122,29 +132,36 @@ export const PermissionPrompt = memo(function PermissionPrompt({
 
         {request.preview && <Payload toolName={request.tool_name} preview={request.preview} />}
 
+        {error && (
+          <p role="alert" className="text-xs text-destructive">
+            {error}
+          </p>
+        )}
+
         <div className="flex items-center justify-end gap-1">
-          <Button size="sm" className="text-xs" onClick={() => onDecide("allow")}>
+          <Button
+            size="sm"
+            className="text-xs"
+            disabled={sending}
+            onClick={() => void decide("allow")}
+          >
             Allow
-            <CornerDownLeft
-              data-icon="inline-end"
-              className="size-3 opacity-70"
-              aria-hidden="true"
-            />
           </Button>
           <Button
             variant="secondary"
             size="sm"
             className="text-xs font-normal"
-            onClick={() => onDecide("deny")}
+            disabled={sending}
+            onClick={() => void decide("deny")}
           >
-            Deny
+            Deny & stop
             {/* No color of its own: it inherits the label's. */}
             <span className="text-2xs tracking-wider uppercase" aria-hidden="true">
               esc
             </span>
           </Button>
         </div>
-      </div>
+      </section>
     </div>
   );
 });
