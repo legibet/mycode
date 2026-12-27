@@ -856,15 +856,25 @@ describe("useChat", () => {
       });
     });
 
-    // A failed POST must keep the prompt visible so the user can retry.
+    // A failed POST must keep the prompt visible, expose an error, and allow retry.
     await act(async () => {
       await result.current.decidePermission("allow");
     });
     expect(result.current.pendingPermission?.request_id).toBe("req-1");
+    expect(result.current.permissionDecision).toBeNull();
+    expect(result.current.permissionError).toBe("server error. Try again.");
 
     await act(async () => {
       await result.current.decidePermission("allow");
     });
+    expect(result.current.permissionDecision).toBe("allow");
+    expect(result.current.permissionError).toBeNull();
+
+    // A duplicate click before permission_resolved is ignored.
+    await act(async () => {
+      await result.current.decidePermission("deny");
+    });
+
     expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/decide"))).toEqual([
       [
         "/api/runs/run-3/decide",
@@ -892,6 +902,86 @@ describe("useChat", () => {
       decision: "allow",
     });
     await waitFor(() => expect(result.current.pendingPermission).toBeNull());
+    expect(result.current.permissionDecision).toBeNull();
+    expect(result.current.permissionCount).toBe(0);
+
+    live.end();
+    await waitFor(() => expect(result.current.loading).toBe(false));
+  });
+
+  it("tracks queued permissionCount and guards concurrent in-flight decide requests", async () => {
+    const live = openStream();
+    let resolveDecide!: (response: Response) => void;
+    const decidePromise = new Promise<Response>((resolve) => {
+      resolveDecide = resolve;
+    });
+    const fetchMock = mockFetch({
+      "/api/sessions?cwd=": createJsonResponse({
+        sessions: [{ id: "session-3", title: "Parallel" }],
+      }),
+      "/api/sessions/session-3": createSessionResponse({
+        session: { id: "session-3", title: "Parallel" },
+        messages: [],
+        active_run: {
+          id: "run-3",
+          session_id: "session-3",
+          kind: "chat",
+          status: "running",
+          last_seq: 2,
+        },
+        pending_events: [
+          {
+            type: "permission_request",
+            seq: 1,
+            request_id: "req-1",
+            tool_use_id: "call-1",
+            tool_name: "bash",
+            preview: "ls",
+          },
+          {
+            type: "permission_request",
+            seq: 2,
+            request_id: "req-2",
+            tool_use_id: "call-2",
+            tool_name: "bash",
+            preview: "pwd",
+          },
+        ],
+      }),
+      "/api/runs/run-3/stream?after=2": live.response,
+      "/api/runs/run-3/decide": () => decidePromise,
+    });
+
+    const { result } = renderChatHook();
+    await waitFor(() => expect(result.current.permissionCount).toBe(2));
+    expect(result.current.pendingPermission?.request_id).toBe("req-1");
+
+    // Two concurrent calls for the same request_id send only one POST.
+    let first!: Promise<void>;
+    let second!: Promise<void>;
+    act(() => {
+      first = result.current.decidePermission("allow");
+      second = result.current.decidePermission("allow");
+    });
+    expect(result.current.permissionDecision).toBe("allow");
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/decide"))).toHaveLength(1);
+
+    await act(async () => {
+      resolveDecide(createJsonResponse({ status: "ok" }));
+      await Promise.all([first, second]);
+    });
+    expect(result.current.permissionDecision).toBe("allow");
+
+    // Resolving req-1 advances to req-2 with a fresh unlocked state.
+    live.emit({
+      type: "permission_resolved",
+      seq: 3,
+      request_id: "req-1",
+      decision: "allow",
+    });
+    await waitFor(() => expect(result.current.pendingPermission?.request_id).toBe("req-2"));
+    expect(result.current.permissionCount).toBe(1);
+    expect(result.current.permissionDecision).toBeNull();
 
     live.end();
     await waitFor(() => expect(result.current.loading).toBe(false));

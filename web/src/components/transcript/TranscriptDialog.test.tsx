@@ -415,15 +415,17 @@ describe("TranscriptDialog", () => {
         preview: "ls",
         agent: "Map the config",
       },
+      permissionCount: 2,
     });
 
     const prompt = within(screen.getByRole("dialog", { name: "Agent transcript" })).getByRole(
-      "dialog",
+      "region",
       {
         name: "Tool permission request",
       },
     );
     expect(within(prompt).getByText("agent: Map the config")).toBeInTheDocument();
+    expect(within(prompt).getByText("1 of 2")).toBeInTheDocument();
     await user.click(within(prompt).getByRole("button", { name: /allow/i }));
     await user.keyboard("{Escape}");
 
