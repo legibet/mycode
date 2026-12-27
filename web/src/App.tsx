@@ -337,7 +337,11 @@ function AppContent() {
             <div className="shrink-0 pb-4 max-md:pb-1">
               {/* While the transcript dialog covers the chat, the prompt shows in it instead. */}
               {pendingPermission && !transcript && (
-                <PermissionPrompt request={pendingPermission} onDecide={decidePermission} />
+                <PermissionPrompt
+                  key={pendingPermission.request_id}
+                  request={pendingPermission}
+                  onDecide={decidePermission}
+                />
               )}
               <InputArea
                 key={config.cwd}

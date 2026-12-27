@@ -730,28 +730,23 @@ export function useChat(
 
   const pendingPermission = chatState.permissions[0] ?? null;
 
+  /** Answer the pending request; throws when the answer could not be sent. */
   const decidePermission = useCallback(
     async (decision: "allow" | "deny") => {
       const runId = activeRunRef.current?.id;
-      if (!pendingPermission || !runId) return;
+      if (!pendingPermission || !runId) throw new Error("Not connected to the run");
 
       // permission_resolved drives the clear; pre-clearing here would strand
       // the prompt if this POST fails while the server-side wait is still pending.
-      try {
-        const res = await fetch(`/api/runs/${encodeURIComponent(runId)}/decide`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            request_id: pendingPermission.request_id,
-            decision,
-          }),
-        });
-        if (!res.ok) {
-          console.error(`Decide POST failed: ${res.status}`);
-        }
-      } catch (e) {
-        console.error("Failed to send decision:", e);
-      }
+      const res = await fetch(`/api/runs/${encodeURIComponent(runId)}/decide`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          request_id: pendingPermission.request_id,
+          decision,
+        }),
+      });
+      if (!res.ok) throw await readApiError(res, `Failed to send the decision (${res.status})`);
     },
     [activeRunRef, pendingPermission],
   );

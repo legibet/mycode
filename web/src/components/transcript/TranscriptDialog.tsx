@@ -40,7 +40,7 @@ interface TranscriptDialogProps extends ViewProps {
   /** The parent session's next permission request. The dialog covers the chat's
    * prompt, so the request is answered here while it is open. */
   permission: PermissionRequest | null;
-  onDecidePermission: (decision: "allow" | "deny") => void;
+  onDecidePermission: (decision: "allow" | "deny") => Promise<void>;
 }
 
 export function TranscriptDialog({
@@ -92,7 +92,11 @@ export function TranscriptDialog({
       {/* Not while it closes: the composer shows the prompt again from then on. */}
       {transcript && permission && (
         <div className="shrink-0 pb-3 max-md:pb-[calc(0.75rem+env(safe-area-inset-bottom))]">
-          <PermissionPrompt request={permission} onDecide={onDecidePermission} />
+          <PermissionPrompt
+            key={permission.request_id}
+            request={permission}
+            onDecide={onDecidePermission}
+          />
         </div>
       )}
     </ResponsiveDialog>

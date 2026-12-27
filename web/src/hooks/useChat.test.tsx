@@ -858,7 +858,7 @@ describe("useChat", () => {
 
     // A failed POST must keep the prompt visible so the user can retry.
     await act(async () => {
-      await result.current.decidePermission("allow");
+      await expect(result.current.decidePermission("allow")).rejects.toThrow("server error");
     });
     expect(result.current.pendingPermission?.request_id).toBe("req-1");
 

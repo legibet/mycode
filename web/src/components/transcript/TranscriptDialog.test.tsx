@@ -418,16 +418,18 @@ describe("TranscriptDialog", () => {
     });
 
     const prompt = within(screen.getByRole("dialog", { name: "Agent transcript" })).getByRole(
-      "dialog",
+      "region",
       {
         name: "Tool permission request",
       },
     );
     expect(within(prompt).getByText("agent: Map the config")).toBeInTheDocument();
-    await user.click(within(prompt).getByRole("button", { name: /allow/i }));
+    // The dialog moves focus to its own button once it has opened.
+    await waitFor(() => expect(screen.getByRole("button", { name: "Close" })).toHaveFocus());
+    within(prompt).getByRole("button", { name: "Allow" }).focus();
     await user.keyboard("{Escape}");
 
-    expect(onDecidePermission.mock.calls).toEqual([["allow"], ["deny"]]);
+    expect(onDecidePermission).toHaveBeenCalledExactlyOnceWith("deny");
     expect(onClose).not.toHaveBeenCalled();
   });
 
