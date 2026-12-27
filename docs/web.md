@@ -126,6 +126,7 @@ When a chat stream ends, the pending lists empty in one step:
 - Esc stops the active run; ⌘K / Ctrl+K opens `SessionSearch`. Both handlers live in `App` and yield to an event already handled, an active IME composition, or an open dialog. An open popover, such as the jobs panel, takes Esc first.
 - Running background jobs and queued messages share a card above the composer. Queued messages have actions to steer, edit, or remove.
 - While jobs run, the card shows a bar with an icon and count per kind and the longest elapsed time. It opens a panel listing each job with its label, elapsed time, and Stop. A command's row shows that command's live log in the panel; an agent's row opens its transcript.
+- `PermissionPrompt` never takes focus, so keys typed into the composer cannot answer it. Its buttons stay disabled from a decision until `permission_resolved`, and a decision that fails to send shows its error and can be retried.
 - `PermissionPrompt` titles a tool that has no title of its own by its label, such as `Run github: get_issue?`. It shows `agent: <description>` when a subagent asks, and the `python` call's description (`script`) for a nested call.
 
 ## Transcript Dialog

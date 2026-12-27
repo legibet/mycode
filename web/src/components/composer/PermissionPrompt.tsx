@@ -7,7 +7,7 @@
  */
 
 import { SquareCode, Terminal } from "lucide-react";
-import { type KeyboardEvent, memo } from "react";
+import { type KeyboardEvent, memo, useState } from "react";
 
 import { toolLabel } from "@/components/messages/toolArgs";
 import { TOOL_ICON } from "@/components/messages/toolIcons";
@@ -26,10 +26,8 @@ const TOOL_TITLE: Record<string, string> = {
 
 interface PermissionPromptProps {
   request: PermissionRequest;
-  onDecide: (decision: "allow" | "deny") => void;
-  permissionCount?: number | undefined;
-  submittingDecision?: "allow" | "deny" | null | undefined;
-  error?: string | null | undefined;
+  /** Rejects when the decision could not be sent. */
+  onDecide: (decision: "allow" | "deny") => Promise<void>;
 }
 
 /**
@@ -63,24 +61,35 @@ function Payload({ toolName, preview }: { toolName: string; preview: string }) {
   );
 }
 
+/**
+ * One request's prompt; key it by `request_id`. It never takes focus: the user
+ * may be typing, and a key meant for the composer must not answer it.
+ */
 export const PermissionPrompt = memo(function PermissionPrompt({
   request,
   onDecide,
-  permissionCount = 1,
-  submittingDecision = null,
-  error = null,
 }: PermissionPromptProps) {
-  const isSubmitting = submittingDecision !== null;
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
-  const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key === "Escape") {
-      // Escape answers the prompt when focus is inside it, without closing a dialog around it.
-      event.preventDefault();
-      event.stopPropagation();
-      if (!isSubmitting) {
-        onDecide("deny");
-      }
+  const decide = async (decision: "allow" | "deny") => {
+    setSending(true);
+    setError(null);
+    try {
+      // Once sent, the buttons stay disabled until permission_resolved removes the prompt.
+      await onDecide(decision);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to send the decision");
+      setSending(false);
     }
+  };
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    if (event.key !== "Escape" || sending) return;
+    // Escape answers the prompt; it does not also close a dialog around it.
+    event.preventDefault();
+    event.stopPropagation();
+    void decide("deny");
   };
 
   const Icon = TOOL_ICON[request.tool_name] ?? Terminal;
@@ -89,43 +98,34 @@ export const PermissionPrompt = memo(function PermissionPrompt({
 
   return (
     <div className="mx-auto max-w-4xl px-5 pt-3 pb-1 max-md:max-w-none max-md:px-3 max-md:pt-2">
-      {/* oxlint-disable-next-line jsx-a11y/no-noninteractive-element-interactions -- the prompt handles Escape while focus is inside it */}
-      <div
-        key={request.request_id}
-        role="region"
+      {/* oxlint-disable-next-line jsx-a11y/no-noninteractive-element-interactions -- Escape on one of its buttons denies */}
+      <section
         aria-label="Tool permission request"
-        aria-live="polite"
-        aria-busy={isSubmitting || undefined}
-        tabIndex={-1}
         onKeyDown={handleKeyDown}
-        className="flex animate-fade-in-up flex-col gap-3 rounded-lg bg-card px-3.5 py-3 shadow-card focus:outline-none"
+        className="flex animate-fade-in-up flex-col gap-3 rounded-lg bg-card px-3.5 py-3 shadow-card"
       >
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex min-w-0 items-center gap-2">
-            {/* Gives the header row enough weight to hold its end of the panel,
-                and says which tool is asking. */}
-            <span className="grid size-6 shrink-0 place-items-center rounded-md bg-primary/10 text-primary">
-              <Icon className="size-3.5" aria-hidden="true" />
-            </span>
-            <span className="shrink-0 text-sm font-medium text-foreground/90">{title}</span>
-            {/* A subagent's call names the agent asking, as the TUI does, and a
-                call made by code names the script, as its row is titled. */}
-            {(request.agent || request.script) && (
-              <span className="flex min-w-0 items-center gap-1 text-xs text-muted-foreground">
-                {request.agent && <span className="min-w-0 truncate">agent: {request.agent}</span>}
-                {request.agent && request.script && <span aria-hidden="true">·</span>}
-                {request.script && (
-                  <>
-                    <SquareCode className="size-3 shrink-0" aria-hidden="true" />
-                    <span className="min-w-0 truncate">{request.script}</span>
-                  </>
-                )}
-              </span>
-            )}
-          </div>
-          {permissionCount > 1 && (
-            <span className="shrink-0 rounded-full border border-border bg-muted/60 px-2 py-0.5 text-2xs font-medium text-muted-foreground tabular-nums">
-              1 of {permissionCount}
+        <div className="flex items-center gap-2">
+          {/* Gives the header row enough weight to hold its end of the panel,
+              and says which tool is asking. */}
+          <span className="grid size-6 shrink-0 place-items-center rounded-md bg-primary/10 text-primary">
+            <Icon className="size-3.5" aria-hidden="true" />
+          </span>
+          {/* Announced by screen readers, since the prompt does not take focus. */}
+          <span role="alert" className="shrink-0 text-sm text-foreground/90">
+            {title}
+          </span>
+          {/* A subagent's call names the agent asking, as the TUI does, and a
+              call made by code names the script, as its row is titled. */}
+          {(request.agent || request.script) && (
+            <span className="flex min-w-0 items-center gap-1 text-xs text-muted-foreground">
+              {request.agent && <span className="min-w-0 truncate">agent: {request.agent}</span>}
+              {request.agent && request.script && <span aria-hidden="true">·</span>}
+              {request.script && (
+                <>
+                  <SquareCode className="size-3 shrink-0" aria-hidden="true" />
+                  <span className="min-w-0 truncate">{request.script}</span>
+                </>
+              )}
             </span>
           )}
         </div>
@@ -138,31 +138,30 @@ export const PermissionPrompt = memo(function PermissionPrompt({
           </p>
         )}
 
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <p className="text-xs text-muted-foreground">
-            Denying stops the current turn and cancels pending requests.
-          </p>
-          <div className="ml-auto flex shrink-0 items-center gap-1.5">
-            <Button
-              variant="destructive"
-              size="sm"
-              className="border-destructive/25 text-xs"
-              disabled={isSubmitting}
-              onClick={() => onDecide("deny")}
-            >
-              {submittingDecision === "deny" ? "Sending..." : "Deny & stop"}
-            </Button>
-            <Button
-              size="sm"
-              className="text-xs"
-              disabled={isSubmitting}
-              onClick={() => onDecide("allow")}
-            >
-              {submittingDecision === "allow" ? "Sending..." : "Allow"}
-            </Button>
-          </div>
+        <div className="flex items-center justify-end gap-1">
+          <Button
+            size="sm"
+            className="text-xs"
+            disabled={sending}
+            onClick={() => void decide("allow")}
+          >
+            Allow
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            className="text-xs font-normal"
+            disabled={sending}
+            onClick={() => void decide("deny")}
+          >
+            Deny & stop
+            {/* No color of its own: it inherits the label's. */}
+            <span className="text-2xs tracking-wider uppercase" aria-hidden="true">
+              esc
+            </span>
+          </Button>
         </div>
-      </div>
+      </section>
     </div>
   );
 });

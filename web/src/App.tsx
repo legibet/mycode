@@ -109,9 +109,6 @@ function AppContent() {
     sessions,
     activeSession,
     pendingPermission,
-    permissionCount,
-    permissionDecision,
-    permissionError,
     pending,
     jobs,
     stopJob,
@@ -341,10 +338,8 @@ function AppContent() {
               {/* While the transcript dialog covers the chat, the prompt shows in it instead. */}
               {pendingPermission && !transcript && (
                 <PermissionPrompt
+                  key={pendingPermission.request_id}
                   request={pendingPermission}
-                  permissionCount={permissionCount}
-                  submittingDecision={permissionDecision}
-                  error={permissionError}
                   onDecide={decidePermission}
                 />
               )}
@@ -388,9 +383,6 @@ function AppContent() {
         onStopJob={stopJob}
         subscribeEvents={subscribeEvents}
         permission={pendingPermission}
-        permissionCount={permissionCount}
-        permissionDecision={permissionDecision}
-        permissionError={permissionError}
         onDecidePermission={decidePermission}
       />
 

@@ -729,80 +729,26 @@ export function useChat(
   ]);
 
   const pendingPermission = chatState.permissions[0] ?? null;
-  const permissionCount = chatState.permissions.length;
-  // In-flight or accepted decisions keyed by request_id; kept until permission_resolved
-  // removes the request (or the POST fails, which unlocks retry).
-  const pendingDecisionsRef = useRef<Map<string, "allow" | "deny">>(new Map());
-  const [pendingDecisions, setPendingDecisions] = useState<Record<string, "allow" | "deny">>({});
-  const [permissionErrorState, setPermissionErrorState] = useState<{
-    requestId: string;
-    message: string;
-  } | null>(null);
 
-  useEffect(() => {
-    const activeIds = new Set(chatState.permissions.map((request) => request.request_id));
-    let removed = false;
-    for (const requestId of pendingDecisionsRef.current.keys()) {
-      if (!activeIds.has(requestId)) {
-        pendingDecisionsRef.current.delete(requestId);
-        removed = true;
-      }
-    }
-    if (removed) {
-      setPendingDecisions(Object.fromEntries(pendingDecisionsRef.current));
-    }
-    setPermissionErrorState((prev) => (prev && !activeIds.has(prev.requestId) ? null : prev));
-  }, [chatState.permissions]);
-
-  const permissionDecision = pendingPermission
-    ? (pendingDecisions[pendingPermission.request_id] ?? null)
-    : null;
-  const permissionError =
-    pendingPermission && permissionErrorState?.requestId === pendingPermission.request_id
-      ? permissionErrorState.message
-      : null;
-
+  /** Answer the pending request; throws when the answer could not be sent. */
   const decidePermission = useCallback(
     async (decision: "allow" | "deny") => {
       const runId = activeRunRef.current?.id;
-      if (!pendingPermission || !runId) return;
-      const requestId = pendingPermission.request_id;
-      if (pendingDecisionsRef.current.has(requestId)) return;
-
-      pendingDecisionsRef.current.set(requestId, decision);
-      setPendingDecisions(Object.fromEntries(pendingDecisionsRef.current));
-      setPermissionErrorState((prev) => (prev?.requestId === requestId ? null : prev));
+      if (!pendingPermission || !runId) throw new Error("Not connected to the run");
 
       // permission_resolved drives the clear; pre-clearing here would strand
       // the prompt if this POST fails while the server-side wait is still pending.
-      try {
-        const res = await fetch(`/api/runs/${encodeURIComponent(runId)}/decide`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            request_id: requestId,
-            decision,
-          }),
-        });
-        if (!res.ok) {
-          throw await readApiError(res, `Failed to send decision (${res.status})`);
-        }
-      } catch (e) {
-        console.error("Failed to send decision:", e);
-        pendingDecisionsRef.current.delete(requestId);
-        setPendingDecisions(Object.fromEntries(pendingDecisionsRef.current));
-        const stillPending =
-          activeRunRef.current?.id === runId &&
-          chatStateRef.current.permissions.some((request) => request.request_id === requestId);
-        if (stillPending) {
-          setPermissionErrorState({
-            requestId,
-            message: `${getErrorMessage(e)}. Try again.`,
-          });
-        }
-      }
+      const res = await fetch(`/api/runs/${encodeURIComponent(runId)}/decide`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          request_id: pendingPermission.request_id,
+          decision,
+        }),
+      });
+      if (!res.ok) throw await readApiError(res, `Failed to send the decision (${res.status})`);
     },
-    [activeRunRef, chatStateRef, pendingPermission],
+    [activeRunRef, pendingPermission],
   );
 
   const createSession = useCallback(() => {
@@ -1061,9 +1007,6 @@ export function useChat(
     sessions,
     activeSession,
     pendingPermission,
-    permissionCount,
-    permissionDecision,
-    permissionError,
     pending: chatState.pending,
     jobs: chatState.jobs,
     stopJob,
