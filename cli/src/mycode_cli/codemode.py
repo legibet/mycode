@@ -13,7 +13,6 @@ workspace. ``search_tools`` gives the model the signatures of the functions.
 from __future__ import annotations
 
 import asyncio
-import functools
 import json
 import keyword
 import math
@@ -506,9 +505,10 @@ class _Run:
     # Calls made after the recorded ones, by status.
     unrecorded: dict[str, int] = field(default_factory=dict)
     images: list[ImageBlock] = field(default_factory=list)
-    # One task per nested call still running. They are this run's to end:
-    # Monty leaves a call running when the code fails or never awaited it.
-    tasks: set[asyncio.Future[ToolExecutionResult]] = field(default_factory=set)
+    # One task per nested call still running, with its record if it has one.
+    # They are this run's to end: Monty leaves a call running when the code
+    # fails or never awaited it.
+    tasks: dict[asyncio.Future[ToolExecutionResult], _Call | None] = field(default_factory=dict)
     closed: bool = False
 
     def write(self, text: str) -> None:
@@ -567,8 +567,8 @@ class _Run:
             record = _Call(spec.name, _shortened(arguments), spec.parallel_safe)
             self.calls.append(record)
         task = self.ctx.start_call(spec, arguments)
-        self.tasks.add(task)
-        task.add_done_callback(functools.partial(self._settle, record))
+        self.tasks[task] = record
+        task.add_done_callback(self._settle)
         return await task
 
     def host_function(self, function: _Function) -> Callable[..., Any]:
@@ -606,10 +606,12 @@ class _Run:
         absolute, cwd = Path(str(path)), self.ctx.deps.cwd
         return str(absolute.relative_to(cwd) if absolute.is_relative_to(cwd) else absolute)
 
-    def _settle(self, record: _Call | None, task: asyncio.Future[ToolExecutionResult]) -> None:
-        """Record how a nested call ended."""
+    def _settle(self, task: asyncio.Future[ToolExecutionResult]) -> None:
+        """Record how a nested call ended, once."""
 
-        self.tasks.discard(task)
+        if task not in self.tasks:
+            return
+        record = self.tasks.pop(task)
         if task.cancelled():
             status, output, metadata = "cancelled", "", None
         elif (error := task.exception()) is not None:
@@ -645,6 +647,9 @@ class _Run:
                 await asyncio.shield(ended)
             except asyncio.CancelledError:
                 cancelled = True
+        for task in pending:
+            # The done callback of a call that has just ended may not have run yet.
+            self._settle(task)
         return cancelled
 
     def report(self, heading: str, *, only: str | None = None) -> str:

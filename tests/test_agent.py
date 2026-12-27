@@ -826,6 +826,35 @@ async def test_cancel_ends_nested_calls_with_their_own_events(tmp_path: Path) ->
     )
 
 
+async def test_a_run_stop_ends_a_nested_call_as_cancelled(tmp_path: Path) -> None:
+    calls: list[asyncio.Future[ToolExecutionResult]] = []
+
+    @tool
+    async def wait_forever() -> str:
+        """Never returns."""
+        asyncio.get_running_loop().call_soon(agent.cancel)
+        await asyncio.Event().wait()
+        return "unreachable"
+
+    @tool
+    async def outer(ctx: ToolContext[None]) -> str:
+        """Let the nested call end by itself when the run stops."""
+        calls.append(ctx.start_call(wait_forever, {}))
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await asyncio.wait(calls)
+        return "wound down"
+
+    agent = _new_agent(tmp_path, tools=[wait_forever, outer])
+    async with asyncio.timeout(5):
+        events = await _chat(agent, ("outer", {}))
+
+    assert [call.cancelled() for call in calls] == [True]
+    assert _done(events, "call_1/1").output == "error: cancelled"
+    assert _done(events).output == "wound down"
+
+
 async def test_closing_the_stream_releases_a_nested_call_waiting_for_the_consumer(tmp_path: Path) -> None:
     @tool
     async def outer(ctx: ToolContext[None]) -> str:

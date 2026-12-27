@@ -878,11 +878,16 @@ class Agent:
             # always visible — even when a hook is awaiting a permission decision.
             await deliver(ToolStartEvent(tool_call=tool_use.copy(), parent_tool_use_id=parent_id))
             result = await self._tool_call_result(run, tool_use, spec, deliver, error, parent, gate)
-        except asyncio.CancelledError:
+        except (_RunCancelled, asyncio.CancelledError) as exc:
+            result = ToolExecutionResult(output="error: cancelled", is_error=True)
             if parent is not None:
-                # The calling tool gave this call up; its row still gets an end.
-                await deliver(done(ToolExecutionResult(output="error: cancelled", is_error=True)))
-            raise
+                # Its task ends cancelled whether the run stopped or the calling
+                # tool gave the call up: a stop often does both, in either order.
+                # The call's row still gets an end.
+                await deliver(done(result))
+                raise asyncio.CancelledError from None
+            if isinstance(exc, asyncio.CancelledError):
+                raise
         try:
             await deliver(done(result))
         except asyncio.CancelledError:
@@ -902,10 +907,10 @@ class Agent:
         gate: _NestedGate | None,
     ) -> ToolExecutionResult:
         tool_id, name, args = tool_use["id"], tool_use["name"], tool_use["input"]
-        if error is None and run.cancel_requested:
-            error = "error: cancelled"
-        if error is None and spec is None:
-            error = f"error: unknown tool: {name}"
+        if error is None:
+            run.check_cancelled()
+            if spec is None:
+                error = f"error: unknown tool: {name}"
         if error is not None or spec is None:
             return ToolExecutionResult(output=error or "", is_error=True)
 
@@ -955,8 +960,6 @@ class Agent:
                     # What the tool returns stands if this cancellation does not interrupt it.
                     stands = task.done() or run.is_refusing(task)
                     raise
-        except _RunCancelled:
-            return ToolExecutionResult(output="error: cancelled", is_error=True)
         except asyncio.CancelledError:
             # A nested call given up by its caller.
             if parent is None or not stands or task is None or task.cancelled() or task.exception() is not None:
