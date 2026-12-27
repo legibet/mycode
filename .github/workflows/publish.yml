@@ -29,7 +29,7 @@ jobs:
           install: false
 
       - name: Install Python
-        run: uv python install 3.12
+        run: uv python install 3.12 3.13 3.14 3.15
 
       - name: Build packages
         run: |
@@ -41,10 +41,12 @@ jobs:
         run: |
           sdk_wheel="$(echo dist/mycode_sdk-*.whl)"
           cli_wheel="$(echo dist/mycode_cli-*.whl)"
-          uv run --isolated --no-project \
-            --with "$sdk_wheel" \
-            --with "$cli_wheel" \
-            -- python -c "import mycode, mycode_cli"
+          for py in 3.12 3.13 3.14 3.15; do
+            uv run --isolated --no-project --python "$py" \
+              --with "$sdk_wheel" \
+              --with "$cli_wheel" \
+              -- python -c "import mycode, mycode_cli"
+          done
 
       - name: Publish to PyPI
         run: uv publish
