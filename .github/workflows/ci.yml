@@ -13,6 +13,10 @@ concurrency:
 jobs:
   python:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13", "3.14", "3.15"]
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -21,19 +25,21 @@ jobs:
         uses: astral-sh/setup-uv@v10.4.1
 
       - name: Install Python
-        run: uv python install 3.12
+        run: uv python install ${{ matrix.python-version }}
 
       - name: Sync Python dependencies
-        run: uv sync --locked --dev
+        run: uv sync --locked --dev --python ${{ matrix.python-version }}
 
       - name: Lint Python
+        if: matrix.python-version == '3.12'
         run: uv run ruff check .
 
       - name: Check Python formatting
+        if: matrix.python-version == '3.12'
         run: uv run ruff format --check .
 
       - name: Typecheck Python
-        run: uv run ty check
+        run: uv run ty check --python-version ${{ matrix.python-version }}
 
       - name: Run Python tests
         run: uv run pytest -n auto
