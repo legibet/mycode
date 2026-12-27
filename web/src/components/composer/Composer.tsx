@@ -8,16 +8,17 @@
  * and selection behavior stay framework-managed.
  */
 
-import { LexicalComposer } from "@lexical/react/LexicalComposer";
 import { useLexicalComposerContext } from "@lexical/react/LexicalComposerContext";
 import { ContentEditable } from "@lexical/react/LexicalContentEditable";
 import { LexicalErrorBoundary } from "@lexical/react/LexicalErrorBoundary";
+import { LexicalExtensionComposer } from "@lexical/react/LexicalExtensionComposer";
 import { HistoryPlugin } from "@lexical/react/LexicalHistoryPlugin";
 import { PlainTextPlugin } from "@lexical/react/LexicalPlainTextPlugin";
 import { mergeRegister } from "@lexical/utils";
 import {
   $getRoot,
   COMMAND_PRIORITY_HIGH,
+  defineExtension,
   KEY_ARROW_DOWN_COMMAND,
   KEY_ARROW_UP_COMMAND,
   KEY_ENTER_COMMAND,
@@ -418,19 +419,20 @@ function ComposerInner({
 
 // Seeds the editor once; `editable` is kept in sync with `disabled` by an
 // effect inside ComposerInner.
-const INITIAL_CONFIG = {
+const COMPOSER_EXTENSION = defineExtension({
+  name: "prompt-composer",
   namespace: "prompt-composer",
   nodes: [WorkspaceFileNode],
   onError: (error: Error) => {
     console.error("Composer error:", error);
   },
-};
+});
 
 export const Composer = memo(function Composer(props: ComposerProps) {
   return (
-    <LexicalComposer initialConfig={INITIAL_CONFIG}>
+    <LexicalExtensionComposer extension={COMPOSER_EXTENSION} contentEditable={null}>
       <ComposerInner {...props} />
       <HistoryPlugin />
-    </LexicalComposer>
+    </LexicalExtensionComposer>
   );
 });
