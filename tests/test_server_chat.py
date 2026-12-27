@@ -28,6 +28,7 @@ from mycode_cli.attachments import MAX_PDF_PAGES
 from mycode_cli.codemode import ToolModule, python_tools
 from mycode_cli.config import resolve_mycode_home, resolve_sessions_dir
 from mycode_cli.server.app import create_api_app
+from mycode_cli.server.run_manager import RunManager
 from mycode_cli.sessions import SessionStore
 from mycode_cli.tools import DEFAULT_TOOLS
 
@@ -1241,6 +1242,27 @@ async def test_refused_steer_leaves_no_saved_upload(tmp_path: Path, monkeypatch:
         assert late.status_code == 409
         assert late.json()["detail"]["message"] == "run is not accepting steers"
         assert not any((run.store.data_dir / "s1" / "tool-output").glob("upload-*"))
+
+
+async def test_refused_queue_leaves_no_saved_upload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async with _gated_run(tmp_path, monkeypatch) as run:
+        upload_dir = run.store.data_dir / "s1" / "tool-output"
+        saw_upload = False
+
+        async def _refuse_enqueue(_self: RunManager, _state: Any, _message: ConversationMessage) -> bool:
+            nonlocal saw_upload
+            saw_upload = any(upload_dir.glob("upload-*"))
+            return False
+
+        monkeypatch.setattr(RunManager, "enqueue", _refuse_enqueue)
+        upload = {"type": "text", "text": "row\n" * 10_000, "name": "rows.txt", "is_attachment": True}
+        refused = await run.client.post("/api/sessions/s1/queue", json={"input": [upload], "input_id": "q1"})
+
+        assert saw_upload
+        assert refused.status_code == 409
+        assert refused.json()["detail"] == {"message": "session has no running chat to queue on"}
+        assert not any(upload_dir.glob("upload-*"))
+        await run.finish()
 
 
 async def test_queue_endpoints_return_404_for_input_no_longer_pending(

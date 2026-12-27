@@ -69,6 +69,33 @@ async def search_sessions(
     return {"results": results}
 
 
+def _session_payload(
+    session: Any,
+    *,
+    jobs: list[dict[str, Any]],
+    active: dict[str, Any] | None = None,
+    messages: list[ConversationMessage] | None = None,
+    totals: SessionTotals | None = None,
+) -> dict[str, Any]:
+    if active is not None:
+        raw_messages, run_totals = active["messages"], active["totals"]
+        pending = {kind: _redact_document_data(msgs) for kind, msgs in active["pending"].items()}
+        active_run, pending_events = active["run"], active["pending_events"]
+    else:
+        raw_messages, run_totals = messages or [], totals or SessionTotals()
+        pending = {"steers": [], "queue": []}
+        active_run, pending_events = None, []
+    return {
+        "session": session,
+        "messages": _redact_document_data(raw_messages),
+        **run_totals.payload(),
+        "active_run": active_run,
+        "pending_events": pending_events,
+        "pending": pending,
+        "jobs": jobs,
+    }
+
+
 @router.get("/{session_id}")
 async def load_session(session_id: PathId, store: StoreDep, runs: RunManagerDep) -> dict[str, Any]:
     """Load a session, overlaying any active in-memory run state."""
@@ -76,29 +103,13 @@ async def load_session(session_id: PathId, store: StoreDep, runs: RunManagerDep)
     async with runs.session_operation(session_id):
         jobs = runs.live_jobs(session_id)
         if active := await runs.snapshot_session(session_id):
-            return {
-                "session": await store.load_metadata(session_id),
-                "messages": _redact_document_data(active["messages"]),
-                **active["totals"].payload(),
-                "active_run": active["run"],
-                "pending_events": active["pending_events"],
-                "pending": {kind: _redact_document_data(messages) for kind, messages in active["pending"].items()},
-                "jobs": jobs,
-            }
+            return _session_payload(await store.load_metadata(session_id), active=active, jobs=jobs)
         data = await store.load_session(session_id)
 
     session, messages, totals = (
         (data["session"], data["messages"], data["totals"]) if data else (None, [], SessionTotals())
     )
-    return {
-        "session": session,
-        "messages": _redact_document_data(messages),
-        **totals.payload(),
-        "active_run": None,
-        "pending_events": [],
-        "pending": {"steers": [], "queue": []},
-        "jobs": jobs,
-    }
+    return _session_payload(session, messages=messages, totals=totals, jobs=jobs)
 
 
 @router.get("/{session_id}/agents/{child_id}")
@@ -117,26 +128,10 @@ async def load_agent_session(
         children = SessionStore(data_dir=agents_dir)
         session = AgentSessionInfo.model_validate({**info, "id": child_id}).model_dump(exclude_none=True)
         if active := await runs.snapshot_session(f"{session_id}/{child_id}"):
-            return {
-                "session": session,
-                "messages": _redact_document_data(active["messages"]),
-                **active["totals"].payload(),
-                "active_run": active["run"],
-                "pending_events": active["pending_events"],
-                "pending": {kind: _redact_document_data(messages) for kind, messages in active["pending"].items()},
-                "jobs": [],
-            }
+            return _session_payload(session, active=active, jobs=[])
         raw = await asyncio.to_thread(children.load_raw_messages_sync, child_id)
 
-    return {
-        "session": session,
-        "messages": _redact_document_data(apply_rewind(raw)),
-        **sum_session_totals(raw).payload(),
-        "active_run": None,
-        "pending_events": [],
-        "pending": {"steers": [], "queue": []},
-        "jobs": [],
-    }
+    return _session_payload(session, messages=apply_rewind(raw), totals=sum_session_totals(raw), jobs=[])
 
 
 @router.get("/{session_id}/logs/{job_id}")

@@ -13,6 +13,7 @@ import copy
 import json
 import os
 import tempfile
+from collections.abc import Iterable
 from contextlib import suppress
 from pathlib import Path
 from typing import Annotated, Any
@@ -105,19 +106,15 @@ def _env_presence(raw: dict[str, Any]) -> dict[str, bool]:
         names.update(get_provider_adapter(provider_id).env_api_key_names)
     names.update(WEB_PROVIDER_ENV_VARS.values())
 
-    for entry in (raw.get("providers") or {}).values():
-        if isinstance(entry, dict):
-            api_key = entry.get("api_key")
-            if isinstance(api_key, str):
-                ref = api_key_env_ref(api_key)
-                if ref:
+    for section in ("providers", "web"):
+        entries = raw.get(section)
+        if not isinstance(entries, dict):
+            continue
+        for entry in entries.values():
+            if isinstance(entry, dict):
+                api_key = entry.get("api_key")
+                if isinstance(api_key, str) and (ref := api_key_env_ref(api_key)):
                     names.add(ref)
-
-    for entry in (raw.get("web") or {}).values():
-        if isinstance(entry, dict):
-            api_key = entry.get("api_key")
-            if isinstance(api_key, str) and (ref := api_key_env_ref(api_key)):
-                names.add(ref)
 
     return {name: bool((os.environ.get(name) or "").strip()) for name in sorted(names)}
 
@@ -163,37 +160,36 @@ def get_settings_endpoint() -> dict[str, Any]:
     return _build_response(resolve_mycode_home() / "config.json")
 
 
+def _merge_api_keys(
+    incoming_section: Any,
+    existing_section: Any,
+    keys: Iterable[str] | None = None,
+) -> None:
+    """Three-state api_key merge: when the UI sends null / omits it, copy the
+    existing literal forward so secrets survive a save without round-tripping."""
+
+    if not isinstance(incoming_section, dict):
+        return
+    names = incoming_section.keys() if keys is None else keys
+    for name in names:
+        entry = incoming_section.get(name)
+        if not isinstance(entry, dict) or entry.get("api_key") is not None:
+            continue
+        prior = existing_section.get(name) if isinstance(existing_section, dict) else None
+        if isinstance(prior, dict) and "api_key" in prior:
+            entry["api_key"] = prior["api_key"]
+        else:
+            entry.pop("api_key", None)
+
+
 @router.put("/settings")
 def put_settings_endpoint(payload: SettingsRequest) -> dict[str, Any]:
     path = resolve_mycode_home() / "config.json"
     existing = _read_raw_config(path)
     incoming = copy.deepcopy(payload.config or {})
 
-    # Three-state api_key merge: when the UI sends null / omits it, we copy the
-    # existing literal forward so secrets survive a save without round-tripping.
-    existing_providers = existing.get("providers") or {}
-    incoming_providers = incoming.get("providers")
-    if isinstance(incoming_providers, dict):
-        for name, entry in incoming_providers.items():
-            if not isinstance(entry, dict) or entry.get("api_key") is not None:
-                continue
-            prior = existing_providers.get(name) if isinstance(existing_providers, dict) else None
-            if isinstance(prior, dict) and "api_key" in prior:
-                entry["api_key"] = prior["api_key"]
-            else:
-                entry.pop("api_key", None)
-
-    existing_web = existing.get("web") or {}
-    incoming_web = incoming.get("web") or {}
-    for provider in ("tavily", "exa"):
-        entry = incoming_web.get(provider) if isinstance(incoming_web, dict) else None
-        if not isinstance(entry, dict) or entry.get("api_key") is not None:
-            continue
-        prior = existing_web.get(provider) if isinstance(existing_web, dict) else None
-        if isinstance(prior, dict) and "api_key" in prior:
-            entry["api_key"] = prior["api_key"]
-        else:
-            entry.pop("api_key", None)
+    _merge_api_keys(incoming.get("providers"), existing.get("providers"))
+    _merge_api_keys(incoming.get("web"), existing.get("web"), keys=("tavily", "exa"))
 
     # The UI never sees ``mcp``, so the file's own stays.
     incoming.pop("mcp", None)

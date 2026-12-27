@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import io
 import json
 from base64 import b64decode
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from functools import partial
 from pathlib import Path
@@ -33,7 +34,7 @@ from mycode_cli.config import (
 from mycode_cli.permissions import ToolReviewCallback, ToolReviewDecision, ToolReviewRequest
 from mycode_cli.runtime import build_agent
 from mycode_cli.server.deps import LOCK_HOLDER, PathId, RunManagerDep, StoreDep, resolve_workspace_cwd
-from mycode_cli.server.run_manager import RunManager, ServerAgentHost
+from mycode_cli.server.run_manager import RunManager, RunState, ServerAgentHost
 from mycode_cli.server.schemas import (
     CancelRunResponse,
     ChatRequest,
@@ -531,6 +532,31 @@ async def compact_session(
     return RunResponse(run=RunInfo.model_validate(run))
 
 
+async def _submit_pending_input(
+    state: RunState,
+    body: PendingInputRequest,
+    store: SessionStore,
+    deliver: Callable[[ConversationMessage], bool | Awaitable[bool]],
+    refused_message: str,
+    *,
+    include_run: bool = False,
+) -> RunResponse:
+    message, uploads = await _build_user_message(
+        body, cwd=state.cwd, tool_output_dir=store.tool_output_dir(state.session_id), model=state.agent
+    )
+    message["meta"] = {"input_id": body.input_id}
+    # Uploads are on disk before the model can see the message; a refusal removes them.
+    await asyncio.to_thread(_write_uploads, uploads)
+    accepted = deliver(message)
+    if inspect.isawaitable(accepted):
+        accepted = await accepted
+    if not accepted:
+        await asyncio.to_thread(_remove_uploads, uploads)
+        detail = {"message": refused_message, "run": state.info()} if include_run else {"message": refused_message}
+        raise HTTPException(status_code=409, detail=detail)
+    return RunResponse(run=RunInfo.model_validate(state.info()))
+
+
 @router.post("/runs/{run_id}/steer")
 async def steer_run(
     run_id: Annotated[str, PathParam(min_length=1)], body: PendingInputRequest, store: StoreDep, runs: RunManagerDep
@@ -543,19 +569,9 @@ async def steer_run(
     if state.kind != "chat":
         # A subagent is steered by its parent through the agent tool, a compact never.
         raise HTTPException(status_code=409, detail={"message": "run is not a chat", "run": state.info()})
-    message, uploads = await _build_user_message(
-        body, cwd=state.cwd, tool_output_dir=store.tool_output_dir(state.session_id), model=state.agent
+    return await _submit_pending_input(
+        state, body, store, state.agent.steer, "run is not accepting steers", include_run=True
     )
-    message["meta"] = {"input_id": body.input_id}
-    # Uploads are on disk before the model can see the message; a refusal removes them.
-    await asyncio.to_thread(_write_uploads, uploads)
-    if not state.agent.steer(message):
-        await asyncio.to_thread(_remove_uploads, uploads)
-        raise HTTPException(
-            status_code=409,
-            detail={"message": "run is not accepting steers", "run": state.info()},
-        )
-    return RunResponse(run=RunInfo.model_validate(state.info()))
 
 
 @router.post("/sessions/{session_id}/queue")
@@ -570,15 +586,9 @@ async def queue_message(
     state = await runs.get_active_run(session_id)
     if state is None:
         raise HTTPException(status_code=409, detail={"message": "session has no running chat to queue on"})
-    message, uploads = await _build_user_message(
-        body, cwd=state.cwd, tool_output_dir=store.tool_output_dir(session_id), model=state.agent
+    return await _submit_pending_input(
+        state, body, store, partial(runs.enqueue, state), "session has no running chat to queue on"
     )
-    message["meta"] = {"input_id": body.input_id}
-    await asyncio.to_thread(_write_uploads, uploads)
-    if not await runs.enqueue(state, message):
-        await asyncio.to_thread(_remove_uploads, uploads)
-        raise HTTPException(status_code=409, detail={"message": "session has no running chat to queue on"})
-    return RunResponse(run=RunInfo.model_validate(state.info()))
 
 
 @router.delete("/sessions/{session_id}/queue/{input_id}")
