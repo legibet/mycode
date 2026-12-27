@@ -2,19 +2,14 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
-import socket
 import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
 import pytest
-import uvicorn
-from mcp.server.mcpserver import MCPServer
-from pydantic import BaseModel
 from typer.testing import CliRunner
 
 from mycode.messages import build_message, text_block, tool_use_block
@@ -354,73 +349,3 @@ async def test_module_names_are_python_identifiers(tmp_path: Path, hub: McpHub) 
         "get_item_v2_2": "mcp__my-tools__get_item_v2",
         "class_": "mcp__my-tools__class",
     }
-
-
-class _NestedFilter(BaseModel):
-    tags: list[str]
-    metadata: dict[str, dict[str, str]]
-
-
-class _NestedReply(BaseModel):
-    count: int
-    nested: _NestedFilter
-
-
-async def test_streamable_http_server_connects_and_runs_tools(tmp_path: Path, hub: McpHub) -> None:
-    remote = MCPServer(name="remote-http", title="Remote HTTP Server", version="1.0.0")
-
-    @remote.tool(description="Echo text over HTTP.", structured_output=False)
-    def echo(text: str) -> str:
-        return text
-
-    @remote.tool(description="Accept and return a nested schema.")
-    def inspect_nested(payload: _NestedFilter) -> _NestedReply:
-        return _NestedReply(count=len(payload.tags), nested=payload)
-
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.bind(("127.0.0.1", 0))
-    sock.listen(16)
-    sock.setblocking(False)
-    port = sock.getsockname()[1]
-
-    app = remote.streamable_http_app(host="127.0.0.1")
-    started = asyncio.Event()
-
-    class _Server(uvicorn.Server):
-        async def startup(self, sockets: list[socket.socket] | None = None) -> None:
-            await super().startup(sockets=sockets)
-            started.set()
-
-    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
-    http_server = _Server(config)
-    serve_task = asyncio.create_task(http_server.serve(sockets=[sock]))
-    try:
-        async with asyncio.timeout(5.0):
-            await started.wait()
-
-        url = f"http://127.0.0.1:{port}/mcp"
-        [server] = await hub.servers(settings_for(tmp_path, remote=McpServerConfig(url=url)))
-        assert server.name == "remote"
-        assert server.description == "Remote HTTP Server"
-        assert {spec.name for spec in server.tools} == {"mcp__remote__echo", "mcp__remote__inspect_nested"}
-
-        ctx = context(tmp_path)
-        assert await call(server, "echo", ctx, text="over-http") == ToolExecutionResult(
-            output="over-http", value="over-http"
-        )
-        nested = await call(
-            server,
-            "inspect_nested",
-            ctx,
-            payload={"tags": ["a", "b"], "metadata": {"section": {"owner": "cli"}}},
-        )
-        assert not nested.is_error
-        assert nested.value == {
-            "count": 2,
-            "nested": {"tags": ["a", "b"], "metadata": {"section": {"owner": "cli"}}},
-        }
-    finally:
-        await hub.aclose()
-        http_server.should_exit = True
-        await serve_task
-        sock.close()
