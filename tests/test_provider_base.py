@@ -125,6 +125,23 @@ async def test_provider_clients_preserve_timeout_and_disable_sdk_retries(
             [
                 {
                     "role": "assistant",
+                    "content": [{"type": "text", "text": "refused output"}],
+                    "meta": {
+                        "provider": "anthropic",
+                        "model": "claude-sonnet-5",
+                        "stop_reason": "error",
+                        "native": {"stop_details": {"type": "refusal", "explanation": "Policy refusal."}},
+                    },
+                },
+                {"role": "user", "content": [{"type": "text", "text": "hello"}]},
+            ],
+            [{"role": "user", "content": [{"type": "text", "text": "hello"}]}],
+            id="drops-error-assistant-turn",
+        ),
+        pytest.param(
+            [
+                {
+                    "role": "assistant",
                     "content": [{"type": "thinking", "text": "partial"}],
                     "meta": {"provider": "other", "model": "other-model"},
                 },

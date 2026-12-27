@@ -492,7 +492,7 @@ class Agent:
             meta = assistant_message["meta"]
             stop_reason = meta.get("stop_reason")
             if stop_reason == "error":
-                meta["error"] = "provider returned an error response"
+                meta["error"] = _provider_error_message(meta)
             await self._commit(assistant_message, on_persist)
 
             context_tokens = (meta.get("usage") or {}).get("total_tokens")
@@ -1304,6 +1304,19 @@ class _RunState:
 # ------------------------------------------------------------------
 # Tool calls
 # ------------------------------------------------------------------
+
+
+def _provider_error_message(meta: MessageMeta) -> str:
+    """Return a human-readable error message from provider metadata, or a generic fallback."""
+
+    native = meta.get("native")
+    if isinstance(native, dict):
+        stop_details = native.get("stop_details")
+        if isinstance(stop_details, dict):
+            explanation = stop_details.get("explanation")
+            if isinstance(explanation, str) and explanation.strip():
+                return explanation.strip()
+    return "provider returned an error response"
 
 
 def _tool_call_error(tool_use: ToolUseBlock, stop_reason: StopReason | None) -> str | None:

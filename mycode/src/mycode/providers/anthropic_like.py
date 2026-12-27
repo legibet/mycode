@@ -48,6 +48,8 @@ def _normalize_stop_reason(raw_reason: Any) -> StopReason:
         return "length"
     if reason in {"end_turn", "stop_sequence"}:
         return "stop"
+    if reason in {"refusal", "schema_enforcement_failed"}:
+        return "error"
     return "unknown"
 
 
@@ -184,6 +186,8 @@ class AnthropicLikeAdapter(ProviderAdapter):
         message_native_meta: dict[str, Any] = {}
         if stop_sequence := getattr(message, "stop_sequence", None):
             message_native_meta["stop_sequence"] = stop_sequence
+        if stop_details := dump_model(getattr(message, "stop_details", None)):
+            message_native_meta["stop_details"] = stop_details
         if service_tier := getattr(message, "service_tier", None):
             message_native_meta["service_tier"] = service_tier
 

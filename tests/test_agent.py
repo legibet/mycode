@@ -424,6 +424,59 @@ async def test_provider_error_message_ends_turn_without_executing_tools(tmp_path
     assert len(adapter.message_snapshots) == 1
 
 
+async def test_provider_error_message_uses_stop_details_explanation(tmp_path: Path) -> None:
+    adapter = _FakeProviderAdapter(
+        [
+            _text_turn(
+                "partial",
+                meta={
+                    "stop_reason": "error",
+                    "native": {
+                        "stop_details": {
+                            "type": "refusal",
+                            "category": "cyber",
+                            "explanation": "  Request refused by safety policy.  ",
+                        }
+                    },
+                },
+            )
+        ]
+    )
+    agent = _new_agent(tmp_path)
+
+    with patch("mycode.agent.get_provider_adapter", return_value=adapter):
+        events = _chat_events(await _collect_events(agent.achat("try something")))
+
+    assert events == [ErrorEvent(message="Request refused by safety policy.")]
+    assert agent.messages[-1]["meta"]["error"] == "Request refused by safety policy."
+
+
+@pytest.mark.parametrize(
+    "native_meta",
+    [
+        pytest.param({}, id="no-stop-details"),
+        pytest.param({"stop_details": None}, id="none-stop-details"),
+        pytest.param({"stop_details": {"type": "refusal", "category": "cyber"}}, id="missing-explanation"),
+        pytest.param({"stop_details": {"type": "refusal", "explanation": None}}, id="none-explanation"),
+        pytest.param({"stop_details": {"type": "refusal", "explanation": "   "}}, id="blank-explanation"),
+        pytest.param({"stop_details": {"type": "refusal", "explanation": 42}}, id="non-string-explanation"),
+        pytest.param({"stop_details": "unexpected-string"}, id="non-dict-stop-details"),
+    ],
+)
+async def test_provider_error_message_falls_back_when_stop_details_lacks_explanation(
+    tmp_path: Path,
+    native_meta: dict[str, Any],
+) -> None:
+    adapter = _FakeProviderAdapter([_text_turn("partial", meta={"stop_reason": "error", "native": native_meta})])
+    agent = _new_agent(tmp_path)
+
+    with patch("mycode.agent.get_provider_adapter", return_value=adapter):
+        events = _chat_events(await _collect_events(agent.achat("try something")))
+
+    assert events == [ErrorEvent(message="provider returned an error response")]
+    assert agent.messages[-1]["meta"]["error"] == "provider returned an error response"
+
+
 class TestAgentTurnLimits:
     async def test_achat_has_no_default_turn_limit(self, tmp_path: Path) -> None:
         agent = _new_agent(tmp_path, tools=[_PING_TOOL])
