@@ -48,7 +48,7 @@ def _normalize_stop_reason(raw_reason: Any) -> StopReason:
         return "length"
     if reason in {"end_turn", "stop_sequence"}:
         return "stop"
-    if reason in {"refusal", "schema_enforcement_failed"}:
+    if reason == "refusal":
         return "error"
     return "unknown"
 
@@ -186,8 +186,6 @@ class AnthropicLikeAdapter(ProviderAdapter):
         message_native_meta: dict[str, Any] = {}
         if stop_sequence := getattr(message, "stop_sequence", None):
             message_native_meta["stop_sequence"] = stop_sequence
-        if stop_details := dump_model(getattr(message, "stop_details", None)):
-            message_native_meta["stop_details"] = stop_details
         if service_tier := getattr(message, "service_tier", None):
             message_native_meta["service_tier"] = service_tier
 
@@ -204,7 +202,7 @@ class AnthropicLikeAdapter(ProviderAdapter):
         else:
             input_tokens = base_input + cache_write + cache_read
 
-        return assistant_message(
+        converted = assistant_message(
             blocks,
             provider=self.provider_id,
             model=request_model or getattr(message, "model", None),
@@ -219,6 +217,10 @@ class AnthropicLikeAdapter(ProviderAdapter):
             ),
             native_meta=message_native_meta,
         )
+        if converted["meta"]["stop_reason"] == "error":
+            details = getattr(message, "stop_details", None)
+            converted["meta"]["error"] = getattr(details, "explanation", None) or "the model refused the request"
+        return converted
 
     def _serialize_tool(self, tool: ToolDefinition) -> dict[str, Any]:
         return {"name": tool["name"], "description": tool["description"], "input_schema": tool["input_schema"]}

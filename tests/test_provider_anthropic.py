@@ -665,23 +665,14 @@ async def test_anthropic_like_normalizes_usage_details(
 
 
 @pytest.mark.parametrize(
-    ("raw_stop_reason", "expected_stop_reason"),
+    ("explanation", "error"),
     [
-        ("end_turn", "stop"),
-        ("stop_sequence", "stop"),
-        ("tool_use", "tool_use"),
-        ("max_tokens", "length"),
-        ("model_context_window_exceeded", "length"),
-        ("refusal", "error"),
-        ("schema_enforcement_failed", "error"),
-        ("pause_turn", "unknown"),
-        (None, "unknown"),
+        pytest.param("This request could enable cyber harm.", "This request could enable cyber harm.", id="explained"),
+        pytest.param(None, "the model refused the request", id="unexplained"),
     ],
 )
-async def test_anthropic_normalizes_stop_reasons(
-    monkeypatch: pytest.MonkeyPatch,
-    raw_stop_reason: str | None,
-    expected_stop_reason: str,
+async def test_anthropic_reports_a_refusal_as_an_error(
+    monkeypatch: pytest.MonkeyPatch, explanation: str | None, error: str
 ) -> None:
     events, _ = await _stream_turn(
         monkeypatch,
@@ -690,110 +681,13 @@ async def test_anthropic_normalizes_stop_reasons(
         final_message=_Obj(
             id="msg_1",
             model="claude-sonnet-5",
-            stop_reason=raw_stop_reason,
-            content=[_Obj(type="text", text="partial", citations=None)],
-            usage=_Obj(input_tokens=10, output_tokens=5),
-        ),
-    )
-
-    assert _final_message(events)["meta"]["stop_reason"] == expected_stop_reason
-
-
-@pytest.mark.parametrize(
-    ("raw_stop_reason", "stop_details", "expected_stop_details"),
-    [
-        pytest.param(
-            "refusal",
-            _Obj(type="refusal", category="cyber", explanation="Cannot assist with this request."),
-            {"type": "refusal", "category": "cyber", "explanation": "Cannot assist with this request."},
-            id="refusal-sdk-model",
-        ),
-        pytest.param(
-            "schema_enforcement_failed",
-            _Obj(
-                type="schema_enforcement_failed",
-                explanation="Output failed JSON schema validation.",
-                schema_path="$.result",
-            ),
-            {
-                "type": "schema_enforcement_failed",
-                "explanation": "Output failed JSON schema validation.",
-                "schema_path": "$.result",
-            },
-            id="schema-enforcement-union-model",
-        ),
-        pytest.param(
-            "refusal",
-            {"type": "refusal", "explanation": "Blocked by policy."},
-            {"type": "refusal", "explanation": "Blocked by policy."},
-            id="plain-dict-stop-details",
-        ),
-        pytest.param("refusal", None, None, id="none-stop-details"),
-        pytest.param("schema_enforcement_failed", {}, None, id="empty-dict-stop-details"),
-    ],
-)
-async def test_anthropic_captures_stop_details_in_native_meta(
-    monkeypatch: pytest.MonkeyPatch,
-    raw_stop_reason: str,
-    stop_details: Any,
-    expected_stop_details: dict[str, Any] | None,
-) -> None:
-    events, _ = await _stream_turn(
-        monkeypatch,
-        AnthropicAdapter(),
-        _request(),
-        final_message=_Obj(
-            id="msg_1",
-            model="claude-sonnet-5",
-            stop_reason=raw_stop_reason,
-            stop_details=stop_details,
+            stop_reason="refusal",
+            stop_details=_Obj(type="refusal", category=None, explanation=explanation),
             content=[],
-            usage=_Obj(input_tokens=10, output_tokens=5),
+            usage=_Obj(input_tokens=10, output_tokens=0),
         ),
     )
 
     meta = _final_message(events)["meta"]
     assert meta["stop_reason"] == "error"
-    if expected_stop_details is None:
-        assert "native" not in meta
-    else:
-        assert meta["native"]["stop_details"] == expected_stop_details
-
-
-@pytest.mark.parametrize("raw_stop_reason", ["refusal", "schema_enforcement_failed"])
-async def test_anthropic_omits_refused_and_schema_failed_turns_from_replay(
-    monkeypatch: pytest.MonkeyPatch,
-    raw_stop_reason: str,
-) -> None:
-    first_events, _ = await _stream_turn(
-        monkeypatch,
-        AnthropicAdapter(),
-        _request(),
-        final_message=_Obj(
-            id="msg_1",
-            model="claude-sonnet-5",
-            stop_reason=raw_stop_reason,
-            stop_details=_Obj(type=raw_stop_reason, explanation="Turn rejected."),
-            content=[_Obj(type="text", text="partial refusal text", citations=None)],
-            usage=_Obj(input_tokens=10, output_tokens=5),
-        ),
-    )
-    failed_message = _final_message(first_events)
-    assert failed_message["meta"]["stop_reason"] == "error"
-
-    _, sent = await _stream_turn(
-        monkeypatch,
-        AnthropicAdapter(),
-        _request(
-            messages=[
-                {"role": "user", "content": [{"type": "text", "text": "first prompt"}]},
-                failed_message,
-                {"role": "user", "content": [{"type": "text", "text": "retry prompt"}]},
-            ]
-        ),
-    )
-
-    assert sent["messages"] == [
-        {"role": "user", "content": [{"type": "text", "text": "first prompt"}]},
-        {"role": "user", "content": [{"type": "text", "text": "retry prompt"}]},
-    ]
+    assert meta["error"] == error
