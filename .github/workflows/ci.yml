@@ -52,6 +52,9 @@ jobs:
           cache: true
           require-lockfile: true
 
+      - name: Permissions check
+        run: pnpm --dir web permissions check
+
       - name: Lint
         run: pnpm --dir web check
 
