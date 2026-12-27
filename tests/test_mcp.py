@@ -81,7 +81,7 @@ async def test_converts_the_server_tools(tmp_path: Path, hub: McpHub) -> None:
     assert add.input_schema["type"] == "object"
     assert set(add.input_schema["properties"]) == {"a", "b"}
     assert add.output_schema is not None
-    assert add.output_schema["properties"] == {"total": {"title": "Total", "type": "integer"}}
+    assert add.output_schema["properties"] == {"total": {"type": "integer"}}
     assert add.parallel_safe
     assert specs["mcp__test__echo"].output_schema is None
     assert not specs["mcp__test__echo"].parallel_safe
