@@ -10,9 +10,10 @@ from pathlib import Path
 import pytest
 from conftest import image_bytes, pdf_bytes
 from PIL import Image
+from pypdf import PdfWriter
 
 from mycode.messages import ContentBlock
-from mycode_cli.attachments import file_block
+from mycode_cli.attachments import MAX_PDF_PAGES, _check_pdf, file_block
 
 
 def _attach(path: Path, data: bytes, *, supports_image: bool = True, supports_pdf: bool = True) -> ContentBlock:
@@ -139,3 +140,51 @@ def test_file_that_is_not_included_is_named_by_its_path(
     assert block.get("meta") == {"attachment": True, "path": str(path)}
     assert reason in block["text"]
     assert f"The file is at {path}." in block["text"]
+
+
+def _encrypted_pdf_bytes() -> bytes:
+    writer = PdfWriter()
+    writer.add_blank_page(width=200, height=200)
+    writer.encrypt("secret")
+    output = BytesIO()
+    writer.write(output)
+    return output.getvalue()
+
+
+def test_valid_pdf_is_included_as_document_block(tmp_path: Path) -> None:
+    data = pdf_bytes(2)
+    block = _attach(tmp_path / "report.pdf", data)
+
+    assert block["type"] == "document"
+    assert block["mime_type"] == "application/pdf"
+    assert block.get("name") == "report.pdf"
+    assert b64decode(block["data"]) == data
+
+
+def test_pdf_over_byte_limit_is_named_by_its_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    data = pdf_bytes(1)
+    monkeypatch.setattr("mycode_cli.attachments.MAX_MEDIA_BYTES", len(data) - 1)
+
+    path = tmp_path / "large.pdf"
+    block = _attach(path, data)
+
+    assert block["type"] == "text"
+    assert "larger than" in block["text"]
+    assert f"The file is at {path}." in block["text"]
+
+
+@pytest.mark.parametrize(
+    "bad_pdf",
+    [
+        pytest.param(b"%PDF-1.7\n%corrupt", id="malformed"),
+        pytest.param(_encrypted_pdf_bytes(), id="encrypted"),
+    ],
+)
+def test_check_pdf_rejects_unparseable_pdfs(bad_pdf: bytes) -> None:
+    with pytest.raises(ValueError, match="the PDF could not be parsed"):
+        _check_pdf(bad_pdf)
+
+
+def test_check_pdf_rejects_over_page_limit() -> None:
+    with pytest.raises(ValueError, match=f"has {MAX_PDF_PAGES + 1} pages and the limit is {MAX_PDF_PAGES}"):
+        _check_pdf(pdf_bytes(MAX_PDF_PAGES + 1))

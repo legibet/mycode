@@ -39,9 +39,9 @@ dependencies = [
     "beautifulsoup4>=4.15.0",
     "markdownify>=1.2.4",
     "pillow>=13.0.0",
-    "pypdf>=7.2.0",
+    "pypdf>=7.4.2",
     "pydantic-monty>=1.7.0,<2",
-    "mcp>=2.3.0,<3",
+    "mcp>=2.4.0,<3",
 ]
 
 [project.scripts]
