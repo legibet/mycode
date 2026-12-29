@@ -439,6 +439,25 @@
       "supports_image_input": true,
       "supports_pdf_input": true
     },
+    "claude-opus-5-6": {
+      "context_window": 1000000,
+      "cost": {
+        "cache_read": 0.2,
+        "cache_write": 5,
+        "input": 4,
+        "output": 20
+      },
+      "max_output_tokens": 128000,
+      "reasoning_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "supports_image_input": true,
+      "supports_pdf_input": true
+    },
     "claude-sonnet-4-6": {
       "context_window": 1000000,
       "cost": {
@@ -477,6 +496,25 @@
       "supports_pdf_input": true
     },
     "claude-sonnet-5-5": {
+      "context_window": 1000000,
+      "cost": {
+        "cache_read": 0.1,
+        "cache_write": 2.5,
+        "input": 2,
+        "output": 10
+      },
+      "max_output_tokens": 128000,
+      "reasoning_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "supports_image_input": true,
+      "supports_pdf_input": true
+    },
+    "claude-sonnet-5-6": {
       "context_window": 1000000,
       "cost": {
         "cache_read": 0.1,
@@ -826,9 +864,9 @@
     "gemini-2.5-pro": {
       "context_window": 1048576,
       "cost": {
-        "cache_read": 0.075,
-        "input": 0.75,
-        "output": 3.75
+        "cache_read": 0.15,
+        "input": 1.5,
+        "output": 7.5
       },
       "max_output_tokens": 65536,
       "reasoning_efforts": [],
@@ -945,7 +983,7 @@
         "output": 20
       },
       "max_output_tokens": 16384,
-      "reasoning_efforts": [],
+      "reasoning_efforts": null,
       "supports_image_input": false,
       "supports_pdf_input": false
     },
@@ -1002,7 +1040,7 @@
       "cost": {
         "cache_read": 0.15,
         "input": 1.5,
-        "output": 9
+        "output": 7.5
       },
       "max_output_tokens": 65536,
       "reasoning_efforts": [
@@ -1045,9 +1083,9 @@
     "gemini-3.6-flash": {
       "context_window": 1048576,
       "cost": {
-        "cache_read": 0.075,
-        "input": 0.75,
-        "output": 3.75
+        "cache_read": 0.15,
+        "input": 1.5,
+        "output": 7.5
       },
       "max_output_tokens": 65536,
       "reasoning_efforts": [
@@ -1062,9 +1100,9 @@
     "gemini-3.7-flash": {
       "context_window": 1048576,
       "cost": {
-        "cache_read": 0.075,
-        "input": 0.75,
-        "output": 3.75
+        "cache_read": 0.15,
+        "input": 1.5,
+        "output": 7.5
       },
       "max_output_tokens": 65536,
       "reasoning_efforts": [
@@ -1078,9 +1116,9 @@
     "gemini-3.8-flash": {
       "context_window": 1048576,
       "cost": {
-        "cache_read": 0.075,
-        "input": 0.75,
-        "output": 3.75
+        "cache_read": 0.15,
+        "input": 1.5,
+        "output": 7.5
       },
       "max_output_tokens": 65536,
       "reasoning_efforts": [
@@ -1120,7 +1158,7 @@
         "input": 4,
         "output": 20
       },
-      "max_output_tokens": 32768,
+      "max_output_tokens": 65536,
       "reasoning_efforts": [
         "low",
         "medium",
@@ -1136,7 +1174,7 @@
         "input": 4,
         "output": 20
       },
-      "max_output_tokens": 32768,
+      "max_output_tokens": 65536,
       "reasoning_efforts": [
         "low",
         "medium",
@@ -1204,9 +1242,9 @@
     "gemini-flash-latest": {
       "context_window": 1048576,
       "cost": {
-        "cache_read": 0.075,
-        "input": 0.75,
-        "output": 3.75
+        "cache_read": 0.15,
+        "input": 1.5,
+        "output": 7.5
       },
       "max_output_tokens": 65536,
       "reasoning_efforts": [
@@ -1349,7 +1387,7 @@
       "supports_pdf_input": false
     },
     "glm-4.5v": {
-      "context_window": 64000,
+      "context_window": 65536,
       "cost": {
         "cache_read": 0.11,
         "cache_write": 0,
@@ -2870,6 +2908,25 @@
       "reasoning_efforts": [
         "low",
         "high",
+        "max"
+      ],
+      "supports_image_input": true,
+      "supports_pdf_input": false
+    },
+    "kimi-k3.2-flash": {
+      "context_window": 1048576,
+      "cost": {
+        "cache_read": 0.006,
+        "cache_write": 0.3,
+        "input": 0.3,
+        "output": 1.2
+      },
+      "max_output_tokens": 1048576,
+      "reasoning_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
         "max"
       ],
       "supports_image_input": true,

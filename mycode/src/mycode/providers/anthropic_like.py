@@ -273,7 +273,7 @@ class AnthropicAdapter(AnthropicLikeAdapter):
     label = "Anthropic"
     default_base_url = "https://api.anthropic.com"
     env_api_key_names = ("ANTHROPIC_API_KEY",)
-    default_models = ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5")
+    default_models = ("claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5")
     # Current Claude models return empty thinking text by default; "summarized"
     # asks the API to return a readable summary of the model's reasoning.
     thinking = {"type": "adaptive", "display": "summarized"}
@@ -323,7 +323,7 @@ class MoonshotAIAdapter(AnthropicLikeAdapter):
     label = "Moonshot"
     default_base_url = "https://api.moonshot.ai/anthropic"
     env_api_key_names = ("MOONSHOT_API_KEY",)
-    default_models = ("kimi-k3.1-pro", "kimi-k3.1-pro-highspeed")
+    default_models = ("kimi-k3.1-pro", "kimi-k3.2-flash")
 
     @override
     def _build_request_payload(self, request: ProviderRequest) -> dict[str, Any]:

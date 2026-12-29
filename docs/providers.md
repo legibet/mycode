@@ -84,7 +84,7 @@ DeepSeek and Z.AI pin the legacy name via `max_tokens_field`. Generic `openai_ch
 - API: Anthropic Messages API
 - Base URL: `https://api.anthropic.com`
 - API key env: `ANTHROPIC_API_KEY`
-- Default models: `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`
+- Default models: `claude-opus-5-6`, `claude-sonnet-5-6`, `claude-haiku-5-5`
 - `supports_reasoning_effort`: true
 - Always sends `thinking: {type: "adaptive", display: "summarized"}`
 - Claude 5.1 and later tie each thinking block to everything before it. After compaction or a changed tool set or system prompt, a request can fail that check with a 400, so requests ask the API to drop those blocks instead (`block_binding.prefix_mismatch_behavior: "drop_block"`, beta `thinking-binding-controls-2026-08-01`)
@@ -100,7 +100,7 @@ DeepSeek and Z.AI pin the legacy name via `max_tokens_field`. Generic `openai_ch
 - SDK: `anthropic` against Moonshot's Anthropic-compatible endpoint
 - Base URL: `https://api.moonshot.ai/anthropic`
 - API key env: `MOONSHOT_API_KEY`
-- Default models: `kimi-k3.1-pro`, `kimi-k3.1-pro-highspeed`
+- Default models: `kimi-k3.1-pro`, `kimi-k3.2-flash`
 - `supports_reasoning_effort`: true; explicit values pass unchanged through `output_config.effort`
 - Does not send a `thinking` field: K3 models always reason, and the endpoint has no setting to turn reasoning on or off
 - Replays native thinking blocks unchanged across tool loops
