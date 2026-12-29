@@ -172,8 +172,6 @@ export function appendAssistantDelta(
   blockType: "thinking" | "text",
   delta: string,
 ): ChatMessage[] {
-  if (!delta) return messages;
-
   const { messages: next, index } = ensureTailAssistant(messages);
   const assistant = next[index] ?? createAssistantMessage([]);
   const content = [...getBlocks(assistant)];
@@ -921,7 +919,13 @@ export function buildRenderMessages(
     const messageIndex = result.length - 1;
 
     for (const [sourceBlockIndex, block] of blocks.entries()) {
-      if (block?.type === "thinking" && block.text) {
+      // Reasoning can start before its text arrives: the empty block ending a
+      // response still streaming shows that it is under way.
+      const underWay =
+        sourceIndex === messages.length - 1 &&
+        sourceBlockIndex === blocks.length - 1 &&
+        !message.meta?.stop_reason;
+      if (block?.type === "thinking" && (block.text || underWay)) {
         assistantContent.push(cloneBlock(block, `assistant:${sourceIndex}:${sourceBlockIndex}`));
         continue;
       }
@@ -997,10 +1001,10 @@ export function buildRenderMessages(
   return result
     .filter((message, index) => {
       if (!isChatMessage(message)) return true;
-      // An error with no output still renders its message.
+      // A response that stopped or failed with no output still says so.
       return (
         (Array.isArray(message.content) && message.content.length > 0) ||
-        Boolean(message.meta?.error) ||
+        Boolean(message.interruption) ||
         (index === result.length - 1 && message.role === "assistant")
       );
     })

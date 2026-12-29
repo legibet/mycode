@@ -164,7 +164,7 @@ Validation: `request_timeout > 0`, `stream_start_timeout > 0`, `max_retries >= 0
 
 `stream_start_timeout` bounds everything up to the first event or chunk exposed by the upstream SDK: DNS, connect, request upload, response headers, and the wait for the initial lifecycle event or content chunk. After the stream has started, only the transport `request_timeout` applies; a stream that keeps sending heartbeats without model output has no automatic deadline and ends only via `cancel()`.
 
-The Agent owns retries; provider SDK retries are disabled. Before reasoning or text reaches the caller, it retries connection errors, timeouts, stream-start expiry, HTTP 408/409/429/5xx, and transient stream failures identified by the provider adapter. Once reasoning or text has been emitted, failures surface as an `error` event; already-streamed reasoning/text is persisted with `meta.stop_reason="error"` and the error message in `meta.error`, and is excluded from replay. Partial, unexposed tool-call arguments do not block a retry. User cancellation is never retried, and `cancel()` interrupts a backoff wait immediately.
+The Agent owns retries; provider SDK retries are disabled. Before reasoning text or reply text reaches the caller, it retries connection errors, timeouts, stream-start expiry, HTTP 408/409/429/5xx, and transient stream failures identified by the provider adapter. Once either has been emitted, failures surface as an `error` event; already-streamed reasoning/text is persisted with `meta.stop_reason="error"` and the error message in `meta.error`, and is excluded from replay. Partial, unexposed tool-call arguments do not block a retry. User cancellation is never retried, and `cancel()` interrupts a backoff wait immediately.
 
 Backoff is exponential with jitter (0.5s initial, ×2, capped at 8s); a positive `Retry-After` header up to 60s takes precedence. Each retry emits a `retry` event carrying `attempt` (the next 1-based attempt), `max_attempts` (`max_retries + 1`), `delay_seconds`, `reason` (`connection_error` / `request_timeout` / `stream_start_timeout` / `http_status` / `provider_error`), `message`, and `status_code` when applicable. Failed attempts without usage do not change turn totals. A retried request contributes the final successful response's usage; retried compaction stores that usage on its marker.
 
@@ -187,7 +187,7 @@ async for event in agent.achat("Hello"):
 
 | class                | `type`           | fields                                                                                     |
 | -------------------- | ---------------- | ------------------------------------------------------------------------------------------ |
-| `ReasoningEvent`     | `reasoning`      | `delta`                                                                                    |
+| `ReasoningEvent`     | `reasoning`      | `delta`; empty when reasoning has started but its text comes later                         |
 | `ReasoningDoneEvent` | `reasoning_done` | `duration_ms`                                                                              |
 | `TextEvent`          | `text`           | `delta`                                                                                    |
 | `ToolStartEvent`     | `tool_start`     | `tool_call`: a copy of the `tool_use` block                                                |

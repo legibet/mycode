@@ -131,6 +131,11 @@ class AnthropicLikeAdapter(ProviderAdapter):
                     if not started:
                         started = True
                         yield StreamStarted()
+                    if event.type == "content_block_start" and event.content_block.type == "thinking":
+                        # Claude 5.6 and later send a block's summary only once its
+                        # reasoning ends, so report the start of the reasoning itself.
+                        yield ThinkingDelta("")
+                        continue
                     event_type = getattr(event, "type", None)
                     if event_type == "thinking":
                         thinking = cast(str | None, getattr(event, "thinking", None))

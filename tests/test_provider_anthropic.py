@@ -11,7 +11,15 @@ from anthropic import APIStatusError as AnthropicAPIStatusError
 from mycode.messages import ConversationMessage
 from mycode.providers import AnthropicAdapter, MiniMaxAdapter, MoonshotAIAdapter
 from mycode.providers.anthropic_like import AnthropicLikeAdapter
-from mycode.providers.base import MessageDone, ProviderError, ProviderRequest, ProviderStreamEvent
+from mycode.providers.base import (
+    MessageDone,
+    ProviderError,
+    ProviderRequest,
+    ProviderStreamEvent,
+    StreamStarted,
+    TextDelta,
+    ThinkingDelta,
+)
 
 _PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j1X8AAAAASUVORK5CYII="
 _PDF_B64 = "JVBERi0xLjcKMSAwIG9iago8PD4+CmVuZG9iagp0cmFpbGVyCjw8Pj4KJSVFT0YK"
@@ -357,6 +365,25 @@ async def test_anthropic_like_preserves_native_thinking_across_tool_turns(
         "role": "assistant",
         "content": [*expected_replayed, {"type": "tool_use", "id": "call_1", "name": "read", "input": {}}],
     }
+
+
+async def test_anthropic_reports_the_start_of_thinking_before_its_summary(monkeypatch: pytest.MonkeyPatch) -> None:
+    events, _ = await _stream_turn(
+        monkeypatch,
+        AnthropicAdapter(),
+        _request(),
+        events=[
+            _Obj(type="content_block_start", content_block=_Obj(type="thinking")),
+            # Keepalives sent while the model is still reasoning.
+            _Obj(type="thinking", thinking=""),
+            _Obj(type="thinking", thinking=""),
+            _Obj(type="thinking", thinking="Summary"),
+            _Obj(type="content_block_start", content_block=_Obj(type="text")),
+            _Obj(type="text", text="done"),
+        ],
+    )
+
+    assert events[:-1] == [StreamStarted(), ThinkingDelta(""), ThinkingDelta("Summary"), TextDelta("done")]
 
 
 @pytest.mark.parametrize(

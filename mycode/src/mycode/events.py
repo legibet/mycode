@@ -48,7 +48,7 @@ class TextEvent(_BaseEvent):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ReasoningEvent(_BaseEvent):
-    """A chunk of reasoning text."""
+    """A chunk of reasoning text, empty when reasoning has started but its text comes later."""
 
     type: ClassVar[Literal["reasoning"]] = "reasoning"
     delta: str

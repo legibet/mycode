@@ -536,6 +536,8 @@ class Agent:
                 run.check_cancelled()
                 match provider_event:
                     case RetryEvent():
+                        # The next attempt thinks from the start, so it is timed anew.
+                        response.thinking_started_at = None
                         yield provider_event
                     case ThinkingDelta(text=text):
                         response.add("thinking", text)
@@ -1049,8 +1051,8 @@ class Agent:
     ) -> AsyncGenerator[ThinkingDelta | TextDelta | MessageDone | RetryEvent, None]:
         """Stream one provider turn, retrying failed attempts before visible output.
 
-        Yields a ``retry`` event before each new attempt. Once a thinking or
-        text delta has been yielded, failures propagate instead of retrying.
+        Yields a ``retry`` event before each new attempt. Once thinking or
+        reply text has been yielded, failures propagate instead of retrying.
         Adapter ``StreamStarted`` markers are consumed here and never reach
         the caller.
         """
@@ -1063,7 +1065,7 @@ class Agent:
                     async for event in stream:
                         if isinstance(event, StreamStarted):
                             continue
-                        if isinstance(event, ThinkingDelta | TextDelta):
+                        if isinstance(event, ThinkingDelta | TextDelta) and event.text:
                             visible_output_emitted = True
                         yield event
                 return

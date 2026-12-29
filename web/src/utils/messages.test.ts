@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { ChatMessage, MessageMeta, RenderMessage } from "@/types";
 import { isChatMessage, isCompactMarker } from "@/types";
 import {
+  appendAssistantDelta,
   buildRenderMessages,
   createUserMessage,
   findToolUse,
@@ -213,6 +214,52 @@ describe("messages", () => {
       text: "plan",
       meta: { native: { signature: "sig" }, duration_ms: 1200 },
     });
+  });
+});
+
+describe("thinking whose text has not arrived", () => {
+  const earlier: ChatMessage[] = [
+    userMessage("first"),
+    {
+      role: "assistant",
+      content: [{ type: "thinking", text: "plan", meta: { duration_ms: 500 } }],
+      meta: { stop_reason: "stop" },
+    },
+    userMessage("second"),
+  ];
+  const started = appendAssistantDelta(earlier, "thinking", "");
+  const thinkingOf = (messages: ChatMessage[]) =>
+    buildRenderMessages(messages)
+      .flatMap((message) => (isChatMessage(message) ? message.content : []))
+      .flatMap((block) => (block.type === "thinking" ? [block.text] : []));
+
+  it("renders while it is under way", () => {
+    expect(thinkingOf(started)).toEqual(["plan", ""]);
+    expect(thinkingOf(appendAssistantDelta(started, "thinking", "done"))).toEqual(["plan", "done"]);
+  });
+
+  it("disappears once the reply follows or the run stops", () => {
+    expect(thinkingOf(appendAssistantDelta(started, "text", "answer"))).toEqual(["plan"]);
+    expect(thinkingOf(markTailAssistantStopped(started, "cancelled"))).toEqual(["plan"]);
+  });
+
+  it("leaves a stopped reply that stays once the next message follows", () => {
+    const stopped = markTailAssistantStopped(started, "cancelled");
+    const rendered = buildRenderMessages([...stopped, userMessage("third")]);
+    expect(rendered.map((message) => isChatMessage(message) && message.role)).toEqual([
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+      "user",
+    ]);
+    expect(expectChat(rendered[3]).interruption).toBe("cancelled");
+  });
+
+  it("takes its own duration, not the previous turn's block", () => {
+    const [, previous, , current] = updateLatestThinkingDuration(started, 9000);
+    expect(previous?.content[0]?.meta).toEqual({ duration_ms: 500 });
+    expect(current?.content[0]?.meta).toEqual({ duration_ms: 9000 });
   });
 });
 

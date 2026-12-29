@@ -508,7 +508,7 @@ Response:
 
 | event                 | payload fields                                                                                                                      |
 | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `reasoning`           | `delta: str`                                                                                                                        |
+| `reasoning`           | `delta: str`, empty when reasoning has started but its text comes later                                                             |
 | `reasoning_done`      | `duration_ms: int`                                                                                                                  |
 | `text`                | `delta: str`                                                                                                                        |
 | `tool_start`          | `tool_call: {id, name, input}`, `parent_tool_use_id?: str`                                                                          |

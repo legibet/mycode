@@ -847,6 +847,8 @@ class TurnRenderer:
     def _retry(self, event: RetryEvent) -> None:
         """Show the retry status in the tail until the next event replaces it."""
 
+        # The failed attempt's thinking showed no text and is discarded with it.
+        self._thinking_start_time = None
         self._show_spinner(Text(f"retry {event.attempt}/{event.max_attempts} · {event.reason}", style=WARNING))
 
     def _compact(self) -> None:

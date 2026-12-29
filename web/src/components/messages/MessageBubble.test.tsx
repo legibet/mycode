@@ -238,6 +238,22 @@ describe("turn work folding", () => {
   });
 });
 
+describe("thinking without text", () => {
+  it("is labelled while it streams and hidden once it ends", () => {
+    const thinking: MessageBlock[] = [{ type: "thinking", text: "" }];
+    const { rerender } = render(
+      <MessageBubble role="assistant" blocks={thinking} isLoading isStreaming />,
+    );
+    expect(screen.getByRole("button", { name: "Thinking…" })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+
+    rerender(<MessageBubble role="assistant" blocks={thinking} isLoading={false} />);
+    expect(screen.queryByRole("button", { name: /Th(inking|ought)/ })).not.toBeInTheDocument();
+  });
+});
+
 describe("run error row", () => {
   it("renders the error as plain text, not markdown", () => {
     const error = 'provider said **no** to {"model": "x_y"}';

@@ -2,6 +2,7 @@
 
 import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -15,6 +16,7 @@ from mycode import (
     ErrorEvent,
     Event,
     ProviderError,
+    ReasoningDoneEvent,
     ReasoningEvent,
     SessionStore,
     TextEvent,
@@ -347,6 +349,66 @@ async def test_failure_after_stream_start_but_before_output_still_retries(tmp_pa
     assert adapter.attempts == 2
     assert len([event for event in events if event.type == "retry"]) == 1
     assert any(event.type == "text" and event.delta == "second try" for event in events)
+
+
+async def test_thinking_without_text_still_retries_and_is_timed_from_the_new_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 0.0
+    monkeypatch.setattr("mycode.agent.time", SimpleNamespace(monotonic=lambda: now))
+
+    class Adapter:
+        attempts = 0
+
+        async def stream_turn(self, _request: Any):
+            nonlocal now
+            self.attempts += 1
+            yield StreamStarted()
+            yield ThinkingDelta("")
+            if self.attempts == 1:
+                now += 60
+                raise _transient_error("died while thinking")
+            now += 2
+            for event in _text_turn("second try"):
+                yield event
+
+    adapter = Adapter()
+    agent = _new_agent(tmp_path)
+
+    with patch("mycode.agent.get_provider_adapter", return_value=adapter):
+        events = await _collect(agent)
+
+    assert adapter.attempts == 2
+    assert [event.type for event in events if event.type != "usage"] == [
+        "reasoning",
+        "retry",
+        "reasoning",
+        "reasoning_done",
+        "text",
+    ]
+    assert ReasoningDoneEvent(duration_ms=2000) in events
+
+
+async def test_cancel_before_any_thinking_text_persists_the_stopped_response(tmp_path: Path) -> None:
+    class Adapter:
+        async def stream_turn(self, _request: Any):
+            yield ThinkingDelta("")
+            await asyncio.Event().wait()
+
+    agent = _new_agent(tmp_path)
+
+    with patch("mycode.agent.get_provider_adapter", return_value=Adapter()):
+        stream = agent.achat("hi")
+        assert await anext(stream) == ReasoningEvent(delta="")
+        agent.cancel()
+        assert [event async for event in stream] == [CancelledEvent()]
+
+    messages = SessionStore(data_dir=tmp_path).load_messages_sync(agent.session_id)
+    assert [message["role"] for message in messages] == ["user", "assistant"]
+    [thinking] = messages[-1]["content"]
+    assert thinking["type"] == "thinking"
+    assert "duration_ms" in thinking["meta"]
+    assert messages[-1]["meta"]["stop_reason"] == "cancelled"
 
 
 async def test_acompact_retries_and_keeps_successful_marker_usage(tmp_path: Path) -> None:

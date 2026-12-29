@@ -19,6 +19,7 @@ from mycode import (
     Event,
     ReasoningDoneEvent,
     ReasoningEvent,
+    RetryEvent,
     TextEvent,
     ToolDoneEvent,
     ToolOutputEvent,
@@ -341,6 +342,19 @@ class TestTurnRenderer:
         assert ended is None
         assert "Let me think" not in rendered
         assert f"{THINKING_SYMBOL} thought · 1.2s\n\nanswer" in rendered
+
+    async def test_a_retry_discards_the_failed_attempts_thinking(self, harness: TerminalHarness) -> None:
+        _, rendered = await _render_turn(
+            harness,
+            [
+                ReasoningEvent(delta=""),
+                RetryEvent(attempt=2, max_attempts=3, delay_seconds=0.5, reason="provider_error", message="lost"),
+                TextEvent(delta="answer"),
+            ],
+        )
+
+        assert "thought" not in rendered
+        assert "answer" in rendered
 
     async def test_tool_output_chunks_are_joined_into_lines(self, harness: TerminalHarness) -> None:
         _, rendered = await _render_turn(

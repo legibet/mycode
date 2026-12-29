@@ -32,9 +32,9 @@ export const ReasoningBlock = memo(function ReasoningBlock({
 }: ReasoningBlockProps) {
   const [expandedOverride, setExpandedOverride] = useState<boolean | null>(null);
 
-  if (!content) return null;
+  if (!content && !isStreaming) return null;
 
-  const expanded = expandedOverride ?? Boolean(isStreaming);
+  const expanded = Boolean(content) && (expandedOverride ?? Boolean(isStreaming));
   const label = isStreaming
     ? "Thinking…"
     : durationMs != null

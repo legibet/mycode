@@ -144,6 +144,8 @@ class StreamStarted:
 
 @dataclass(frozen=True, slots=True)
 class ThinkingDelta:
+    """A chunk of reasoning text, empty when reasoning has started but its text comes later."""
+
     text: str
 
 

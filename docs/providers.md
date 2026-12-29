@@ -30,7 +30,7 @@ class ProviderAdapter(ABC):
 `stream_turn()` yields `ProviderStreamEvent` values, a union of dataclasses in `providers/base.py`:
 
 - `StreamStarted()` — emitted once, on the first event or chunk exposed by the upstream SDK; stops the Agent's `stream_start_timeout` timer and never reaches SDK consumers. A `MessageDone` without a prior marker also counts as stream start.
-- `ThinkingDelta(text)` — reasoning text
+- `ThinkingDelta(text)` — reasoning text; an empty one reports that reasoning has started when its text comes later
 - `TextDelta(text)` — response text
 - `MessageDone(message)` — final `ConversationMessage` with all blocks and metadata
 
@@ -87,6 +87,7 @@ DeepSeek and Z.AI pin the legacy name via `max_tokens_field`. Generic `openai_ch
 - Default models: `claude-opus-5-6`, `claude-sonnet-5-6`, `claude-haiku-5-5`
 - `supports_reasoning_effort`: true
 - Always sends `thinking: {type: "adaptive", display: "summarized"}`
+- Yields an empty `ThinkingDelta` at the start of each thinking block, since Claude 5.6 and later send a block's summary only once its reasoning ends, and may send none
 - Claude 5.1 and later tie each thinking block to everything before it. After compaction or a changed tool set or system prompt, a request can fail that check with a 400, so requests ask the API to drop those blocks instead (`block_binding.prefix_mismatch_behavior: "drop_block"`, beta `thinking-binding-controls-2026-08-01`)
 - Sends explicit values unchanged through `output_config.effort`
 - Replays same-model native `thinking` and `redacted_thinking` unchanged; thinking blocks without a native payload are dropped
