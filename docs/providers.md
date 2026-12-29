@@ -90,7 +90,7 @@ DeepSeek and Z.AI pin the legacy name via `max_tokens_field`. Generic `openai_ch
 - Yields an empty `ThinkingDelta` at the start of each thinking block, since Claude 5.6 and later send a block's summary only once its reasoning ends, and may send none
 - Claude 5.1 and later tie each thinking block to everything before it. After compaction or a changed tool set or system prompt, a request can fail that check with a 400, so requests ask the API to drop those blocks instead (`block_binding.prefix_mismatch_behavior: "drop_block"`, beta `thinking-binding-controls-2026-08-01`)
 - Sends explicit values unchanged through `output_config.effort`
-- Replays same-model native `thinking` and `redacted_thinking` unchanged; thinking blocks without a native payload are dropped
+- Replays native `thinking` and `redacted_thinking` from any Claude model unchanged; the API drops the blocks the requested model cannot read. Thinking blocks without a native payload are dropped
 - Sends top-level ephemeral `cache_control` for automatic conversation caching and an explicit `cache_control` breakpoint on the system prompt block
 - Tool call IDs projected to ASCII-safe format (letters, numbers, underscores, dashes, max 64 chars) with SHA1 collision suffix
 - Images serialize as Anthropic `image` blocks with base64 `source`
@@ -256,13 +256,13 @@ Before serialization, replay history is normalized:
 2. Project tool call IDs to provider-safe format (only Anthropic-like adapters override this)
 3. Replace unsupported replay images and PDFs with short text notices
 4. Insert synthetic error tool results when pending tool calls would otherwise make replay invalid
-5. Drop thinking and native replay state from assistant messages of another provider or model
+5. Drop thinking and native replay state from assistant messages of another provider or model, unless the adapter's `accepts_native_state()` allows it
 
-Native replay state (signatures, encrypted reasoning, provider extras) is valid only for the model that produced it, OpenRouter included. Another model's thinking is dropped rather than replayed as text, which the new model would read as part of its own reply. Its text and tool calls stay; adapters add what their endpoint requires (Gemini's dummy thought signature, DeepSeek's empty `reasoning_content`).
+Native replay state (signatures, encrypted reasoning, provider extras) is valid only for the model that produced it, OpenRouter included. The exception is Claude models on the `anthropic` adapter, which can read some of each other's thinking (`accepts_native_state()`). Any other model's thinking is dropped rather than replayed as text, which the new model would read as part of its own reply. Its text and tool calls stay; adapters add what their endpoint requires (Gemini's dummy thought signature, DeepSeek's empty `reasoning_content`).
 
 Upstream behavior references:
 
-- Anthropic [preserved thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking): another provider's turn goes back as `text` and `tool_use`; between Claude models thinking may be sent unchanged, which mycode does not do yet. [Prefix checks](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks): what a thinking block is tied to and `prefix_mismatch_behavior`. [Prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching): top-level `cache_control` moves the conversation breakpoint automatically and combines with an explicit `system` breakpoint.
+- Anthropic [preserved thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking): another provider's turn goes back as `text` and `tool_use`; between Claude models the whole history goes back unchanged, thinking included. [Prefix checks](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks): what a thinking block is tied to and `prefix_mismatch_behavior`. [Prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching): top-level `cache_control` moves the conversation breakpoint automatically and combines with an explicit `system` breakpoint.
 - Moonshot [Messages API](https://platform.kimi.ai/docs/api/messages.md): `cache_control` applies only at the top level (markers inside `messages` are ignored) and only selects the TTL, since prefixes are cached without it; `metadata.user_id` improves session cache hit rates.
 - MiniMax [prompt caching](https://platform.minimax.io/docs/api-reference/text-prompt-caching.md): prefix caching is automatic without `cache_control`.
 - DeepSeek [thinking mode](https://api-docs.deepseek.com/guides/thinking_mode): a request with tools must pass back `reasoning_content` for every earlier turn.

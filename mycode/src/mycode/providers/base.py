@@ -23,6 +23,7 @@ from mycode.messages import (
     ContentBlock,
     ConversationMessage,
     ImageBlock,
+    MessageMeta,
     TextBlock,
     ToolResultBlock,
     build_message,
@@ -263,11 +264,7 @@ class ProviderAdapter(ABC):
 
         for message in repaired_messages:
             meta = message.get("meta", {})
-            # Native replay state (signatures, encrypted reasoning, provider extras)
-            # is valid only for the model that produced it.
-            foreign = message["role"] == "assistant" and (
-                meta.get("provider") != self.provider_id or meta.get("model") != request.model
-            )
+            foreign = message["role"] == "assistant" and not self.accepts_native_state(meta, request.model)
             projected_blocks: list[ContentBlock] = []
             for block in message["content"]:
                 if foreign:
@@ -296,6 +293,15 @@ class ProviderAdapter(ABC):
             prepared_messages.append(message)
 
         return prepared_messages
+
+    def accepts_native_state(self, source: MessageMeta, model: str) -> bool:
+        """Return whether ``model`` may be sent the native replay state of the message ``source`` describes.
+
+        Native replay state (signatures, encrypted reasoning, provider extras)
+        is normally valid only for the model that produced it.
+        """
+
+        return source.get("provider") == self.provider_id and source.get("model") == model
 
     def project_tool_call_id(self, tool_call_id: str, used_tool_call_ids: set[str]) -> str:
         """Project one canonical tool call ID into a provider-safe ID.

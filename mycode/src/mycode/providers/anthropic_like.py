@@ -14,12 +14,14 @@ from mycode.messages import (
     ConversationMessage,
     DocumentBlock,
     ImageBlock,
+    MessageMeta,
     StopReason,
     assistant_message,
     text_block,
     thinking_block,
     tool_use_block,
 )
+from mycode.models import infer_provider_from_model
 from mycode.providers.base import (
     MessageDone,
     ProviderAdapter,
@@ -282,6 +284,17 @@ class AnthropicAdapter(AnthropicLikeAdapter):
     # Current Claude models return empty thinking text by default; "summarized"
     # asks the API to return a readable summary of the model's reasoning.
     thinking = {"type": "adaptive", "display": "summarized"}
+
+    @override
+    def accepts_native_state(self, source: MessageMeta, model: str) -> bool:
+        # Claude models can read some of each other's thinking blocks, and the API
+        # drops the ones the requested model cannot read.
+        between_claude_models = (
+            source.get("provider") == self.provider_id
+            and infer_provider_from_model(source.get("model", "")) == "anthropic"
+            and infer_provider_from_model(model) == "anthropic"
+        )
+        return between_claude_models or super().accepts_native_state(source, model)
 
     @override
     def _build_request_payload(self, request: ProviderRequest) -> dict[str, Any]:

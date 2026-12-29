@@ -387,48 +387,61 @@ async def test_anthropic_reports_the_start_of_thinking_before_its_summary(monkey
 
 
 @pytest.mark.parametrize(
-    ("thinking", "source_meta"),
+    ("adapter", "source_meta", "model", "replayed"),
     [
         pytest.param(
-            {"type": "thinking", "text": "Need the tool result first."},
-            {"provider": "openai", "model": "gpt-5.6"},
+            AnthropicAdapter(),
+            {"provider": "anthropic", "model": "claude-opus-5-5"},
+            "claude-opus-5-6",
+            True,
+            id="between-claude-models",
+        ),
+        pytest.param(
+            AnthropicAdapter(),
+            {"provider": "anthropic", "model": "claude-opus-5-6"},
+            "other-model",
+            False,
+            id="claude-to-another-model-on-the-same-provider",
+        ),
+        pytest.param(
+            AnthropicAdapter(),
+            {"provider": "moonshotai", "model": "kimi-k3.1-pro"},
+            "claude-opus-5-6",
+            False,
             id="other-provider",
         ),
         pytest.param(
-            {
-                "type": "thinking",
-                "text": "Need the tool result first.",
-                "meta": {
-                    "native": {
-                        "anthropic_block": {
-                            "type": "thinking",
-                            "thinking": "Need the tool result first.",
-                            "signature": "old-signature",
-                        }
-                    }
-                },
-            },
-            {"provider": "anthropic", "model": "claude-sonnet-4-6"},
-            id="same-provider-other-model",
+            MoonshotAIAdapter(),
+            {"provider": "moonshotai", "model": "kimi-k3.1-pro"},
+            "kimi-k3.2-flash",
+            False,
+            id="between-moonshot-models",
         ),
     ],
 )
-async def test_anthropic_drops_thinking_from_other_models(
+async def test_only_claude_models_replay_each_others_thinking(
     monkeypatch: pytest.MonkeyPatch,
-    thinking: dict[str, Any],
+    adapter: AnthropicLikeAdapter,
     source_meta: dict[str, Any],
+    model: str,
+    replayed: bool,
 ) -> None:
+    native_thinking = {"type": "thinking", "thinking": "Need the tool result first.", "signature": "signature"}
     _, sent = await _stream_turn(
         monkeypatch,
-        AnthropicAdapter(),
+        adapter,
         _request(
-            model="claude-sonnet-5",
+            model=model,
             messages=[
                 {"role": "user", "content": [{"type": "text", "text": "Inspect x.py"}]},
                 {
                     "role": "assistant",
                     "content": [
-                        thinking,
+                        {
+                            "type": "thinking",
+                            "text": "Need the tool result first.",
+                            "meta": {"native": {"anthropic_block": native_thinking}},
+                        },
                         {"type": "text", "text": "I will inspect the file."},
                         {"type": "tool_use", "id": "call_1", "name": "read", "input": {}},
                     ],
@@ -445,6 +458,7 @@ async def test_anthropic_drops_thinking_from_other_models(
     assert sent["messages"][1] == {
         "role": "assistant",
         "content": [
+            *([native_thinking] if replayed else []),
             {"type": "text", "text": "I will inspect the file."},
             {"type": "tool_use", "id": "call_1", "name": "read", "input": {}},
         ],
