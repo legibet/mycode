@@ -879,7 +879,7 @@ wheels = [
 
 [[package]]
 name = "mycode-cli"
-version = "0.23.2"
+version = "0.23.3"
 source = { editable = "cli" }
 dependencies = [
     { name = "beautifulsoup4" },
@@ -922,7 +922,7 @@ requires-dist = [
 
 [[package]]
 name = "mycode-sdk"
-version = "0.23.2"
+version = "0.23.3"
 source = { editable = "mycode" }
 dependencies = [
     { name = "anthropic" },
