@@ -239,18 +239,27 @@ describe("turn work folding", () => {
 });
 
 describe("thinking without text", () => {
-  it("is labelled while it streams and hidden once it ends", () => {
-    const thinking: MessageBlock[] = [{ type: "thinking", text: "" }];
+  it("shows its state and duration but has nothing to open", () => {
     const { rerender } = render(
-      <MessageBubble role="assistant" blocks={thinking} isLoading isStreaming />,
+      <MessageBubble
+        role="assistant"
+        blocks={[{ type: "thinking", text: "" }]}
+        isLoading
+        isStreaming
+      />,
     );
-    expect(screen.getByRole("button", { name: "Thinking…" })).toHaveAttribute(
-      "aria-expanded",
-      "false",
-    );
+    expect(screen.getByText("Thinking…")).toBeInTheDocument();
 
-    rerender(<MessageBubble role="assistant" blocks={thinking} isLoading={false} />);
-    expect(screen.queryByRole("button", { name: /Th(inking|ought)/ })).not.toBeInTheDocument();
+    rerender(
+      <MessageBubble
+        role="assistant"
+        blocks={[{ type: "thinking", text: "", meta: { duration_ms: 2000 } }]}
+        isLoading
+        isStreaming
+      />,
+    );
+    expect(screen.getByText("Thought for 2.0s")).toBeInTheDocument();
+    expect(screen.queryByRole("button")).not.toBeInTheDocument();
   });
 });
 

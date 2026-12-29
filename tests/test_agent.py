@@ -8,6 +8,7 @@ from copy import deepcopy
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -41,7 +42,7 @@ from mycode import (
 )
 from mycode.messages import MessageMeta, ToolUseBlock, flatten_message_text, tool_result_block, tool_use_block
 from mycode.models import load_models_catalog
-from mycode.providers.base import MessageDone, ProviderStreamEvent, TextDelta, ThinkingDelta
+from mycode.providers.base import MessageDone, ProviderStreamEvent, TextDelta, ThinkingDelta, ToolCallStarted
 
 
 class _FakeProviderAdapter:
@@ -573,6 +574,59 @@ class TestAgentSessions:
         assert assistant_messages[0]["content"] == [
             {"type": "thinking", "text": "hidden ", "meta": {"duration_ms": duration_ms}},
             {"type": "text", "text": "Visible answer"},
+        ]
+
+    async def test_achat_times_thinking_without_the_text_or_tool_arguments_after_it(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        now = 0.0
+        monkeypatch.setattr("mycode.agent.time", SimpleNamespace(monotonic=lambda: now))
+
+        class Adapter:
+            requests = 0
+
+            async def stream_turn(self, _request: Any) -> AsyncIterator[ProviderStreamEvent]:
+                nonlocal now
+                self.requests += 1
+                if self.requests == 2:
+                    yield _text_turn()[0]
+                    return
+                yield ThinkingDelta("plan")
+                now += 2
+                yield TextDelta("Let me check.")
+                now += 10
+                # Two blocks in a row are one stretch of thinking.
+                yield ThinkingDelta("which file")
+                now += 1
+                yield ThinkingDelta("")
+                now += 3
+                yield ToolCallStarted()
+                now += 30
+                yield _assistant_turn(
+                    {"type": "thinking", "text": "plan"},
+                    {"type": "text", "text": "Let me check."},
+                    {"type": "thinking", "text": "which file"},
+                    {"type": "thinking", "text": ""},
+                    {"type": "tool_use", "id": "call-1", "name": "ping", "input": {"text": "hi"}},
+                )[0]
+
+        agent = _new_agent(tmp_path, tools=[_PING_TOOL])
+        with patch("mycode.agent.get_provider_adapter", return_value=Adapter()):
+            events = _chat_events(await _collect_events(agent.achat("hello")))
+
+        assert events[:6] == [
+            ReasoningEvent(delta="plan"),
+            ReasoningDoneEvent(duration_ms=2000),
+            TextEvent(delta="Let me check."),
+            ReasoningEvent(delta="which file"),
+            ReasoningEvent(delta=""),
+            ReasoningDoneEvent(duration_ms=4000),
+        ]
+        assert agent.messages[1]["content"][:4] == [
+            {"type": "thinking", "text": "plan", "meta": {"duration_ms": 2000}},
+            {"type": "text", "text": "Let me check."},
+            {"type": "thinking", "text": "which file"},
+            {"type": "thinking", "text": "", "meta": {"duration_ms": 4000}},
         ]
 
 
@@ -1237,12 +1291,14 @@ class TestAgentCancel:
             stream = agent.achat("hello")
             assert await anext(stream) == ReasoningEvent(delta="working")
             agent.cancel()
+            done = await anext(stream)
+            assert isinstance(done, ReasoningDoneEvent)
             assert await anext(stream) == CancelledEvent()
 
         assert adapter.closed.is_set()
         assert agent.messages[-1]["role"] == "assistant"
         assert agent.messages[-1]["content"] == [
-            {"type": "thinking", "text": "working", "meta": {"duration_ms": pytest.approx(0, abs=1000)}}
+            {"type": "thinking", "text": "working", "meta": {"duration_ms": done.duration_ms}}
         ]
         assert agent.messages[-1]["meta"]["provider"] == "openai"
         assert agent.messages[-1]["meta"]["model"] == "gpt-5.5"

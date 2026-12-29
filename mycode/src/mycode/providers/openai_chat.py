@@ -28,6 +28,7 @@ from mycode.providers.base import (
     StreamStarted,
     TextDelta,
     ThinkingDelta,
+    ToolCallStarted,
     dump_model,
     get_native_meta,
     native_block_meta,
@@ -134,6 +135,8 @@ class OpenAIChatAdapter(ProviderAdapter):
                             text_parts.append(delta.content)
                             yield TextDelta(delta.content)
 
+                        if delta.tool_calls and not tool_calls:
+                            yield ToolCallStarted()
                         for tool_call in delta.tool_calls or []:
                             state = _tool_call_state(tool_calls, tool_call)
                             if tool_call.id:

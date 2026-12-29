@@ -18,6 +18,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, 
 from contextlib import aclosing, asynccontextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from itertools import groupby
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal, cast
@@ -80,6 +81,7 @@ from mycode.providers.base import (
     StreamStartTimeoutError,
     TextDelta,
     ThinkingDelta,
+    ToolCallStarted,
 )
 from mycode.session import SessionStore
 from mycode.tools import (
@@ -534,31 +536,36 @@ class Agent:
         try:
             async for provider_event in stream:
                 run.check_cancelled()
+                if (
+                    isinstance(provider_event, TextDelta | ToolCallStarted | MessageDone)
+                    and (done := response.end_thinking()) is not None
+                ):
+                    yield done
                 match provider_event:
                     case RetryEvent():
                         # The next attempt thinks from the start, so it is timed anew.
                         response.thinking_started_at = None
+                        response.thinking_ms.clear()
                         yield provider_event
                     case ThinkingDelta(text=text):
                         response.add("thinking", text)
                         yield ReasoningEvent(delta=text)
                     case TextDelta(text=text):
-                        if (done := response.end_thinking()) is not None:
-                            yield done
                         response.add("text", text)
                         yield TextEvent(delta=text)
                     case MessageDone(message=message):
-                        if (done := response.end_thinking()) is not None:
-                            yield done
                         response.message = message
         except (_RunCancelled, asyncio.CancelledError, GeneratorExit, Exception) as exc:
             failed = isinstance(exc, Exception)
             if failed:
                 logger.exception("Provider request failed")
             if response.parts:
-                response.end_thinking()
+                done = response.end_thinking()
                 partial = self._partial_assistant_message(response, error=str(exc) if failed else None)
                 await self._commit(partial, on_persist)
+                # After an error or a user stop the caller still receives events.
+                if done is not None and isinstance(exc, Exception | _RunCancelled):
+                    yield done
             if failed:
                 raise _TurnFailed(str(exc)) from exc
             raise
@@ -1048,7 +1055,7 @@ class Agent:
         run: _RunState,
         adapter: ProviderAdapter,
         request: ProviderRequest,
-    ) -> AsyncGenerator[ThinkingDelta | TextDelta | MessageDone | RetryEvent, None]:
+    ) -> AsyncGenerator[ThinkingDelta | TextDelta | ToolCallStarted | MessageDone | RetryEvent, None]:
         """Stream one provider turn, retrying failed attempts before visible output.
 
         Yields a ``retry`` event before each new attempt. Once thinking or
@@ -1468,13 +1475,14 @@ class _ToolOutputBuffer:
 
 @dataclass
 class _StreamedResponse:
-    """One provider response as it streams: visible output so far and thinking time."""
+    """One provider response as it streams: visible output so far and thinking times."""
 
     # Consecutive deltas of one block type, kept to persist an interrupted stream.
     parts: list[tuple[Literal["thinking", "text"], list[str]]] = field(default_factory=list)
     message: ConversationMessage | None = None
+    # Thinking is timed from its first delta until the model goes on to something else.
     thinking_started_at: float | None = None
-    thinking_ms: int | None = None
+    thinking_ms: list[int] = field(default_factory=list)
 
     def add(self, block_type: Literal["thinking", "text"], text: str) -> None:
         if block_type == "thinking" and self.thinking_started_at is None:
@@ -1485,22 +1493,21 @@ class _StreamedResponse:
             self.parts.append((block_type, [text]))
 
     def end_thinking(self) -> ReasoningDoneEvent | None:
-        """Settle the thinking duration once; return its ``reasoning_done`` event."""
+        """End the thinking under way, if any; return its ``reasoning_done`` event."""
 
-        if self.thinking_started_at is None or self.thinking_ms is not None:
+        if self.thinking_started_at is None:
             return None
-        self.thinking_ms = max(0, int((time.monotonic() - self.thinking_started_at) * 1000))
-        return ReasoningDoneEvent(duration_ms=self.thinking_ms)
+        duration_ms = max(0, int((time.monotonic() - self.thinking_started_at) * 1000))
+        self.thinking_started_at = None
+        self.thinking_ms.append(duration_ms)
+        return ReasoningDoneEvent(duration_ms=duration_ms)
 
     def stamp_thinking(self, content: list[ContentBlock]) -> None:
-        """Record the thinking duration on the last thinking block of ``content``."""
+        """Record each thinking time on the last of the consecutive blocks it covers."""
 
-        if self.thinking_ms is None:
-            return
-        for block in reversed(content):
-            if block["type"] == "thinking":
-                block["meta"] = block.get("meta", {}) | {"duration_ms": self.thinking_ms}
-                return
+        runs = [list(run) for block_type, run in groupby(content, lambda b: b["type"]) if block_type == "thinking"]
+        for run, duration_ms in zip(runs, self.thinking_ms, strict=False):
+            run[-1]["meta"] = run[-1].get("meta", {}) | {"duration_ms": duration_ms}
 
     def partial_content(self) -> list[ContentBlock]:
         content: list[ContentBlock] = [

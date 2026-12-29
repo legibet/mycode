@@ -32,14 +32,24 @@ export const ReasoningBlock = memo(function ReasoningBlock({
 }: ReasoningBlockProps) {
   const [expandedOverride, setExpandedOverride] = useState<boolean | null>(null);
 
-  if (!content && !isStreaming) return null;
+  const expanded = expandedOverride ?? Boolean(isStreaming);
+  const label = (
+    <span
+      className={cn(
+        "text-xs text-muted-foreground transition-colors duration-200 group-hover/thinking:text-foreground/80",
+        isStreaming && "animate-thinking",
+      )}
+    >
+      {isStreaming
+        ? "Thinking…"
+        : durationMs != null
+          ? `Thought for ${formatElapsed(durationMs)}`
+          : "Thought"}
+    </span>
+  );
 
-  const expanded = Boolean(content) && (expandedOverride ?? Boolean(isStreaming));
-  const label = isStreaming
-    ? "Thinking…"
-    : durationMs != null
-      ? `Thought for ${formatElapsed(durationMs)}`
-      : "Thought";
+  // Nothing to open, or not yet.
+  if (!content) return <div>{label}</div>;
 
   return (
     <div className="group/thinking">
@@ -49,14 +59,7 @@ export const ReasoningBlock = memo(function ReasoningBlock({
         aria-expanded={expanded}
         onClick={() => setExpandedOverride(!expanded)}
       >
-        <span
-          className={cn(
-            "text-xs text-muted-foreground transition-colors duration-200 group-hover/thinking:text-foreground/80",
-            isStreaming && "animate-thinking",
-          )}
-        >
-          {label}
-        </span>
+        {label}
       </button>
 
       <Collapse open={expanded}>

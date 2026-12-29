@@ -238,8 +238,33 @@ describe("thinking whose text has not arrived", () => {
     expect(thinkingOf(appendAssistantDelta(started, "thinking", "done"))).toEqual(["plan", "done"]);
   });
 
-  it("disappears once the reply follows or the run stops", () => {
-    expect(thinkingOf(appendAssistantDelta(started, "text", "answer"))).toEqual(["plan"]);
+  it("stays once it has a duration", () => {
+    const ended = updateLatestThinkingDuration(started, 2000);
+    expect(thinkingOf(appendAssistantDelta(ended, "text", "answer"))).toEqual(["plan", ""]);
+  });
+
+  it("joins the consecutive blocks of a stored response, as they streamed", () => {
+    const [, reply] = buildRenderMessages([
+      userMessage("first"),
+      {
+        role: "assistant",
+        content: [
+          { type: "thinking", text: "plan " },
+          { type: "thinking", text: "more" },
+          { type: "thinking", text: "", meta: { duration_ms: 3000 } },
+          { type: "text", text: "answer" },
+          { type: "thinking", text: "" },
+        ],
+        meta: { stop_reason: "stop" },
+      },
+    ]);
+    expect(expectChat(reply).content).toMatchObject([
+      { type: "thinking", text: "plan more", meta: { duration_ms: 3000 } },
+      { type: "text", text: "answer" },
+    ]);
+  });
+
+  it("disappears if the run stops before it ends", () => {
     expect(thinkingOf(markTailAssistantStopped(started, "cancelled"))).toEqual(["plan"]);
   });
 

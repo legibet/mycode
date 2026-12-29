@@ -56,7 +56,7 @@ class ReasoningEvent(_BaseEvent):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ReasoningDoneEvent(_BaseEvent):
-    """Reasoning for the current response ended after ``duration_ms``."""
+    """The model stopped reasoning after ``duration_ms`` and went on, or the response ended."""
 
     type: ClassVar[Literal["reasoning_done"]] = "reasoning_done"
     duration_ms: int

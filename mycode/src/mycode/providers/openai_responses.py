@@ -27,6 +27,7 @@ from mycode.providers.base import (
     StreamStarted,
     TextDelta,
     ThinkingDelta,
+    ToolCallStarted,
     dump_model,
     native_block_meta,
     normalize_provider_error,
@@ -96,6 +97,15 @@ class OpenAIResponsesAdapter(ProviderAdapter):
                             started = True
                             yield StreamStarted()
                         event_type = getattr(event, "type", None)
+
+                        if event_type == "response.output_item.added":
+                            item_type = getattr(getattr(event, "item", None), "type", None)
+                            if item_type == "reasoning":
+                                # The summary comes later, if at all.
+                                yield ThinkingDelta("")
+                            elif item_type == "function_call":
+                                yield ToolCallStarted()
+                            continue
 
                         if event_type in self._thinking_delta_types:
                             delta = cast(str | None, getattr(event, "delta", None))

@@ -19,6 +19,7 @@ from mycode.providers.base import (
     StreamStarted,
     TextDelta,
     ThinkingDelta,
+    ToolCallStarted,
 )
 
 _PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j1X8AAAAASUVORK5CYII="
@@ -367,7 +368,7 @@ async def test_anthropic_like_preserves_native_thinking_across_tool_turns(
     }
 
 
-async def test_anthropic_reports_the_start_of_thinking_before_its_summary(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_anthropic_reports_the_start_of_thinking_and_tool_calls(monkeypatch: pytest.MonkeyPatch) -> None:
     events, _ = await _stream_turn(
         monkeypatch,
         AnthropicAdapter(),
@@ -379,11 +380,18 @@ async def test_anthropic_reports_the_start_of_thinking_before_its_summary(monkey
             _Obj(type="thinking", thinking=""),
             _Obj(type="thinking", thinking="Summary"),
             _Obj(type="content_block_start", content_block=_Obj(type="text")),
-            _Obj(type="text", text="done"),
+            _Obj(type="text", text="Reading it."),
+            _Obj(type="content_block_start", content_block=_Obj(type="tool_use")),
         ],
     )
 
-    assert events[:-1] == [StreamStarted(), ThinkingDelta(""), ThinkingDelta("Summary"), TextDelta("done")]
+    assert events[:-1] == [
+        StreamStarted(),
+        ThinkingDelta(""),
+        ThinkingDelta("Summary"),
+        TextDelta("Reading it."),
+        ToolCallStarted(),
+    ]
 
 
 @pytest.mark.parametrize(

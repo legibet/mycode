@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-import time
 from collections import deque
 from collections.abc import Callable, Mapping
 from contextlib import aclosing
@@ -684,7 +683,6 @@ class TurnRenderer:
         self._last_tool = False
         # Reasoning phase
         self._reasoning_text = ""
-        self._thinking_start_time: float | None = None
         # Text phase
         self._stream = MarkdownStream()
         self._text_active = False
@@ -712,7 +710,7 @@ class TurnRenderer:
                         case ReasoningEvent():
                             self._reasoning(event)
                         case ReasoningDoneEvent():
-                            self._end_reasoning(event.duration_ms)
+                            self._reasoning_done(event)
                         case TextEvent():
                             self._text(event)
                         case ToolStartEvent():
@@ -752,18 +750,22 @@ class TurnRenderer:
         """Show a spinner with a rolling preview of the reasoning so far."""
 
         self._end_text()
-        if self._thinking_start_time is None:
-            self._thinking_start_time = time.monotonic()
         self._reasoning_text = (self._reasoning_text + event.delta)[-_REASONING_KEEP_CHARS:]
 
         content = " ".join(self._reasoning_text.split())
         preview = _last_cells(content, self._terminal.width - _SPINNER_CELLS) if content else "thinking…"
         self._show_spinner(Text(preview, style=THINKING))
 
+    def _reasoning_done(self, event: ReasoningDoneEvent) -> None:
+        """Replace the preview with a one-line summary; a tool call may take long to follow."""
+
+        self._reasoning_text = ""
+        self._print(Text(f"{THINKING_SYMBOL} thought · {event.duration_ms / 1000:.1f}s", style=THINKING))
+        self._show_spinner(Text())
+
     def _text(self, event: TextEvent) -> None:
         """Feed streamed text to the markdown stream; commits happen on a short coalescing tick."""
 
-        self._end_reasoning()
         self._text_active = True
         self._stream.feed(event.delta)
         if self._tick is None:
@@ -783,7 +785,7 @@ class TurnRenderer:
                 self._nested[tool_call["id"]] = row
                 self._show_tools()
             return
-        self._end_phase()
+        self._end_text()
         self._tools[tool_call["id"]] = _RunningTool(tool_call["name"], tool_call["input"])
         self._show_tools()
 
@@ -847,12 +849,10 @@ class TurnRenderer:
     def _retry(self, event: RetryEvent) -> None:
         """Show the retry status in the tail until the next event replaces it."""
 
-        # The failed attempt's thinking showed no text and is discarded with it.
-        self._thinking_start_time = None
         self._show_spinner(Text(f"retry {event.attempt}/{event.max_attempts} · {event.reason}", style=WARNING))
 
     def _compact(self) -> None:
-        self._end_phase()
+        self._end_text()
         self._print(compact_marker())
         self._show_spinner(Text())
 
@@ -880,17 +880,17 @@ class TurnRenderer:
         self._show_spinner(Text())
 
     def _error(self, event: ErrorEvent) -> None:
-        self._end_phase()
+        self._end_text()
         self._print(error_line(event.message))
 
     def _cancel(self) -> None:
-        self._end_phase()
+        self._end_text()
         self._print(Text("cancelled", style=MUTED))
 
     def _finish(self) -> None:
         """Flush the current segment and print its stats line."""
 
-        self._end_phase()
+        self._end_text()
         context_tokens = self._stats.context_tokens if self._stats else None
         parts: list[str] = []
         if context_tokens:
@@ -953,26 +953,6 @@ class TurnRenderer:
         if hidden:
             renderables.append(Text(f"  … +{hidden} running", style=MUTED))
         self._set_tail(Group(*renderables), joined=joined)
-
-    def _end_phase(self) -> None:
-        self._end_reasoning()
-        self._end_text()
-
-    def _end_reasoning(self, duration_ms: int | None = None) -> None:
-        """Collapse an active reasoning phase into a one-line summary.
-
-        The duration comes from the agent's ``reasoning_done`` event; reasoning
-        that ends without one (a stop mid-thought, or thinking again after text
-        in the same response) is timed by the local clock.
-        """
-
-        if self._thinking_start_time is None:
-            return
-        if duration_ms is None:
-            duration_ms = int((time.monotonic() - self._thinking_start_time) * 1000)
-        self._print(Text(f"{THINKING_SYMBOL} thought · {duration_ms / 1000:.1f}s", style=THINKING))
-        self._reasoning_text = ""
-        self._thinking_start_time = None
 
     def _end_text(self) -> None:
         """Print whatever is left of an active text phase."""

@@ -21,12 +21,14 @@ from mycode import (
     SessionStore,
     TextEvent,
 )
+from mycode.messages import build_message, text_block, thinking_block
 from mycode.providers.base import (
     MessageDone,
     ProviderStreamEvent,
     StreamStarted,
     TextDelta,
     ThinkingDelta,
+    ToolCallStarted,
     normalize_provider_error,
 )
 
@@ -240,6 +242,9 @@ async def test_does_not_retry_after_streaming_output_and_persists_partial_once(
     assistant = messages[-1]
     [partial] = assistant["content"]
     assert (partial["type"], partial.get("text")) == (block_type, expected_event.delta)
+    assert [event.duration_ms for event in events if isinstance(event, ReasoningDoneEvent)] == (
+        [partial["meta"]["duration_ms"]] if block_type == "thinking" else []
+    )
     assert assistant["meta"]["stop_reason"] == "error"
     assert assistant["meta"]["error"] == "stream died mid-turn"
 
@@ -351,8 +356,9 @@ async def test_failure_after_stream_start_but_before_output_still_retries(tmp_pa
     assert any(event.type == "text" and event.delta == "second try" for event in events)
 
 
+@pytest.mark.parametrize("tool_call_started", [False, True])
 async def test_thinking_without_text_still_retries_and_is_timed_from_the_new_attempt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool_call_started: bool
 ) -> None:
     now = 0.0
     monkeypatch.setattr("mycode.agent.time", SimpleNamespace(monotonic=lambda: now))
@@ -367,10 +373,12 @@ async def test_thinking_without_text_still_retries_and_is_timed_from_the_new_att
             yield ThinkingDelta("")
             if self.attempts == 1:
                 now += 60
-                raise _transient_error("died while thinking")
+                if tool_call_started:
+                    yield ToolCallStarted()
+                raise _transient_error("died before any text")
             now += 2
-            for event in _text_turn("second try"):
-                yield event
+            message = build_message("assistant", [thinking_block(""), text_block("second try")])
+            yield MessageDone(message)
 
     adapter = Adapter()
     agent = _new_agent(tmp_path)
@@ -379,14 +387,14 @@ async def test_thinking_without_text_still_retries_and_is_timed_from_the_new_att
         events = await _collect(agent)
 
     assert adapter.attempts == 2
-    assert [event.type for event in events if event.type != "usage"] == [
-        "reasoning",
-        "retry",
-        "reasoning",
-        "reasoning_done",
-        "text",
+    assert [event for event in events if isinstance(event, ReasoningDoneEvent)] == [
+        *([ReasoningDoneEvent(duration_ms=60_000)] if tool_call_started else []),
+        ReasoningDoneEvent(duration_ms=2000),
     ]
-    assert ReasoningDoneEvent(duration_ms=2000) in events
+    assert agent.messages[-1]["content"] == [
+        thinking_block("", meta={"duration_ms": 2000}),
+        text_block("second try"),
+    ]
 
 
 async def test_cancel_before_any_thinking_text_persists_the_stopped_response(tmp_path: Path) -> None:
@@ -401,7 +409,7 @@ async def test_cancel_before_any_thinking_text_persists_the_stopped_response(tmp
         stream = agent.achat("hi")
         assert await anext(stream) == ReasoningEvent(delta="")
         agent.cancel()
-        assert [event async for event in stream] == [CancelledEvent()]
+        assert [event.type async for event in stream] == ["reasoning_done", "cancelled"]
 
     messages = SessionStore(data_dir=tmp_path).load_messages_sync(agent.session_id)
     assert [message["role"] for message in messages] == ["user", "assistant"]

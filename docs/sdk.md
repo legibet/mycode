@@ -187,8 +187,8 @@ async for event in agent.achat("Hello"):
 
 | class                | `type`           | fields                                                                                     |
 | -------------------- | ---------------- | ------------------------------------------------------------------------------------------ |
-| `ReasoningEvent`     | `reasoning`      | `delta`; empty when reasoning has started but its text comes later                         |
-| `ReasoningDoneEvent` | `reasoning_done` | `duration_ms`                                                                              |
+| `ReasoningEvent`     | `reasoning`      | `delta`; empty when reasoning has started but its text comes later, if at all              |
+| `ReasoningDoneEvent` | `reasoning_done` | `duration_ms`; sent each time the model goes on to text or a tool call, or the reply ends  |
 | `TextEvent`          | `text`           | `delta`                                                                                    |
 | `ToolStartEvent`     | `tool_start`     | `tool_call`: a copy of the `tool_use` block                                                |
 | `ToolOutputEvent`    | `tool_output`    | `tool_use_id`, `output`, `metadata` (optional); from `streams_output=True` tools           |

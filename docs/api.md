@@ -508,8 +508,8 @@ Response:
 
 | event                 | payload fields                                                                                                                      |
 | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `reasoning`           | `delta: str`, empty when reasoning has started but its text comes later                                                             |
-| `reasoning_done`      | `duration_ms: int`                                                                                                                  |
+| `reasoning`           | `delta: str`, empty when reasoning has started but its text comes later, if at all                                                  |
+| `reasoning_done`      | `duration_ms: int`; sent each time the model goes on to text or a tool call, or the reply ends, a stop or error included            |
 | `text`                | `delta: str`                                                                                                                        |
 | `tool_start`          | `tool_call: {id, name, input}`, `parent_tool_use_id?: str`                                                                          |
 | `tool_output`         | `tool_use_id: str`, `output: str`, `metadata?: dict`, `parent_tool_use_id?: str`                                                    |

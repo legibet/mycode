@@ -11,7 +11,15 @@ from openai.types.responses import ResponseFunctionToolCall, ResponseOutputMessa
 from mycode import SessionStore
 from mycode.messages import ConversationMessage
 from mycode.providers import OpenAIResponsesAdapter, XAIAdapter
-from mycode.providers.base import MessageDone, ProviderError, ProviderRequest, ProviderStreamEvent, ThinkingDelta
+from mycode.providers.base import (
+    MessageDone,
+    ProviderError,
+    ProviderRequest,
+    ProviderStreamEvent,
+    StreamStarted,
+    ThinkingDelta,
+    ToolCallStarted,
+)
 from mycode.tools import ToolSpec
 from mycode.tools import tool as define_tool
 
@@ -636,13 +644,20 @@ async def test_responses_stream_and_persist_reasoning(
         adapter,
         _request(),
         events=[
+            _Obj(type="response.output_item.added", output_index=0, item=_Obj(type="reasoning")),
             _Obj(type=event_type, delta="thinking"),
             _Obj(type="response.output_item.done", output_index=0, item=item),
+            _Obj(type="response.output_item.added", output_index=1, item=_Obj(type="function_call")),
             _completed_event(),
         ],
     )
 
-    assert "".join(event.text for event in events if isinstance(event, ThinkingDelta)) == expected_thinking
+    assert events[:-1] == [
+        StreamStarted(),
+        ThinkingDelta(""),
+        *([ThinkingDelta(expected_thinking)] if expected_thinking else []),
+        ToolCallStarted(),
+    ]
     block = _final_message(events)["content"][0]
     assert block["type"] == "thinking"
     assert block["text"] == expected_thinking

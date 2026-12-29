@@ -686,6 +686,20 @@ function createRenderAssistantMessage(sourceIndex: number): ChatMessage {
   };
 }
 
+/** Join consecutive thinking blocks as they stream: one text, with the duration the last one holds. */
+function joinThinking(blocks: MessageBlock[]): MessageBlock[] {
+  const joined: MessageBlock[] = [];
+  for (const block of blocks) {
+    const previous = joined.at(-1);
+    if (block.type === "thinking" && previous?.type === "thinking") {
+      joined[joined.length - 1] = { ...block, text: previous.text + block.text };
+    } else {
+      joined.push(block);
+    }
+  }
+  return joined;
+}
+
 /**
  * Project rawMessages + toolRuntimeById into the shape the UI consumes.
  */
@@ -918,15 +932,18 @@ export function buildRenderMessages(
     const assistantContent = [...getBlocks(assistantMessage)];
     const messageIndex = result.length - 1;
 
-    for (const [sourceBlockIndex, block] of blocks.entries()) {
-      // Reasoning can start before its text arrives: the empty block ending a
-      // response still streaming shows that it is under way.
-      const underWay =
-        sourceIndex === messages.length - 1 &&
-        sourceBlockIndex === blocks.length - 1 &&
-        !message.meta?.stop_reason;
-      if (block?.type === "thinking" && (block.text || underWay)) {
-        assistantContent.push(cloneBlock(block, `assistant:${sourceIndex}:${sourceBlockIndex}`));
+    const streamedBlocks = joinThinking(blocks);
+    for (const [sourceBlockIndex, block] of streamedBlocks.entries()) {
+      if (block?.type === "thinking") {
+        // Thinking may have no text, or none yet: it shows once it has a
+        // duration, or while it is under way at the end of a streaming response.
+        const underWay =
+          sourceIndex === messages.length - 1 &&
+          sourceBlockIndex === streamedBlocks.length - 1 &&
+          !message.meta?.stop_reason;
+        if (block.text || block.meta?.["duration_ms"] != null || underWay) {
+          assistantContent.push(cloneBlock(block, `assistant:${sourceIndex}:${sourceBlockIndex}`));
+        }
         continue;
       }
 

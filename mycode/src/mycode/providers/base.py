@@ -156,13 +156,18 @@ class TextDelta:
 
 
 @dataclass(frozen=True, slots=True)
+class ToolCallStarted:
+    """The model started writing a tool call, which arrives whole in ``MessageDone``."""
+
+
+@dataclass(frozen=True, slots=True)
 class MessageDone:
     """The turn's final assistant message, with all blocks and metadata."""
 
     message: ConversationMessage
 
 
-type ProviderStreamEvent = StreamStarted | ThinkingDelta | TextDelta | MessageDone
+type ProviderStreamEvent = StreamStarted | ThinkingDelta | TextDelta | ToolCallStarted | MessageDone
 
 
 def dump_model(value: Any) -> Any:

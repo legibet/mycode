@@ -19,7 +19,6 @@ from mycode import (
     Event,
     ReasoningDoneEvent,
     ReasoningEvent,
-    RetryEvent,
     TextEvent,
     ToolDoneEvent,
     ToolOutputEvent,
@@ -343,18 +342,15 @@ class TestTurnRenderer:
         assert "Let me think" not in rendered
         assert f"{THINKING_SYMBOL} thought · 1.2s\n\nanswer" in rendered
 
-    async def test_a_retry_discards_the_failed_attempts_thinking(self, harness: TerminalHarness) -> None:
-        _, rendered = await _render_turn(
-            harness,
-            [
-                ReasoningEvent(delta=""),
-                RetryEvent(attempt=2, max_attempts=3, delay_seconds=0.5, reason="provider_error", message="lost"),
-                TextEvent(delta="answer"),
-            ],
-        )
+    async def test_ended_thinking_leaves_the_tail_before_a_slow_tool_call(self, harness: TerminalHarness) -> None:
+        renderer = TurnRenderer(harness.terminal, model="m", context_window=None)
+        release = asyncio.Event()
+        agent = _EventAgent([ReasoningEvent(delta="Let me think"), ReasoningDoneEvent(duration_ms=1200), release])
 
-        assert "thought" not in rendered
-        assert "answer" in rendered
+        turn = asyncio.create_task(renderer.render(cast(Any, agent), "hi"))
+        await harness.wait_for(lambda: "thought · 1.2s" in harness.text() and "Let me think" not in harness.text())
+        release.set()
+        await turn
 
     async def test_tool_output_chunks_are_joined_into_lines(self, harness: TerminalHarness) -> None:
         _, rendered = await _render_turn(

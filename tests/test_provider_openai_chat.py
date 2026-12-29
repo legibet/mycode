@@ -8,7 +8,14 @@ import pytest
 
 from mycode.messages import ConversationMessage
 from mycode.providers import DeepSeekAdapter, OpenAIChatAdapter, OpenRouterAdapter, ZAIAdapter
-from mycode.providers.base import MessageDone, ProviderRequest, ProviderStreamEvent
+from mycode.providers.base import (
+    MessageDone,
+    ProviderRequest,
+    ProviderStreamEvent,
+    StreamStarted,
+    ThinkingDelta,
+    ToolCallStarted,
+)
 
 _PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j1X8AAAAASUVORK5CYII="
 _PDF_B64 = "JVBERi0xLjcKMSAwIG9iago8PD4+CmVuZG9iagp0cmFpbGVyCjw8Pj4KJSVFT0YK"
@@ -377,6 +384,21 @@ async def test_openai_chat_does_not_send_an_assistant_message_with_only_thinking
     )
 
     assert sent["messages"] == [{"role": "user", "content": "hi"}, {"role": "user", "content": "continue"}]
+
+
+async def test_openai_chat_reports_the_start_of_its_tool_calls_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _chunk(**delta: Any) -> _Obj:
+        fields = {"content": None, "tool_calls": None} | delta
+        return _Obj(id="response-1", usage=None, choices=[_Obj(finish_reason=None, delta=_Obj(**fields))])
+
+    def _tool_chunk(index: int, arguments: str) -> _Obj:
+        function = _Obj(name="read", arguments=arguments)
+        return _chunk(tool_calls=[_Obj(index=index, id=f"call_{index}", function=function)])
+
+    chunks = [_chunk(reasoning_content="plan"), _tool_chunk(0, "{"), _tool_chunk(0, "}"), _tool_chunk(1, "{}")]
+    events, _ = await _stream_turn(monkeypatch, OpenAIChatAdapter(), _request(), chunks=chunks)
+
+    assert events[:-1] == [StreamStarted(), ThinkingDelta("plan"), ToolCallStarted()]
 
 
 async def test_openai_chat_assembles_tool_calls_streamed_without_an_index(monkeypatch: pytest.MonkeyPatch) -> None:

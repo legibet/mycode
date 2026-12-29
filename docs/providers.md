@@ -30,8 +30,9 @@ class ProviderAdapter(ABC):
 `stream_turn()` yields `ProviderStreamEvent` values, a union of dataclasses in `providers/base.py`:
 
 - `StreamStarted()` — emitted once, on the first event or chunk exposed by the upstream SDK; stops the Agent's `stream_start_timeout` timer and never reaches SDK consumers. A `MessageDone` without a prior marker also counts as stream start.
-- `ThinkingDelta(text)` — reasoning text; an empty one reports that reasoning has started when its text comes later
+- `ThinkingDelta(text)` — reasoning text; an empty one reports that reasoning has started when its text comes later, if at all
 - `TextDelta(text)` — response text
+- `ToolCallStarted()` — the model started writing a tool call, which arrives whole in `MessageDone`. It ends the thinking time, which would otherwise include writing the arguments. Gemini streams only finished calls, so its adapter never yields it
 - `MessageDone(message)` — final `ConversationMessage` with all blocks and metadata
 
 `ProviderRequest` carries: provider, model, session_id, messages, system, tools, max_tokens, api_key, api_base, reasoning_effort, legacy_max_tokens, supports_image_input, supports_pdf_input, request_timeout.
@@ -165,6 +166,7 @@ DeepSeek and Z.AI pin the legacy name via `max_tokens_field`. Generic `openai_ch
 - Runs stateless: `store=false`, `include=["reasoning.encrypted_content"]`
 - Sends the system prompt as the first `input` item, a `developer` message, not as top-level `instructions`: GPT-6.2+ appends `instructions` after `input` and bills them at the uncached rate
 - Requests `reasoning.summary=auto` unless effort is `none`; streams `response.reasoning_summary_text.delta` as canonical thinking and does not surface raw `response.reasoning_text.delta`
+- Yields an empty `ThinkingDelta` when a reasoning item is added, since its summary comes later and many items have none
 - Final reasoning items use `summary` text for the canonical thinking block and retain full native output items for replay
 - OpenAI recommends reserving at least ~25k `max_output_tokens` for reasoning + output when first tuning reasoning models to avoid incomplete responses during reasoning
 - Replays complete native output items for the same model with the fields the endpoint returned (assistant messages keep `phase`); a `function_call` item marked `invalid_input` replays with `arguments: "{}"`
